@@ -1,0 +1,83 @@
+package com.vortex.risk;
+
+import com.vortex.contracts.OrderCommandMessage;
+import com.vortex.contracts.SymbolConfig;
+import com.vortex.risk.BalanceHoldStore.ReserveResult;
+
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * Validates pre-trade solvency and atomically reserves funds before orders enter Kafka {@code orders.inbound}.
+ */
+public final class PreTradeRiskService {
+    public record RiskDecision(boolean accepted, String reason, String heldAsset, long heldAmount,
+                               long remainingAvailable, long locked) {
+    }
+
+    private final BalanceHoldStore holdStore;
+    private final Map<String, SymbolConfig> symbols;
+
+    public PreTradeRiskService(final BalanceHoldStore holdStore, final Map<String, SymbolConfig> symbols) {
+        this.holdStore = Objects.requireNonNull(holdStore, "holdStore must not be null");
+        this.symbols = Objects.requireNonNull(symbols, "symbols must not be null");
+    }
+
+    public RiskDecision evaluateAndReserve(final OrderCommandMessage order, final long marketBuyMaxNotional) {
+        if (order == null || order.orderId() <= 0L || order.accountId() <= 0L) {
+            return reject("INVALID_ORDER_IDENTITY");
+        }
+        final SymbolConfig sym = symbols.get(order.symbol());
+        if (sym == null) {
+            return reject("UNKNOWN_SYMBOL");
+        }
+        if ("CANCEL_ORDER".equals(order.commandType())) {
+            return new RiskDecision(true, "CANCEL_PASSTHROUGH", null, 0L, 0L, 0L);
+        }
+        if (order.quantity() <= 0L) {
+            return reject("INVALID_QUANTITY");
+        }
+
+        final String holdAsset;
+        final long holdAmount;
+        try {
+            if ("BUY".equals(order.side())) {
+                holdAsset = sym.quoteAsset();
+                if ("MARKET".equals(order.orderType())) {
+                    if (marketBuyMaxNotional <= 0L) {
+                        return reject("MISSING_MARKET_BUY_CAP");
+                    }
+                    holdAmount = marketBuyMaxNotional;
+                } else {
+                    if (order.price() <= 0L) {
+                        return reject("INVALID_PRICE");
+                    }
+                    holdAmount = Math.multiplyExact(order.price(), order.quantity());
+                }
+            } else if ("SELL".equals(order.side())) {
+                holdAsset = sym.baseAsset();
+                holdAmount = order.quantity();
+            } else {
+                return reject("INVALID_SIDE");
+            }
+        } catch (final ArithmeticException e) {
+            return reject("NOTIONAL_OVERFLOW");
+        }
+
+        final ReserveResult result = holdStore.reserve(order.orderId(), order.accountId(), holdAsset, holdAmount);
+        if (result.accepted()) {
+            return new RiskDecision(true, result.status().name(), holdAsset, holdAmount,
+                    result.available(), result.locked());
+        }
+        return new RiskDecision(false, result.status().name(), holdAsset, 0L,
+                result.available(), result.locked());
+    }
+
+    public void releaseHold(final long orderId, final long amount) {
+        holdStore.release(orderId, amount);
+    }
+
+    private static RiskDecision reject(final String reason) {
+        return new RiskDecision(false, reason, null, 0L, 0L, 0L);
+    }
+}

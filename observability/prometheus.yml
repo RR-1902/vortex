@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: vortex-api-gateway
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+  - job_name: vortex-matching-engine
+    static_configs:
+      - targets: ["host.docker.internal:8081"]
+  - job_name: vortex-settlement-service
+    static_configs:
+      - targets: ["host.docker.internal:8082"]
+  - job_name: vortex-market-data-gateway
+    static_configs:
+      - targets: ["host.docker.internal:8083"]

@@ -1,0 +1,30 @@
+# Build outputs
+target/
+*.class
+*.jar
+!/.mvn/wrapper/maven-wrapper.jar
+*.war
+*.ear
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs & runtime
+*.log
+hs_err_pid*.log
+replay_pid*.log
+data/
+snapshots/
+
+# Env / secrets
+.env
+*.local

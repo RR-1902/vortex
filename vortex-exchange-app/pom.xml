@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.vortex</groupId>
+        <artifactId>vortex-parent</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>vortex-exchange-app</artifactId>
+    <name>Vortex Exchange Runtime App</name>
+    <description>Runnable end-to-end single-node exchange wiring Gateway, Risk, Matching, Settlement, Market Data, and Metrics</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-contracts</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-matching-engine</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-risk-engine</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-settlement-service</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-api-gateway</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.vortex</groupId>
+            <artifactId>vortex-market-data-gateway</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

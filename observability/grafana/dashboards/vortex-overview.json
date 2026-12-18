@@ -1,0 +1,44 @@
+{
+  "title": "Vortex Exchange Overview",
+  "uid": "vortex-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Matching Engine Orders / sec",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [{ "expr": "rate(vortex_matching_orders_processed_total[1m])" }]
+    },
+    {
+      "id": 2,
+      "title": "Active WebSocket Subscribers",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "vortex_market_data_active_subscribers" }]
+    },
+    {
+      "id": 3,
+      "title": "Settlement Drift Findings (Target: 0)",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "vortex_settlement_drift_findings" }]
+    },
+    {
+      "id": 4,
+      "title": "Slow Consumers Dropped / sec",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [{ "expr": "rate(vortex_market_data_slow_consumers_dropped_total[1m])" }]
+    },
+    {
+      "id": 5,
+      "title": "Market Data Broadcast Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [{ "expr": "rate(vortex_market_data_broadcast_messages_total[1m])" }]
+    }
+  ]
+}

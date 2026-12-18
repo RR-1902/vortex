@@ -1,0 +1,78 @@
+package com.vortex.settlement;
+
+import com.vortex.contracts.SymbolConfig;
+import com.vortex.contracts.TradeExecutedMessage;
+import com.vortex.settlement.DoubleEntryLedgerService.AccountBalance;
+import com.vortex.settlement.DoubleEntryLedgerService.InsufficientFundsException;
+import com.vortex.settlement.DoubleEntryLedgerService.SettlementResult;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class DoubleEntryLedgerServiceTest {
+    private static final SymbolConfig BTC_USD = new SymbolConfig(1, "BTC-USD", "BTC", "USD", 100L, 1L);
+
+    @Test
+    void settlesTradeAtomicallyIgnoresKafkaRedeliveryAndReconcilesToZeroDrift() {
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-1", 10L, "USD", 500_000L);
+        ledger.deposit("dep-2", 20L, "BTC", 10L);
+        ledger.lockFunds("lock-1", 10L, "USD", 200_000L);
+        ledger.lockFunds("lock-2", 20L, "BTC", 4L);
+
+        final TradeExecutedMessage trade = new TradeExecutedMessage(
+                "sym-1-trade-1", 1L, 1, 101L, 102L, 10L, 20L, 102L, 101L, 50_000L, 4L, "BUY", 100L, 1L);
+
+        assertEquals(SettlementResult.SETTLED, ledger.settleTrade(trade));
+        // Duplicate Kafka redelivery must be ignored completely.
+        assertEquals(SettlementResult.DUPLICATE_IGNORED, ledger.settleTrade(trade));
+
+        assertEquals(new AccountBalance(300_000L, 0L, 3L), ledger.getBalance(10L, "USD"));
+        assertEquals(new AccountBalance(4L, 0L, 1L), ledger.getBalance(10L, "BTC"));
+        assertEquals(new AccountBalance(200_000L, 0L, 1L), ledger.getBalance(20L, "USD"));
+        assertEquals(new AccountBalance(6L, 0L, 3L), ledger.getBalance(20L, "BTC"));
+
+        assertEquals(1, ledger.snapshotOutboxEvents().stream()
+                .filter(e -> "TRADE_SETTLED".equals(e.eventType())).count());
+
+        final ReconciliationWorker.ReconciliationReport report = new ReconciliationWorker(ledger).reconcile();
+        assertTrue(report.balanced());
+        assertEquals(0, report.findings().size());
+    }
+
+    @Test
+    void rejectsInsufficientLockedFundsWithoutPartialMutation() {
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-1", 10L, "USD", 100_000L);
+        ledger.deposit("dep-2", 20L, "BTC", 10L);
+        ledger.lockFunds("lock-1", 10L, "USD", 50_000L); // Too small for 100,000 trade!
+        ledger.lockFunds("lock-2", 20L, "BTC", 2L);
+
+        final TradeExecutedMessage trade = new TradeExecutedMessage(
+                "sym-1-trade-2", 2L, 1, 101L, 102L, 10L, 20L, 102L, 101L, 50_000L, 2L, "BUY", 100L, 2L);
+
+        assertThrows(InsufficientFundsException.class, () -> ledger.settleTrade(trade));
+        assertEquals(50_000L, ledger.getBalance(10L, "USD").locked());
+        assertEquals(2L, ledger.getBalance(20L, "BTC").locked());
+        assertTrue(new ReconciliationWorker(ledger).reconcile().balanced());
+    }
+
+    @Test
+    void reconciliationDetectsSyntheticBalanceDrift() {
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-1", 10L, "USD", 1_000L);
+        ledger.corruptBalanceForTest(10L, "USD", 1_001L);
+
+        final ReconciliationWorker.ReconciliationReport report = new ReconciliationWorker(ledger).reconcile();
+        assertFalse(report.balanced());
+        assertEquals(1, report.findings().size());
+        assertEquals("ACCOUNT_DRIFT", report.findings().get(0).scope());
+        assertEquals(1_000L, report.findings().get(0).expected());
+        assertEquals(1_001L, report.findings().get(0).actual());
+    }
+}

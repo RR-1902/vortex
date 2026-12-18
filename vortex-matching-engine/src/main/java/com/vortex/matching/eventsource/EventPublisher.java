@@ -1,0 +1,22 @@
+package com.vortex.matching.eventsource;
+
+import com.vortex.contracts.BookDiffMessage;
+import com.vortex.contracts.OrderLifecycleMessage;
+import com.vortex.contracts.TradeExecutedMessage;
+
+/**
+ * Outbound event publishing port decoupled from Apache Kafka for deterministic testing.
+ */
+public interface EventPublisher extends AutoCloseable {
+    void publishTrade(String symbol, TradeExecutedMessage trade);
+
+    void publishOrderLifecycle(String symbol, OrderLifecycleMessage event);
+
+    void publishBookDiff(String symbol, BookDiffMessage diff);
+
+    void publishDlq(String key, byte[] rawPayload, String reason);
+
+    @Override
+    default void close() {
+    }
+}

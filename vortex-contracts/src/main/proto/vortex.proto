@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package vortex.v1;
+
+option java_package = "com.vortex.contracts.proto";
+option java_multiple_files = true;
+
+service OrderGatewayService {
+  rpc SubmitOrder (SubmitOrderRequest) returns (SubmitOrderResponse);
+  rpc CancelOrder (CancelOrderRequest) returns (CancelOrderResponse);
+}
+
+message SubmitOrderRequest {
+  string idempotency_key = 1;
+  int32 symbol_id = 2;
+  string symbol = 3;
+  int64 order_id = 4;
+  int64 account_id = 5;
+  string side = 6;
+  string order_type = 7;
+  string time_in_force = 8;
+  string stp_mode = 9;
+  int64 price = 10;
+  int64 quantity = 11;
+  int64 submit_time_nanos = 12;
+  int64 client_sequence = 13;
+}
+
+message SubmitOrderResponse {
+  int32 status_code = 1;
+  string status = 2;
+  int64 order_id = 3;
+  string message = 4;
+}
+
+message CancelOrderRequest {
+  string idempotency_key = 1;
+  int32 symbol_id = 2;
+  string symbol = 3;
+  int64 order_id = 4;
+  int64 account_id = 5;
+}
+
+message CancelOrderResponse {
+  int32 status_code = 1;
+  string status = 2;
+  int64 order_id = 3;
+  string message = 4;
+}
