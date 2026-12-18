@@ -20,11 +20,7 @@ import com.vortex.matching.pool.PriceLevelPool;
 import org.agrona.collections.Long2ObjectHashMap;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
-import java.util.NavigableMap;
-import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -34,9 +30,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * <ul>
  *   <li>No locks or synchronization: strictly owned by one Disruptor consumer thread per symbol.</li>
  *   <li>{@link Long2ObjectHashMap} (Agrona) eliminates {@code Long} boxing on O(1) orderId lookup/cancel.</li>
+ *   <li>{@link PrimitivePriceLadder} eliminates {@code TreeMap.Entry} and boxed {@code Long} price keys.</li>
  *   <li>Intrusive doubly-linked list inside each {@link PriceLevel} guarantees O(1) FIFO append/cancel.</li>
- *   <li>Cached {@code bestBidLevel} / {@code bestAskLevel} avoid tree lookups on top-of-book matches.</li>
- *   <li>Pre-allocated {@link OrderNodePool}, {@link PriceLevelPool}, and flyweight event structs avoid hot-path GC.</li>
+ *   <li>Pre-allocated {@link OrderNodePool}, {@link PriceLevelPool}, and flyweight event structs eliminate hot-path GC.</li>
  * </ul>
  */
 public final class OrderBook {
@@ -46,8 +42,8 @@ public final class OrderBook {
     private final int symbolId;
     private final OrderBookEventListener listener;
 
-    private final NavigableMap<Long, PriceLevel> bids = new TreeMap<>(Comparator.reverseOrder());
-    private final NavigableMap<Long, PriceLevel> asks = new TreeMap<>();
+    private final PrimitivePriceLadder bids;
+    private final PrimitivePriceLadder asks;
     private final Long2ObjectHashMap<OrderNode> orderIndex;
 
     private final OrderNodePool orderNodePool;
@@ -57,10 +53,6 @@ public final class OrderBook {
     private final TradeEvent tradeEvent = new TradeEvent();
     private final OrderEvent orderEvent = new OrderEvent();
     private final BookDiffEvent bookDiffEvent = new BookDiffEvent();
-
-    // Cached top-of-book levels for O(1) access during crossing.
-    private PriceLevel bestBidLevel;
-    private PriceLevel bestAskLevel;
 
     private long nextTradeId = 1L;
     // Published with release semantics strictly after all mutations & callbacks complete
@@ -83,7 +75,11 @@ public final class OrderBook {
         this.listener = listener;
         this.orderNodePool = new OrderNodePool(orderCapacity);
         this.priceLevelPool = new PriceLevelPool(priceLevelCapacity);
-        this.orderIndex = new Long2ObjectHashMap<>(Math.min(orderCapacity, 1 << 16), 0.65f);
+        this.bids = new PrimitivePriceLadder(true, priceLevelCapacity);
+        this.asks = new PrimitivePriceLadder(false, priceLevelCapacity);
+        // Pre-size with load factor headroom so steady-state inserts never trigger a rehash allocation.
+        final int indexCapacity = Math.max(16, (int) Math.ceil(orderCapacity / 0.60));
+        this.orderIndex = new Long2ObjectHashMap<>(indexCapacity, 0.65f);
     }
 
     public void process(final OrderCommand cmd, final long sequence) {
@@ -383,7 +379,7 @@ public final class OrderBook {
             return false;
         }
 
-        final NavigableMap<Long, PriceLevel> bookSide = side == Side.BUY ? bids : asks;
+        final PrimitivePriceLadder bookSide = side == Side.BUY ? bids : asks;
         PriceLevel level = bookSide.get(price);
         if (level == null) {
             if (!priceLevelPool.hasAvailable()) {
@@ -391,16 +387,7 @@ public final class OrderBook {
             }
             level = priceLevelPool.acquire();
             level.init(side, price);
-            bookSide.put(price, level);
-            if (side == Side.BUY) {
-                if (bestBidLevel == null || price > bestBidLevel.price) {
-                    bestBidLevel = level;
-                }
-            } else {
-                if (bestAskLevel == null || price < bestAskLevel.price) {
-                    bestAskLevel = level;
-                }
-            }
+            bookSide.insert(level);
         }
 
         final OrderNode node = orderNodePool.acquire();
@@ -414,19 +401,8 @@ public final class OrderBook {
     }
 
     private void removeEmptyLevel(final Side side, final long price, final PriceLevel level) {
-        if (side == Side.BUY) {
-            bids.remove(price);
-            if (bestBidLevel == level) {
-                final Map.Entry<Long, PriceLevel> next = bids.firstEntry();
-                bestBidLevel = next != null ? next.getValue() : null;
-            }
-        } else {
-            asks.remove(price);
-            if (bestAskLevel == level) {
-                final Map.Entry<Long, PriceLevel> next = asks.firstEntry();
-                bestAskLevel = next != null ? next.getValue() : null;
-            }
-        }
+        final PrimitivePriceLadder bookSide = side == Side.BUY ? bids : asks;
+        bookSide.remove(level);
         priceLevelPool.release(level);
     }
 
@@ -437,9 +413,9 @@ public final class OrderBook {
             final long qty,
             final long accountId,
             final StpMode stpMode) {
-        final NavigableMap<Long, PriceLevel> oppBook = side == Side.BUY ? asks : bids;
+        final PrimitivePriceLadder oppBook = side == Side.BUY ? asks : bids;
         long available = 0L;
-        for (final PriceLevel level : oppBook.values()) {
+        for (PriceLevel level = oppBook.best(); level != null; level = level.nextLevel) {
             if (!crosses(side, orderType, price, level.price)) {
                 break;
             }
@@ -484,7 +460,7 @@ public final class OrderBook {
     }
 
     private PriceLevel bestOppositeLevel(final Side side) {
-        return side == Side.BUY ? bestAskLevel : bestBidLevel;
+        return side == Side.BUY ? asks.best() : bids.best();
     }
 
     private void emitOrderEvent(
@@ -531,19 +507,23 @@ public final class OrderBook {
     }
 
     public long bestBidPrice() {
-        return bestBidLevel != null ? bestBidLevel.price : 0L;
+        final PriceLevel best = bids.best();
+        return best != null ? best.price : 0L;
     }
 
     public long bestBidQty() {
-        return bestBidLevel != null ? bestBidLevel.totalQty : 0L;
+        final PriceLevel best = bids.best();
+        return best != null ? best.totalQty : 0L;
     }
 
     public long bestAskPrice() {
-        return bestAskLevel != null ? bestAskLevel.price : 0L;
+        final PriceLevel best = asks.best();
+        return best != null ? best.price : 0L;
     }
 
     public long bestAskQty() {
-        return bestAskLevel != null ? bestAskLevel.totalQty : 0L;
+        final PriceLevel best = asks.best();
+        return best != null ? best.totalQty : 0L;
     }
 
     public int restingOrderCount() {
@@ -609,9 +589,9 @@ public final class OrderBook {
         }
     }
 
-    private List<RestingOrderSnapshot> collectSideSnapshot(final NavigableMap<Long, PriceLevel> sideMap) {
+    private List<RestingOrderSnapshot> collectSideSnapshot(final PrimitivePriceLadder ladder) {
         final List<RestingOrderSnapshot> out = new ArrayList<>();
-        for (final PriceLevel level : sideMap.values()) {
+        for (PriceLevel level = ladder.best(); level != null; level = level.nextLevel) {
             OrderNode node = level.head;
             while (node != null) {
                 out.add(new RestingOrderSnapshot(
@@ -629,19 +609,21 @@ public final class OrderBook {
     }
 
     public void clear() {
-        for (final PriceLevel level : bids.values()) {
+        for (PriceLevel level = bids.best(); level != null; ) {
+            final PriceLevel next = level.nextLevel;
             releaseLevelNodes(level);
             priceLevelPool.release(level);
+            level = next;
         }
-        for (final PriceLevel level : asks.values()) {
+        for (PriceLevel level = asks.best(); level != null; ) {
+            final PriceLevel next = level.nextLevel;
             releaseLevelNodes(level);
             priceLevelPool.release(level);
+            level = next;
         }
         bids.clear();
         asks.clear();
         orderIndex.clear();
-        bestBidLevel = null;
-        bestAskLevel = null;
         nextTradeId = 1L;
         lastProcessedSequence.setRelease(-1L);
     }

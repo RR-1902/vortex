@@ -3,6 +3,7 @@ package com.vortex.gateway;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
+import io.lettuce.core.SetArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 
@@ -47,7 +48,7 @@ public final class RedisPerimeterClient implements AutoCloseable {
     }
 
     public void storeIdempotencyResponse(final String key, final String responsePayload, final Duration ttl) {
-        commands.setex(key, ttl.toSeconds(), responsePayload);
+        commands.set(key, responsePayload, SetArgs.Builder.ex(ttl.toSeconds()));
     }
 
     public SlidingWindowRateLimiter.Decision allowRequest(

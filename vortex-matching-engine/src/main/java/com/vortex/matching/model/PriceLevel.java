@@ -12,6 +12,10 @@ public final class PriceLevel {
     public long totalQty;
     public int orderCount;
 
+    // Intrusive doubly-linked pointers for sorted PrimitivePriceLadder traversal (best -> worst).
+    public PriceLevel prevLevel;
+    public PriceLevel nextLevel;
+
     public void init(final Side side, final long price) {
         this.side = side;
         this.price = price;
@@ -19,6 +23,8 @@ public final class PriceLevel {
         this.tail = null;
         this.totalQty = 0L;
         this.orderCount = 0;
+        this.prevLevel = null;
+        this.nextLevel = null;
     }
 
     public void append(final OrderNode node) {
@@ -70,5 +76,7 @@ public final class PriceLevel {
         this.tail = null;
         this.totalQty = 0L;
         this.orderCount = 0;
+        this.prevLevel = null;
+        this.nextLevel = null;
     }
 }

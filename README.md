@@ -12,32 +12,40 @@ Every architectural, concurrency, data-structure, and trade-off decision is reco
 - [ADR 0005: Phase 4 — Market Data Fan-Out & Observability](docs/adr/0005-market-data-and-observability.md)
 - [ADR 0006: Phase 5 — Runnable Exchange Runtime, CI & G1GC vs ZGC Tuning](docs/adr/0006-end-to-end-runtime-and-zgc-tuning.md)
 - [ADR 0007: Phase 6 — Real JDBC, Redis Lua, Netty WebSocket, gRPC & OpenTelemetry Adapters](docs/adr/0007-production-adapters-grpc-websocket-otel.md)
+- [ADR 0008: Phase 7 — Zero-Allocation `PrimitivePriceLadder`, Retry Hardening & Multi-Socket WS Proof](docs/adr/0008-zero-allocation-ladder-and-hardening.md)
 
-## Modules (All 6 Phases Built & Verified)
+## Modules (All 7 Phases Built & Verified)
 
 | Module | Phase | Responsibility | Tests |
 | :--- | :--- | :--- | ---: |
 | `vortex-contracts` | 2, 6 | Kafka topics, symbol config, event records, binary `VortexWireCodec`, `vortex.proto` | 2 |
-| `vortex-matching-engine` | 1–2 | Disruptor `4.0.0` ring buffer, fixed-point `OrderBook`, pools, `FileSnapshotStore` (SHA-256 + `fsync` + atomic rename), Kafka `4.4.0` adapter, crash-recovery chaos replay | 18 |
+| `vortex-matching-engine` | 1–2, 7 | Disruptor `4.0.0` ring buffer, zero-alloc `PrimitivePriceLadder` + fixed-point `OrderBook`, pools, SHA-256 `FileSnapshotStore`, Kafka `4.4.0` adapter, crash-recovery replay | 18 |
 | `vortex-risk-engine` | 3, 6 | Redis Lua balance-hold scripts + Lettuce `7.9.0` `RedisBalanceHoldStore` + `PreTradeRiskService` | 3 |
-| `vortex-settlement-service` | 3, 6 | PostgreSQL `18.7` `schema.sql`, JDBC `42.7.15` `PostgresSettlementRepository`, `DoubleEntryLedgerService`, `ReconciliationWorker` | 3 |
+| `vortex-settlement-service` | 3, 6–7 | PostgreSQL `18.7` `schema.sql`, JDBC `42.7.15` `PostgresSettlementRepository`, `SerializableRetry` (`40001`/`40P01`), `DoubleEntryLedgerService`, `ReconciliationWorker` | 6 |
 | `vortex-api-gateway` | 3, 6 | HS256 `JwtVerifier`, Redis Lua `RedisPerimeterClient`, `ApiGatewayPipeline`, gRPC `1.86.0` `VortexGrpcServer`, OpenTelemetry `1.69.0` `VortexTracer` | 3 |
-| `vortex-market-data-gateway` | 4, 6 | `L2OrderBookView`, backpressure `MarketDataBroadcaster`, Netty `4.2.22` `MarketDataWebSocketServer`, `VortexMetrics` | 4 |
+| `vortex-market-data-gateway` | 4, 6–7 | `L2OrderBookView`, backpressure `MarketDataBroadcaster`, Netty `4.2.22` `MarketDataWebSocketServer`, `WebSocketLoadBenchmark`, `VortexMetrics` | 4 |
 | `vortex-exchange-app` | 5 | Runnable Virtual-Thread HTTP server (`VortexHttpServer`), full end-to-end node (`VortexExchangeNode`), HTTP integration test, G1GC vs ZGC & 10k-subscriber `ScaleBenchmark` | 1 |
 
-Total verified reactor suite: **34 tests run, 0 failed, 0 errors, BUILD SUCCESS**.
+Total verified reactor suite: **37 tests run, 0 failed, 0 errors, BUILD SUCCESS**.
 
 ## Benchmark Summary (Java 25.0.4.1, 2026-12-19)
 
-| Workload | Throughput | p50 | p99 | p99.9 |
-| :--- | ---: | ---: | ---: | ---: |
-| Raw `OrderBook` (1M mixed ops) | **3,439,233 ops/sec** | 0.200 µs | 0.800 µs | 1.700 µs |
-| Disruptor `4.0` peak saturated (1M ops) | **3,804,955 ops/sec** | *(full-ring queue)* | *(full-ring queue)* | *(full-ring queue)* |
-| Disruptor `4.0` paced @ 250k/s (G1GC) | 249,981 ops/sec | 0.600 µs | 125.503 µs | 8.749 ms |
-| Disruptor `4.0` paced @ 250k/s (**ZGC**) | **249,988 ops/sec** | **0.500 µs** | **80.319 µs** | **5.464 ms** |
-| Market Data fan-out (10k subs, 50 slow) | **11,624,110 msgs/sec** | — | — | 50/50 slow evicted |
+| Workload | Throughput | p50 | p99 | p99.9 | Max |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Hot-path allocation (`AllocProbe`, 1M ops) | **0.00 B/op** (160 B total) | — | — | — | *(down from 23.16 B/op)* |
+| Raw `OrderBook` (`PrimitivePriceLadder`, 1M ops) | **4,670,697 ops/sec** | **0.100 µs** | **0.600 µs** | **1.900 µs** | **0.129 ms** |
+| Disruptor `4.0` peak saturated (1M ops) | **4,905,833 ops/sec** | *(full-ring queue)* | *(full-ring queue)* | *(full-ring queue)* | *(full-ring queue)* |
+| Disruptor `4.0` paced @ 250k/s (**ZGC**) | **249,989 ops/sec** | **0.300 µs** | **25.311 µs** | **173.567 µs** | **1.188 ms** |
+| Real TCP Netty WS (1,000 sockets × 100 ticks) | **145,706 frames/sec** | — | — | — | 100,000/100,000 delivered |
+| In-process Fan-Out (10k subs, 50 slow) | **11,624,110 msgs/sec** | — | — | — | 50/50 slow evicted |
 
-See [ADR 0002](docs/adr/0002-matching-engine-core.md) and [ADR 0006](docs/adr/0006-end-to-end-runtime-and-zgc-tuning.md) for exact conditions and interpretation.
+## What Broke & How We Fixed It
+- **Cross-thread JMM visibility race (`OrderBook.lastProcessedSequence`):** Plain `long` written at the *start* of `process()` let `awaitProcessed()` observe sequence numbers before trades completed. Fixed with `AtomicLong.setRelease(seq)` inside `finally` + `getAcquire()` and a 1,000-pair regression test ([ADR 0002](docs/adr/0002-matching-engine-core.md)).
+- **`TreeMap<Long>` hot-path boxing (`23.16 B/op`):** Replaced with `PrimitivePriceLadder` (Agrona `Long2ObjectHashMap` + intrusive sorted `PriceLevel` list) and pre-sized maps, dropping steady-state allocation to **160 bytes across 1M ops (`0.00 B/op`)** and cutting paced `p99.9` **50×** (`8.75 ms` → `173.6 µs`) under ZGC ([ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md)).
+- **OTel test shutdown trap (`InMemorySpanExporter`):** Closing `SdkTracerProvider` cleared buffered spans before assertion. Fixed with `forceFlush()` + read before `close()` ([ADR 0007](docs/adr/0007-production-adapters-grpc-websocket-otel.md)).
+- **Netty transitive minor version skew:** Lettuce `7.9` pulls Netty `4.2.17` while `netty-codec-http` uses `4.2.22`; keep separate service JVMs or import `netty-bom` in parent POM ([ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md)).
+
+See [ADR 0002](docs/adr/0002-matching-engine-core.md), [ADR 0006](docs/adr/0006-end-to-end-runtime-and-zgc-tuning.md), and [ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md) for exact conditions and methodology.
 
 ## Run Locally
 
