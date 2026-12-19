@@ -1,6 +1,8 @@
 package com.vortex.marketdata;
 
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -23,6 +25,7 @@ import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler.Han
 import io.netty.util.AttributeKey;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -81,26 +84,36 @@ public final class MarketDataWebSocketServer implements AutoCloseable {
      * Broadcasts a text frame directly to all writable connected WebSocket channels and records metrics
      * in {@link MarketDataBroadcaster}. Unwritable slow channels are closed immediately.
      */
+    /**
+     * Sends one message to every WebSocket subscriber (and to in-process subscribers of the broadcaster).
+     *
+     * <p>The JSON is UTF-8 encoded once into a shared buffer; each channel gets a reference-counted view of it
+     * ({@code retainedDuplicate}), so 10,000 subscribers cost one encode, not 10,000. A subscriber whose socket
+     * buffer is past the high-water mark is too slow to keep up: it is disconnected rather than allowed to
+     * grow memory without bound or slow everyone else down.
+     */
     public int broadcastText(final String jsonPayload) {
         broadcaster.broadcast(jsonPayload);
         int dropped = 0;
-        for (final var entry : channels.entrySet()) {
-            final Channel ch = entry.getValue();
-            if (!ch.isActive()) {
-                if (channels.remove(entry.getKey(), ch)) {
-                    broadcaster.unsubscribe(entry.getKey());
+        final ByteBuf encoded = Unpooled.copiedBuffer(jsonPayload, StandardCharsets.UTF_8);
+        try {
+            for (final var entry : channels.entrySet()) {
+                final Channel ch = entry.getValue();
+                if (!ch.isActive()) {
+                    channels.remove(entry.getKey(), ch);
+                    continue;
                 }
-                continue;
-            }
-            if (!ch.isWritable()) {
-                if (channels.remove(entry.getKey(), ch)) {
-                    broadcaster.unsubscribe(entry.getKey());
-                    ch.close();
-                    dropped++;
+                if (!ch.isWritable()) {
+                    if (channels.remove(entry.getKey(), ch)) {
+                        ch.close();
+                        dropped++;
+                    }
+                    continue;
                 }
-                continue;
+                ch.writeAndFlush(new TextWebSocketFrame(encoded.retainedDuplicate()), ch.voidPromise());
             }
-            ch.writeAndFlush(new TextWebSocketFrame(jsonPayload));
+        } finally {
+            encoded.release();
         }
         return dropped;
     }
@@ -128,8 +141,10 @@ public final class MarketDataWebSocketServer implements AutoCloseable {
             if (evt instanceof HandshakeComplete) {
                 final String sid = "ws-" + sessionSeq.getAndIncrement();
                 ctx.channel().attr(SESSION_ID_KEY).set(sid);
+                // WebSocket subscribers are served straight from the socket (backpressure via isWritable).
+                // They must NOT also get an in-process broadcaster queue: nothing drains it, so it would fill
+                // and disconnect every client after <queue capacity> messages.
                 channels.put(sid, ctx.channel());
-                broadcaster.subscribe(sid, reason -> ctx.channel().close());
             }
             super.userEventTriggered(ctx, evt);
         }

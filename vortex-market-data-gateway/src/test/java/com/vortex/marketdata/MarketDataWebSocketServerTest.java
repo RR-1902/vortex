@@ -58,4 +58,39 @@ class MarketDataWebSocketServerTest {
             closeFuture.get(3, TimeUnit.SECONDS);
         }
     }
+
+    @Test
+    void longLivedSubscriberKeepsReceivingWellPastTheInProcessQueueSize() throws Exception {
+        // In-process queue capacity 32; a WebSocket client must not be capped by it.
+        final MarketDataBroadcaster broadcaster = new MarketDataBroadcaster(32);
+        try (MarketDataWebSocketServer server = new MarketDataWebSocketServer(broadcaster, 2)) {
+            server.start(0);
+            final int messages = 500;
+            final CountDownLatch all = new CountDownLatch(messages);
+            final WebSocket ws = HttpClient.newHttpClient().newWebSocketBuilder()
+                    .buildAsync(URI.create("ws://127.0.0.1:" + server.port() + MarketDataWebSocketServer.WS_PATH),
+                            new WebSocket.Listener() {
+                                @Override
+                                public CompletionStage<?> onText(final WebSocket webSocket, final CharSequence data,
+                                                                 final boolean last) {
+                                    all.countDown();
+                                    return WebSocket.Listener.super.onText(webSocket, data, last);
+                                }
+                            })
+                    .get(5, TimeUnit.SECONDS);
+            final long deadline = System.currentTimeMillis() + 3_000;
+            while (server.connectedChannels() < 1 && System.currentTimeMillis() < deadline) {
+                Thread.onSpinWait();
+            }
+
+            for (int i = 0; i < messages; i++) {
+                server.broadcastText("{\"type\":\"tick\",\"seq\":" + i + "}");
+                Thread.sleep(1L); // a steady feed, not a burst: this is about lifetime, not backpressure
+            }
+
+            assertTrue(all.await(10, TimeUnit.SECONDS), "only " + (messages - all.getCount()) + " of " + messages + " arrived");
+            assertEquals(1, server.connectedChannels(), "the subscriber must still be connected");
+            ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(3, TimeUnit.SECONDS);
+        }
+    }
 }
