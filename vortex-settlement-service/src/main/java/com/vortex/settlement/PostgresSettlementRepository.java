@@ -13,11 +13,19 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Production PostgreSQL 18.7 JDBC settlement repository executing serializable ACID transactions
- * against {@code schema.sql}.
+ * Production PostgreSQL 18.7 JDBC settlement repository: ACID transactions against {@code schema.sql}
+ * using pessimistic row locking (see docs/adr/0009-live-infra-verification.md).
+ *
+ * <p>Isolation is READ COMMITTED + {@code SELECT ... FOR UPDATE} on exactly the rows being changed.
+ * SERIALIZABLE (SSI) was run live and rejected: under 16 threads on 20 hot accounts, settlements kept
+ * failing with 40001 even after 20 retries (false-positive conflicts from page-level read tracking). Row locks already rule out lost updates, and the
+ * {@code processed_events} primary key rules out double-applying an event.
  *
  * <p>Guarantees inside one database transaction:
  * <ul>
@@ -30,6 +38,11 @@ import java.util.Objects;
 public final class PostgresSettlementRepository {
     private static final String INSERT_PROCESSED_SQL =
             "INSERT INTO processed_events (event_id, event_type) VALUES (?, 'TRADE_EXECUTED') ON CONFLICT DO NOTHING";
+    private static final String INSERT_PROCESSED_TYPED_SQL =
+            "INSERT INTO processed_events (event_id, event_type) VALUES (?, ?) ON CONFLICT DO NOTHING";
+    private static final String INSERT_BALANCE_LEDGER_SQL =
+            "INSERT INTO ledger_entries (trade_id, account_id, asset, bucket, delta, reason) "
+                    + "VALUES (NULL, ?, ?, ?, ?, ?)";
     private static final String INSERT_TRADE_SQL =
             "INSERT INTO trades (trade_id, event_id, symbol_id, buy_order_id, sell_order_id, "
                     + "buyer_account_id, seller_account_id, price, quantity, base_asset, quote_asset) "
@@ -55,13 +68,37 @@ public final class PostgresSettlementRepository {
                     + "GROUP BY a.account_id, a.asset, a.available, a.locked "
                     + "HAVING (a.available + a.locked) <> COALESCE(SUM(l.delta), 0)";
 
+    private static final int ISOLATION = Connection.TRANSACTION_READ_COMMITTED;
+    private static final int MAX_ATTEMPTS = 20;
+    private static final long BASE_BACKOFF_MILLIS = 1L;
+
+    /** Total row key used to give every transaction the same lock order. */
+    private record AccountAsset(long accountId, String asset) implements Comparable<AccountAsset> {
+        @Override
+        public int compareTo(final AccountAsset o) {
+            final int byAccount = Long.compare(accountId, o.accountId);
+            return byAccount != 0 ? byAccount : asset.compareTo(o.asset);
+        }
+    }
+
     private final DataSource dataSource;
+    private final AtomicLong attempts = new AtomicLong();
+    private final AtomicLong transactions = new AtomicLong();
 
     public PostgresSettlementRepository(final DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
     }
 
+    /**
+     * Settles one trade. Postgres may still pick a transaction as a deadlock victim (40P01), e.g. two
+     * concurrent redeliveries of the same event; that is safe to retry, so retrying lives here.
+     */
     public SettlementResult settleTrade(final TradeExecutedMessage trade, final SymbolConfig symbol)
+            throws SQLException {
+        return withRetry(() -> settleTradeOnce(trade, symbol));
+    }
+
+    private SettlementResult settleTradeOnce(final TradeExecutedMessage trade, final SymbolConfig symbol)
             throws SQLException {
         final BigDecimal price = BigDecimal.valueOf(trade.price());
         final BigDecimal qty = BigDecimal.valueOf(trade.quantity());
@@ -69,7 +106,7 @@ public final class PostgresSettlementRepository {
 
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
-            conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            conn.setTransactionIsolation(ISOLATION);
             try {
                 if (!markEventProcessed(conn, trade.eventId())) {
                     conn.rollback();
@@ -78,21 +115,29 @@ public final class PostgresSettlementRepository {
 
                 insertTrade(conn, trade, symbol, price, qty);
 
-                ensureAccount(conn, trade.buyerAccountId(), symbol.quoteAsset());
-                ensureAccount(conn, trade.sellerAccountId(), symbol.quoteAsset());
-                ensureAccount(conn, trade.sellerAccountId(), symbol.baseAsset());
-                ensureAccount(conn, trade.buyerAccountId(), symbol.baseAsset());
-
-                final BigDecimal[] buyerQuote = lockAccount(conn, trade.buyerAccountId(), symbol.quoteAsset());
+                // Lock all four rows in one global order (account_id, asset) so two trades touching the
+                // same accounts in opposite directions can never wait on each other (deadlock).
+                final Map<AccountAsset, BigDecimal[]> rows = new TreeMap<>();
+                rows.put(new AccountAsset(trade.buyerAccountId(), symbol.quoteAsset()), null);
+                rows.put(new AccountAsset(trade.sellerAccountId(), symbol.quoteAsset()), null);
+                rows.put(new AccountAsset(trade.sellerAccountId(), symbol.baseAsset()), null);
+                rows.put(new AccountAsset(trade.buyerAccountId(), symbol.baseAsset()), null);
+                for (final AccountAsset key : rows.keySet()) {
+                    ensureAccount(conn, key.accountId(), key.asset());
+                }
+                for (final Map.Entry<AccountAsset, BigDecimal[]> e : rows.entrySet()) {
+                    e.setValue(lockAccount(conn, e.getKey().accountId(), e.getKey().asset()));
+                }
+                final BigDecimal[] buyerQuote = rows.get(new AccountAsset(trade.buyerAccountId(), symbol.quoteAsset()));
+                final BigDecimal[] sellerBase = rows.get(new AccountAsset(trade.sellerAccountId(), symbol.baseAsset()));
+                final BigDecimal[] sellerQuote = rows.get(new AccountAsset(trade.sellerAccountId(), symbol.quoteAsset()));
+                final BigDecimal[] buyerBase = rows.get(new AccountAsset(trade.buyerAccountId(), symbol.baseAsset()));
                 if (buyerQuote[1].compareTo(notional) < 0) {
                     throw new InsufficientFundsException("Buyer locked quote insufficient for trade " + trade.tradeId());
                 }
-                final BigDecimal[] sellerBase = lockAccount(conn, trade.sellerAccountId(), symbol.baseAsset());
                 if (sellerBase[1].compareTo(qty) < 0) {
                     throw new InsufficientFundsException("Seller locked base insufficient for trade " + trade.tradeId());
                 }
-                final BigDecimal[] sellerQuote = lockAccount(conn, trade.sellerAccountId(), symbol.quoteAsset());
-                final BigDecimal[] buyerBase = lockAccount(conn, trade.buyerAccountId(), symbol.baseAsset());
 
                 updateAccount(conn, trade.buyerAccountId(), symbol.quoteAsset(),
                         buyerQuote[0], buyerQuote[1].subtract(notional));
@@ -121,6 +166,101 @@ public final class PostgresSettlementRepository {
                 throw e;
             }
         }
+    }
+
+    /** Credits new funds to {@code available}. Returns {@code false} if {@code eventId} was already applied. */
+    public boolean deposit(final String eventId, final long accountId, final String asset, final long amount)
+            throws SQLException {
+        return applyBalanceMove(eventId, "DEPOSIT", accountId, asset, amount, 0L);
+    }
+
+    /** Moves an order's hold from {@code available} to {@code locked}. Idempotent per {@code eventId}. */
+    public boolean lockFunds(final String eventId, final long accountId, final String asset, final long amount)
+            throws SQLException {
+        return applyBalanceMove(eventId, "ORDER_HOLD", accountId, asset, -amount, amount);
+    }
+
+    /** Returns the unspent rest of an order's hold from {@code locked} to {@code available}. Idempotent. */
+    public boolean releaseFunds(final String eventId, final long accountId, final String asset, final long amount)
+            throws SQLException {
+        return applyBalanceMove(eventId, "ORDER_RELEASE", accountId, asset, amount, -amount);
+    }
+
+    /**
+     * One serializable transaction: dedupe on {@code eventId}, lock the account row, apply the deltas,
+     * and write one ledger row per non-zero bucket delta so {@code SUM(delta) == available + locked} holds.
+     */
+    private boolean applyBalanceMove(final String eventId, final String reason, final long accountId,
+                                     final String asset, final long availableDelta, final long lockedDelta)
+            throws SQLException {
+        return withRetry(() -> applyBalanceMoveOnce(eventId, reason, accountId, asset, availableDelta, lockedDelta));
+    }
+
+    private boolean applyBalanceMoveOnce(final String eventId, final String reason, final long accountId,
+                                         final String asset, final long availableDelta, final long lockedDelta)
+            throws SQLException {
+        if (availableDelta == 0L && lockedDelta == 0L) {
+            throw new IllegalArgumentException("balance move must change something");
+        }
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setAutoCommit(false);
+            conn.setTransactionIsolation(ISOLATION);
+            try {
+                try (PreparedStatement ps = conn.prepareStatement(INSERT_PROCESSED_TYPED_SQL)) {
+                    ps.setString(1, eventId);
+                    ps.setString(2, reason);
+                    if (ps.executeUpdate() == 0) {
+                        conn.rollback();
+                        return false;
+                    }
+                }
+                ensureAccount(conn, accountId, asset);
+                final BigDecimal[] cur = lockAccount(conn, accountId, asset);
+                final BigDecimal newAvailable = cur[0].add(BigDecimal.valueOf(availableDelta));
+                final BigDecimal newLocked = cur[1].add(BigDecimal.valueOf(lockedDelta));
+                if (newAvailable.signum() < 0 || newLocked.signum() < 0) {
+                    throw new InsufficientFundsException(reason + " would make " + accountId + "/" + asset + " negative");
+                }
+                updateAccount(conn, accountId, asset, newAvailable, newLocked);
+                if (availableDelta != 0L) {
+                    insertBalanceLedger(conn, accountId, asset, "AVAILABLE", availableDelta, reason);
+                }
+                if (lockedDelta != 0L) {
+                    insertBalanceLedger(conn, accountId, asset, "LOCKED", lockedDelta, reason);
+                }
+                conn.commit();
+                return true;
+            } catch (final RuntimeException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    private static void insertBalanceLedger(final Connection conn, final long accountId, final String asset,
+                                            final String bucket, final long delta, final String reason)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_BALANCE_LEDGER_SQL)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, asset);
+            ps.setString(3, bucket);
+            ps.setBigDecimal(4, BigDecimal.valueOf(delta));
+            ps.setString(5, reason);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Transactions retried after a serialization failure or deadlock, since this repository was created. */
+    public long retryCount() {
+        return attempts.get() - transactions.get();
+    }
+
+    private <T> T withRetry(final SerializableRetry.SqlSupplier<T> action) throws SQLException {
+        transactions.incrementAndGet();
+        return SerializableRetry.runWithRetry(MAX_ATTEMPTS, BASE_BACKOFF_MILLIS, () -> {
+            attempts.incrementAndGet();
+            return action.execute();
+        });
     }
 
     public List<ReconciliationWorker.DriftFinding> findAccountDrift() throws SQLException {
