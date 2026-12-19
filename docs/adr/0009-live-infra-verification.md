@@ -33,7 +33,7 @@ Retrying (`40001` / `40P01`) now lives inside the repository so no caller can fo
 
 | Test | Result |
 | :--- | :--- |
-| Kafka crash recovery: 300,000 orders, engine run as its own OS process, force-killed (`destroyForcibly`, no hooks, no final snapshot) at offset 150,417 | Restarted from snapshot at offset 150,000, replayed 150,000 records in 2.33 s; final book **identical** to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids |
+| Kafka crash recovery: 300,000 orders, engine run as its own OS process, force-killed (`destroyForcibly`, no hooks, no final snapshot) at offset 150,417 | Restarted from snapshot at offset 150,000, replayed 150,000 records in 2.3–4.4 s (two runs; kills at 150,417 and 150,929); final book **identical** to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids |
 | Postgres: 2,000 trades, 16 threads, 20 hot accounts | All settled, 0 retries, total USD and BTC conserved, every trade's legs sum to 0, 0 account drift; 75–83 trades/s (see Risks) |
 | Postgres: duplicate trade and duplicate deposit | `DUPLICATE_IGNORED` / no-op |
 | Redis Lua: 16,000 concurrent reserves from 32 threads on funds for exactly 1,428 holds | Exactly 1,428 reserved, 0 overspend, funds conserved; 7.6k–8.8k ops/s |
@@ -51,7 +51,7 @@ The saturated run's multi-millisecond "latency" is time spent queued in a full r
 
 ## Risks & open items
 
-- **Settlement throughput on this dev machine is bounded by Docker Desktop's port forwarder, not by Vortex.** Without a pool: 75–83 trades/s (a new connection costs 13.7 ms). With HikariCP 7.1.0 (fixed pool of 16): 129–138 trades/s on 20 hot accounts, 190–225 on 200 accounts, 0 retries, funds conserved. A contention-free run still took 48.6 ms per settlement on one thread, so the remaining cost is transport: the same `BEGIN` + 20 statements + `COMMIT` measured **5.1 ms** inside the container and **63.6 ms** through the Windows port forwarder (`pgbench -M extended`). Commit fsync was ruled out (~1.5 ms). Next: measure from inside the Docker network or on Linux, and cut round trips per settlement (~22 today).
+- **Settlement throughput on this dev machine is bounded by Docker Desktop's port forwarder, not by Vortex.** Without a pool: 75–83 trades/s (a new connection costs 13.7 ms). With HikariCP 7.1.0 (fixed pool of 16): 115–138 trades/s on 20 hot accounts, 190–225 on 200 accounts, 0 retries, funds conserved. A contention-free run still took 48.6 ms per settlement on one thread, so the remaining cost is transport: the same `BEGIN` + 20 statements + `COMMIT` measured **5.1 ms** inside the container and **63.6 ms** through the Windows port forwarder (`pgbench -M extended`). Commit fsync was ruled out (~1.5 ms). Next: measure from inside the Docker network or on Linux, and cut round trips per settlement (~22 today).
 - **WebSocket scale is not proven.** The server accepted 6,000 plain TCP sockets, and every run that connected delivered all frames, but the JDK `HttpClient` load generator fails to connect in roughly 1 of 5 runs even at 1,000 sockets on Windows. A Netty-based load client is needed before any 10k claim.
 - **Output-event loss on crash is fixed by ordering but not fault-injected.** The crash test checks book state and trade ids, not the outbound topics.
 - **Deep-book ladder cost.** `PrimitivePriceLadder.insert` walks levels linearly; benchmarks use ~100 levels.

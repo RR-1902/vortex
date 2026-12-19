@@ -34,13 +34,13 @@ Measured on an Intel Core i5-1345U laptop (10 cores / 12 threads, 32 GB), Window
 
 | Claim | Evidence |
 | :--- | :--- |
-| **Crash recovery, zero state drift** | 300,000 orders; engine run as a separate OS process and force-killed at offset 150,417 (no shutdown hooks, no final snapshot). Restart loaded the snapshot at 150,000, replayed 150,000 records from Kafka in 2.33 s, and rebuilt a book identical to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids. |
+| **Crash recovery, zero state drift** | 300,000 orders; engine run as a separate OS process and force-killed at offset 150,417 (no shutdown hooks, no final snapshot). Restart loaded the snapshot at 150,000, replayed 150,000 records from Kafka in 2.3–4.4 s (two runs), and rebuilt a book identical to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids. |
 | **No double-spend** | Partial fill + cancel, price improvement and reused order ids keep the risk store and the ledger equal to the unit (`HoldAccountingTest`, mutation-checked). |
 | **Atomic pre-trade holds (Redis Lua)** | 16,000 concurrent reserves from 32 threads on funds for exactly 1,428 holds: exactly 1,428 succeed, 0 overspend. |
 | **Exactly-once, balanced ledger (PostgreSQL)** | 2,000 trades settled by 16 threads across 20 hot accounts: 0 deadlocks, funds conserved, every trade's legs sum to 0, 0 drift; redelivered events are ignored. |
 | **Matching speed** (median of 5 runs) | Raw book 3.73M orders/s, p99 0.7 µs, p99.9 2.4 µs. Disruptor at a steady 250k orders/s: p99 16.8 µs, p99.9 139 µs. Disruptor peak 4.27M orders/s. |
 
-**Known limits (not yet resume claims):** settlement throughput on this Windows laptop is capped by Docker Desktop's port forwarder (the same transaction takes 5.1 ms inside the container vs 63.6 ms through the forwarder), so no settlement trades/s figure is quoted yet; the HikariCP pool gave 1.7× (75–83 → 129–138 trades/s on hot accounts); WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
+**Known limits (not yet resume claims):** settlement throughput on this Windows laptop is capped by Docker Desktop's port forwarder (the same transaction takes 5.1 ms inside the container vs 63.6 ms through the forwarder), so no settlement trades/s figure is quoted yet; the HikariCP pool gave 1.7× (75–83 → 115–138 trades/s on hot accounts); WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
 
 ## Earlier Benchmark Notes (Phase 7, superseded by the verified table above)
 
