@@ -5,15 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older, now-irrelevant run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      # v7 includes the fix for SHA-256 repositories (actions/checkout#2439, released in v6.0.3);
+      # v4 fails with "couldn't find remote ref" on this repo.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
           cache: maven
-      - name: Build and run full test suite
-        run: chmod +x mvnw && ./mvnw test -B
+      # Unit + integration tests. The live Kafka/PostgreSQL/Redis tests skip themselves
+      # unless VORTEX_LIVE=1, so CI needs no Docker services.
+      - name: Build and test
+        run: chmod +x mvnw && ./mvnw -B -ntp test
