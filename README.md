@@ -26,7 +26,7 @@ Every architectural, concurrency, data-structure, and trade-off decision is reco
 | `vortex-market-data-gateway` | 4, 6–7 | `L2OrderBookView`, backpressure `MarketDataBroadcaster`, Netty `4.2.22` `MarketDataWebSocketServer`, `WebSocketLoadBenchmark`, `VortexMetrics` | 4 |
 | `vortex-exchange-app` | 5 | Runnable Virtual-Thread HTTP server (`VortexHttpServer`), full end-to-end node (`VortexExchangeNode`), HTTP integration test, G1GC vs ZGC & 10k-subscriber `ScaleBenchmark` | 1 |
 
-Test suite: **45 tests**. `mvn test` runs 40 and skips the 5 live-infrastructure tests; `VORTEX_LIVE=1` runs all 45 against the Docker stack (all pass, 2026-12-19).
+Test suite: **47 tests**. `mvn test` runs 40 and skips the 7 live-infrastructure tests; `VORTEX_LIVE=1` runs all 47 against the Docker stack (all pass, 2026-12-19).
 
 ## Verified Results (live Docker stack, 2026-12-19)
 
@@ -40,7 +40,7 @@ Measured on an Intel Core i5-1345U laptop (10 cores / 12 threads, 32 GB), Window
 | **Exactly-once, balanced ledger (PostgreSQL)** | 2,000 trades settled by 16 threads across 20 hot accounts: 0 deadlocks, funds conserved, every trade's legs sum to 0, 0 drift; redelivered events are ignored. |
 | **Matching speed** (median of 5 runs) | Raw book 3.73M orders/s, p99 0.7 µs, p99.9 2.4 µs. Disruptor at a steady 250k orders/s: p99 16.8 µs, p99.9 139 µs. Disruptor peak 4.27M orders/s. |
 
-**Known limits (not yet resume claims):** settlement runs at 75–83 trades/s (no connection pool yet: a new connection costs 13.7 ms); WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
+**Known limits (not yet resume claims):** settlement throughput on this Windows laptop is capped by Docker Desktop's port forwarder (the same transaction takes 5.1 ms inside the container vs 63.6 ms through the forwarder), so no settlement trades/s figure is quoted yet; the HikariCP pool gave 1.7× (75–83 → 129–138 trades/s on hot accounts); WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
 
 ## Earlier Benchmark Notes (Phase 7, superseded by the verified table above)
 

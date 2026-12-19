@@ -3,9 +3,10 @@ package com.vortex.settlement;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.settlement.DoubleEntryLedgerService.SettlementResult;
+import com.zaxxer.hikari.HikariDataSource;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.postgresql.ds.PGSimpleDataSource;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -29,7 +30,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  */
 class PostgresSettlementLiveTest {
     private static final SymbolConfig BTC_USD = new SymbolConfig(1, "BTC-USD", "BTC", "USD", 100L, 1L);
-    private static PGSimpleDataSource ds;
+    private static HikariDataSource ds;
     private static PostgresSettlementRepository repo;
     // Unique id space per run so reruns never collide with rows from earlier runs.
     private static final long RUN = System.currentTimeMillis() % 1_000_000L * 1_000L;
@@ -37,11 +38,16 @@ class PostgresSettlementLiveTest {
     @BeforeAll
     static void connect() {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
-        ds = new PGSimpleDataSource();
-        ds.setUrl("jdbc:postgresql://127.0.0.1:5432/vortex");
-        ds.setUser(System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"));
-        ds.setPassword(System.getenv("VORTEX_DB_PASSWORD"));
+        ds = PostgresDataSources.pooled("jdbc:postgresql://127.0.0.1:5432/vortex",
+                System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 16);
         repo = new PostgresSettlementRepository(ds);
+    }
+
+    @AfterAll
+    static void closePool() {
+        if (ds != null) {
+            ds.close();
+        }
     }
 
     @Test
@@ -65,10 +71,67 @@ class PostgresSettlementLiveTest {
         assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
     }
 
+    /** Worst case: 20 accounts, so most concurrent trades queue on the same rows. */
     @Test
     void concurrentSettlementOnHotAccountsKeepsFundsConservedAndLedgerBalanced() throws Exception {
-        final int accounts = 20, trades = 2_000, threads = 16;
-        final long base = RUN + 100;
+        runConcurrentSettlement(20, RUN + 100, RUN + 10_000);
+    }
+
+    /** Wider spread: 200 accounts, so throughput is bounded by round trips more than by row locks. */
+    @Test
+    void concurrentSettlementOnManyAccountsKeepsFundsConservedAndLedgerBalanced() throws Exception {
+        runConcurrentSettlement(200, RUN + 300, RUN + 20_000);
+    }
+
+    /**
+     * Diagnostic: every thread settles between its own two accounts, so no two transactions ever want
+     * the same row. Comparing 1 thread with 16 separates transport/DB capacity from row-lock contention.
+     */
+    @Test
+    void contentionFreeSettlementScaling() throws Exception {
+        for (final int threads : new int[]{1, 16}) {
+            final int perThread = threads == 1 ? 300 : 150;
+            final long base = RUN + 50_000L + threads * 100L;
+            for (int t = 0; t < threads; t++) {
+                final long buyer = base + t * 2L, seller = buyer + 1;
+                repo.deposit("p-u-" + buyer, buyer, "USD", 1_000_000_000L);
+                repo.lockFunds("p-lu-" + buyer, buyer, "USD", 1_000_000_000L);
+                repo.deposit("p-b-" + seller, seller, "BTC", 1_000_000L);
+                repo.lockFunds("p-lb-" + seller, seller, "BTC", 1_000_000L);
+            }
+            final ExecutorService pool = Executors.newFixedThreadPool(threads);
+            final double secs;
+            try {
+                final List<Future<?>> done = new ArrayList<>();
+                final long start = System.nanoTime();
+                for (int t = 0; t < threads; t++) {
+                    final long buyer = base + t * 2L, seller = buyer + 1;
+                    final long idBase = RUN + 100_000L + threads * 10_000L + t * 1_000L;
+                    done.add(pool.submit(() -> {
+                        for (int i = 0; i < perThread; i++) {
+                            assertEquals(SettlementResult.SETTLED,
+                                    repo.settleTrade(trade(idBase + i, buyer, seller, 100L, 1L), BTC_USD));
+                        }
+                        return null;
+                    }));
+                }
+                for (final Future<?> f : done) {
+                    f.get();
+                }
+                secs = (System.nanoTime() - start) / 1e9;
+            } finally {
+                pool.shutdownNow();
+            }
+            final int n = threads * perThread;
+            System.out.printf("[LIVE postgres, pooled] no contention, %2d threads: %d trades in %.2fs = %.0f "
+                    + "trades/s, %.1f ms per settlement%n", threads, n, secs, n / secs, secs * 1000 / perThread);
+        }
+        assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
+    }
+
+    private void runConcurrentSettlement(final int accounts, final long base, final long tradeIdBase)
+            throws Exception {
+        final int trades = 2_000, threads = 16;
         for (int i = 0; i < accounts; i++) {
             final long acct = base + i;
             repo.deposit("cdep-u-" + acct, acct, "USD", 10_000_000L);
@@ -87,7 +150,7 @@ class PostgresSettlementLiveTest {
             for (int t = 0; t < trades; t++) {
                 final int b = ThreadLocalRandom.current().nextInt(accounts);
                 final int s = (b + 1 + ThreadLocalRandom.current().nextInt(accounts - 1)) % accounts;
-                final TradeExecutedMessage msg = trade(RUN + 10_000 + t, base + b, base + s, 100L, 1L);
+                final TradeExecutedMessage msg = trade(tradeIdBase + t, base + b, base + s, 100L, 1L);
                 results.add(pool.submit(() -> repo.settleTrade(msg, BTC_USD)));
             }
             for (final Future<SettlementResult> f : results) {
@@ -98,7 +161,7 @@ class PostgresSettlementLiveTest {
             pool.shutdownNow(); // never leave workers running into the next test
         }
 
-        System.out.printf("[LIVE postgres] %d trades, %d threads, %d hot accounts: %.2fs, %.0f trades/s, "
+        System.out.printf("[LIVE postgres, pooled] %d trades, %d threads, %d accounts: %.2fs, %.0f trades/s, "
                         + "%d serialization/deadlock retries%n",
                 trades, threads, accounts, secs, trades / secs, repo.retryCount() - retriesBefore);
 

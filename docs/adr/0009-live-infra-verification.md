@@ -51,7 +51,7 @@ The saturated run's multi-millisecond "latency" is time spent queued in a full r
 
 ## Risks & open items
 
-- **Settlement throughput is low (75–83 trades/s).** Measured cause: a new JDBC connection costs 13.7 ms vs 0.85 ms for a query on a reused one, and the repository opens one per transaction. Needs a connection pool (new dependency, pending owner approval) and fewer round trips.
+- **Settlement throughput on this dev machine is bounded by Docker Desktop's port forwarder, not by Vortex.** Without a pool: 75–83 trades/s (a new connection costs 13.7 ms). With HikariCP 7.1.0 (fixed pool of 16): 129–138 trades/s on 20 hot accounts, 190–225 on 200 accounts, 0 retries, funds conserved. A contention-free run still took 48.6 ms per settlement on one thread, so the remaining cost is transport: the same `BEGIN` + 20 statements + `COMMIT` measured **5.1 ms** inside the container and **63.6 ms** through the Windows port forwarder (`pgbench -M extended`). Commit fsync was ruled out (~1.5 ms). Next: measure from inside the Docker network or on Linux, and cut round trips per settlement (~22 today).
 - **WebSocket scale is not proven.** The server accepted 6,000 plain TCP sockets, and every run that connected delivered all frames, but the JDK `HttpClient` load generator fails to connect in roughly 1 of 5 runs even at 1,000 sockets on Windows. A Netty-based load client is needed before any 10k claim.
 - **Output-event loss on crash is fixed by ordering but not fault-injected.** The crash test checks book state and trade ids, not the outbound topics.
 - **Deep-book ladder cost.** `PrimitivePriceLadder.insert` walks levels linearly; benchmarks use ~100 levels.
