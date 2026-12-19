@@ -16,6 +16,10 @@ public interface EventPublisher extends AutoCloseable {
 
     void publishDlq(String key, byte[] rawPayload, String reason);
 
+    /** Blocks until every event published so far is durably stored. Called before snapshots and offset commits. */
+    default void flush() {
+    }
+
     @Override
     default void close() {
     }

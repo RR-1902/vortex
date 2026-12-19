@@ -72,11 +72,44 @@ public final class EventSourcedMatchingRunner {
         this.orderBook = new OrderBook(symbolId, new PublishingListener(), orderCapacity, priceLevelCapacity);
     }
 
+    /** Result of loading the latest snapshot: where log replay must resume. */
+    public record SnapshotRestore(boolean loaded, boolean corrupted, long checkpointOffset) {
+        public long resumeOffset() {
+            return checkpointOffset + 1L;
+        }
+    }
+
     public RecoveryReport recover(final List<InboundRecord> log) throws IOException {
+        final SnapshotRestore restore = restoreFromSnapshot();
+        final long checkpointOffset = restore.checkpointOffset();
+
+        long skipped = 0L;
+        long replayed = 0L;
+        long dlq = 0L;
+
+        for (final InboundRecord record : log) {
+            if (record.offset() <= checkpointOffset) {
+                skipped++;
+                continue;
+            }
+            if (applyRecord(record)) {
+                replayed++;
+            } else {
+                dlq++;
+            }
+        }
+
+        return new RecoveryReport(restore.loaded(), restore.corrupted(), restore.resumeOffset(), skipped, replayed, dlq);
+    }
+
+    /**
+     * Rebuilds the book from the latest valid snapshot (without republishing its events).
+     * A corrupted snapshot falls back to an empty book, so replay must start from offset 0.
+     */
+    public SnapshotRestore restoreFromSnapshot() throws IOException {
         boolean loaded = false;
         boolean corrupted = false;
         long checkpointOffset = -1L;
-
         try {
             final Optional<OrderBookSnapshot> snap = snapshotStore.load(symbolId);
             if (snap.isPresent()) {
@@ -96,24 +129,7 @@ public final class EventSourcedMatchingRunner {
             corrupted = true;
             checkpointOffset = -1L;
         }
-
-        long skipped = 0L;
-        long replayed = 0L;
-        long dlq = 0L;
-
-        for (final InboundRecord record : log) {
-            if (record.offset() <= checkpointOffset) {
-                skipped++;
-                continue;
-            }
-            if (applyRecord(record)) {
-                replayed++;
-            } else {
-                dlq++;
-            }
-        }
-
-        return new RecoveryReport(loaded, corrupted, checkpointOffset + 1L, skipped, replayed, dlq);
+        return new SnapshotRestore(loaded, corrupted, checkpointOffset);
     }
 
     public boolean applyRecord(final InboundRecord record) {
@@ -144,7 +160,12 @@ public final class EventSourcedMatchingRunner {
         return true;
     }
 
+    /**
+     * Flushes outbound events first: a snapshot claims "everything up to offset N is done", so the events
+     * produced by those N records must already be durable, or a crash would lose them for good.
+     */
     public void saveSnapshot() throws IOException {
+        publisher.flush();
         snapshotStore.save(orderBook.snapshot());
     }
 

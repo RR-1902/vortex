@@ -66,6 +66,7 @@ public final class KafkaEventPublisher implements EventPublisher {
         producer.send(record);
     }
 
+    @Override
     public void flush() {
         producer.flush();
     }
