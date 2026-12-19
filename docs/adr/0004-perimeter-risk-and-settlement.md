@@ -2,7 +2,7 @@
 
 - **Status**: Accepted, amended by [ADR 0009](0009-live-infra-verification.md)
 - **Date**: 2026-12-19
-- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
+- **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-api-gateway`, `vortex-risk-engine`, `vortex-settlement-service`
 
 ## Context

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-19
-- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
+- **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-contracts`, `vortex-risk-engine`, `vortex-settlement-service`, `vortex-api-gateway`, `vortex-market-data-gateway`
 
 ## Context

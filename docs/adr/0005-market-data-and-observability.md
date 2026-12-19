@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-19
-- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
+- **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-market-data-gateway`, `observability/`
 
 ## Context
