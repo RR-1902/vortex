@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Runs against the real PostgreSQL from docker-compose. Skipped unless {@code VORTEX_LIVE=1}.
- * Needs {@code VORTEX_DB_USER} / {@code VORTEX_DB_PASSWORD} (from .env).
+ * Needs {@code VORTEX_DB_USER} / {@code VORTEX_DB_PASSWORD} (from .env); {@code VORTEX_DB_URL} optional.
  */
 class PostgresSettlementLiveTest {
     private static final SymbolConfig BTC_USD = new SymbolConfig(1, "BTC-USD", "BTC", "USD", 100L, 1L);
@@ -38,7 +38,9 @@ class PostgresSettlementLiveTest {
     @BeforeAll
     static void connect() {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
-        ds = PostgresDataSources.pooled("jdbc:postgresql://127.0.0.1:5432/vortex",
+        // VORTEX_DB_URL lets the same test run from inside the Docker network (jdbc:postgresql://postgres:5432/vortex).
+        ds = PostgresDataSources.pooled(
+                System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
                 System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 16);
         repo = new PostgresSettlementRepository(ds);
     }
