@@ -153,7 +153,8 @@ class CrashRecoveryReplayTest {
                 final String type = b >= 97 ? "MARKET" : "LIMIT";
                 final String tif = b >= 97 ? "IOC" : (b >= 94 ? "IOC" : "GTC");
                 msg = new OrderCommandMessage("evt-" + id, "NEW_ORDER", SYM_ID, SYMBOL,
-                        id, acct, side, type, tif, "CANCEL_RESTING", type.equals("MARKET") ? 0L : price, qty, id, id);
+                        id, acct, side, type, tif, "CANCEL_RESTING",
+                        type.equals("MARKET") ? ("BUY".equals(side) ? 2L * price * qty : 0L) : price, qty, id, id);
             }
             log.add(new InboundRecord(i, SYMBOL, VortexWireCodec.encodeOrderCommand(msg)));
         }

@@ -233,8 +233,9 @@ public final class MatchingEngineBenchmark {
                     StpMode.CANCEL_RESTING, BASE_PRICE + offset, qty, 0L, id);
         } else {
             // Market order
+            // MARKET BUY carries a spending cap; 2x the reference price never binds, so the mix matches earlier runs.
             cmd.setNewOrder(SYMBOL_ID, id, accountId, side, OrderType.MARKET, TimeInForce.IOC,
-                    StpMode.CANCEL_RESTING, 0L, qty, 0L, id);
+                    StpMode.CANCEL_RESTING, marketCap(side, qty), qty, 0L, id);
         }
     }
 
@@ -267,8 +268,12 @@ public final class MatchingEngineBenchmark {
                     StpMode.CANCEL_RESTING, BASE_PRICE + offset, qty, submitNanos, id);
         } else {
             engine.submitNewOrder(id, accountId, side, OrderType.MARKET, TimeInForce.IOC,
-                    StpMode.CANCEL_RESTING, 0L, qty, submitNanos, id);
+                    StpMode.CANCEL_RESTING, marketCap(side, qty), qty, submitNanos, id);
         }
+    }
+
+    private static long marketCap(final Side side, final long qty) {
+        return side == Side.BUY ? 2L * BASE_PRICE * qty : 0L;
     }
 
     private static void printReport(

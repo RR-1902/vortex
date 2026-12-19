@@ -163,6 +163,55 @@ class OrderBookTest {
     }
 
     @Test
+    void marketBuyStopsFillingAtItsSpendingCap() {
+        submitLimit(1, 10, Side.SELL, 100_00, 5, TimeInForce.GTC);
+        submitLimit(2, 11, Side.SELL, 110_00, 5, TimeInForce.GTC);
+        listener.clear();
+
+        // Budget covers 5 @ 100.00 (500.00) + 4 @ 110.00 (440.00) + 0.50 spare, not a 10th unit.
+        submitMarket(3, 20, Side.BUY, 10, TimeInForce.IOC, 94_050);
+
+        assertEquals(2, listener.trades.size());
+        assertTrade(listener.trades.get(0), 3, 1, 100_00, 5, Side.BUY);
+        assertTrade(listener.trades.get(1), 3, 2, 110_00, 4, Side.BUY);
+        final OrderEvent taker = lastEventFor(3);
+        assertEquals(OrderStatus.CANCELLED, taker.status);
+        assertEquals(RejectReason.MARKET_NOTIONAL_CAP, taker.rejectReason);
+        assertEquals(9, taker.filledQty);
+        assertEquals(1, taker.remainingQty);
+        assertEquals(110_00, book.bestAskPrice());
+        assertEquals(1, book.bestAskQty());
+    }
+
+    @Test
+    void marketBuyWithoutSpendingCapIsRejected() {
+        submitLimit(1, 10, Side.SELL, 100_00, 5, TimeInForce.GTC);
+        listener.clear();
+
+        submitMarket(2, 20, Side.BUY, 1, TimeInForce.IOC, 0L);
+
+        assertEquals(0, listener.trades.size());
+        assertEquals(OrderStatus.REJECTED, lastEventFor(2).status);
+        assertEquals(RejectReason.INVALID_PRICE, lastEventFor(2).rejectReason);
+        assertEquals(5, book.bestAskQty());
+    }
+
+    @Test
+    void fillOrKillMarketBuyRespectsItsSpendingCap() {
+        submitLimit(1, 10, Side.SELL, 100_00, 5, TimeInForce.GTC);
+        listener.clear();
+
+        submitMarket(2, 20, Side.BUY, 5, TimeInForce.FOK, 49_999); // one cent short of 5 @ 100.00
+        assertEquals(0, listener.trades.size());
+        assertEquals(RejectReason.FOK_UNFILLABLE, lastEventFor(2).rejectReason);
+        assertEquals(5, book.bestAskQty());
+
+        submitMarket(3, 20, Side.BUY, 5, TimeInForce.FOK, 50_000);
+        assertEquals(1, listener.trades.size());
+        assertEquals(OrderStatus.FILLED, lastEventFor(3).status);
+    }
+
+    @Test
     void cancelUnlinksHeadMiddleAndTailAndEnforcesOwnership() {
         submitLimit(1, 10, Side.BUY, 100_00, 2, TimeInForce.GTC);
         submitLimit(2, 11, Side.BUY, 100_00, 3, TimeInForce.GTC);
@@ -317,9 +366,17 @@ class OrderBookTest {
         book.process(cmd, seq++);
     }
 
+    /** Effectively no spending cap, for tests about liquidity rather than the cap. */
+    private static final long UNCAPPED = Long.MAX_VALUE;
+
     private void submitMarket(long id, long acct, Side side, long qty, TimeInForce tif) {
+        submitMarket(id, acct, side, qty, tif, side == Side.BUY ? UNCAPPED : 0L);
+    }
+
+    /** For a MARKET BUY, {@code quoteBudget} is the most quote currency it may spend (the risk hold). */
+    private void submitMarket(long id, long acct, Side side, long qty, TimeInForce tif, long quoteBudget) {
         final OrderCommand cmd = new OrderCommand();
-        cmd.setNewOrder(SYM, id, acct, side, OrderType.MARKET, tif, StpMode.CANCEL_RESTING, 0L, qty, seq, seq);
+        cmd.setNewOrder(SYM, id, acct, side, OrderType.MARKET, tif, StpMode.CANCEL_RESTING, quoteBudget, qty, seq, seq);
         book.process(cmd, seq++);
     }
 

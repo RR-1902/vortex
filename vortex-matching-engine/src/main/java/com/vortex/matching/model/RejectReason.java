@@ -12,5 +12,7 @@ public enum RejectReason {
     POOL_EXHAUSTED,
     FOK_UNFILLABLE,
     NO_LIQUIDITY,
-    SELF_TRADE_PREVENTED
+    SELF_TRADE_PREVENTED,
+    /** A MARKET BUY stopped because the next unit would exceed its quote spending cap. */
+    MARKET_NOTIONAL_CAP
 }

@@ -167,9 +167,15 @@ public final class VortexExchangeNode implements AutoCloseable {
         // Mirror the hot risk hold into the settlement ledger locked bucket for balanced double-entry accounting.
         if ("NEW_ORDER".equals(order.commandType())) {
             final String lockAsset = "BUY".equals(order.side()) ? symbol.quoteAsset() : symbol.baseAsset();
-            final long lockAmount = "BUY".equals(order.side())
-                    ? Math.multiplyExact(order.price(), order.quantity())
-                    : order.quantity();
+            // Same amount risk reserved: LIMIT BUY price x qty, MARKET BUY its cap (carried in price), SELL qty.
+            final long lockAmount;
+            if (!"BUY".equals(order.side())) {
+                lockAmount = order.quantity();
+            } else if ("MARKET".equals(order.orderType())) {
+                lockAmount = order.price();
+            } else {
+                lockAmount = Math.multiplyExact(order.price(), order.quantity());
+            }
             ledger.lockFunds("lock-" + order.orderId(), order.accountId(), lockAsset, lockAmount);
             final long seq = matchingEngine.submitNewOrder(
                     order.orderId(),

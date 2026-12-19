@@ -135,6 +135,13 @@ public final class OrderBook {
                     price, qty, 0L, 0L, ts, sequence);
             return;
         }
+        // A MARKET BUY carries its quote spending cap in the price field (the amount risk reserved).
+        final boolean cappedBuy = orderType == OrderType.MARKET && side == Side.BUY;
+        if (cappedBuy && price <= 0L) {
+            emitOrderEvent(orderId, accountId, side, OrderStatus.REJECTED, RejectReason.INVALID_PRICE,
+                    price, qty, 0L, 0L, ts, sequence);
+            return;
+        }
         if (orderType == OrderType.MARKET && tif == TimeInForce.GTC) {
             emitOrderEvent(orderId, accountId, side, OrderStatus.REJECTED, RejectReason.INVALID_TIME_IN_FORCE,
                     price, qty, 0L, 0L, ts, sequence);
@@ -163,6 +170,8 @@ public final class OrderBook {
         // Match aggressively against the opposite side of the book.
         long remaining = qty;
         boolean cancelledByStp = false;
+        long budgetLeft = cappedBuy ? price : Long.MAX_VALUE;
+        boolean budgetExhausted = false;
 
         PriceLevel oppLevel = bestOppositeLevel(side);
         while (remaining > 0L && oppLevel != null && crosses(side, orderType, price, oppLevel.price)) {
@@ -190,7 +199,16 @@ public final class OrderBook {
                     }
                 }
 
-                final long fillQty = Math.min(remaining, maker.remainingQty);
+                long fillQty = Math.min(remaining, maker.remainingQty);
+                if (cappedBuy) {
+                    final long affordable = budgetLeft / levelPrice;
+                    if (affordable == 0L) {
+                        budgetExhausted = true;
+                        break;
+                    }
+                    fillQty = Math.min(fillQty, affordable);
+                    budgetLeft -= levelPrice * fillQty; // cannot overflow: fillQty <= budgetLeft / levelPrice
+                }
                 remaining -= fillQty;
                 maker.remainingQty -= fillQty;
                 oppLevel.decreaseTotalQty(fillQty);
@@ -259,7 +277,7 @@ public final class OrderBook {
                 emitBookDiff(side.opposite(), levelPrice, oppLevel.totalQty, oppLevel.orderCount, ts, sequence);
             }
 
-            if (cancelledByStp) {
+            if (cancelledByStp || budgetExhausted) {
                 break;
             }
             oppLevel = bestOppositeLevel(side);
@@ -280,7 +298,8 @@ public final class OrderBook {
         }
 
         if (orderType == OrderType.MARKET) {
-            emitOrderEvent(orderId, accountId, side, OrderStatus.CANCELLED, RejectReason.NO_LIQUIDITY,
+            final RejectReason why = budgetExhausted ? RejectReason.MARKET_NOTIONAL_CAP : RejectReason.NO_LIQUIDITY;
+            emitOrderEvent(orderId, accountId, side, OrderStatus.CANCELLED, why,
                     price, qty, filledQty, remaining, ts, sequence);
             return;
         }
@@ -414,6 +433,8 @@ public final class OrderBook {
             final long accountId,
             final StpMode stpMode) {
         final PrimitivePriceLadder oppBook = side == Side.BUY ? asks : bids;
+        final boolean cappedBuy = orderType == OrderType.MARKET && side == Side.BUY;
+        long budgetLeft = cappedBuy ? price : Long.MAX_VALUE;
         long available = 0L;
         for (PriceLevel level = oppBook.best(); level != null; level = level.nextLevel) {
             if (!crosses(side, orderType, price, level.price)) {
@@ -429,10 +450,18 @@ public final class OrderBook {
                     // CANCEL_INCOMING or CANCEL_BOTH terminates matching before full fill.
                     return false;
                 }
-                if (node.remainingQty >= qty - available) {
+                long take = Math.min(node.remainingQty, qty - available);
+                if (cappedBuy) {
+                    final long affordable = budgetLeft / level.price;
+                    if (affordable < take) {
+                        return false; // the cap runs out before the order is complete
+                    }
+                    budgetLeft -= level.price * take;
+                }
+                available += take;
+                if (available == qty) {
                     return true;
                 }
-                available += node.remainingQty;
                 node = node.next;
             }
         }

@@ -76,6 +76,26 @@ class HoldAccountingTest {
         }
     }
 
+    @Test
+    void marketBuyLocksItsCapSpendsAtMostTheCapAndReturnsTheRest() {
+        try (VortexExchangeNode node = new VortexExchangeNode(BTC_USD, JWT_SECRET, 1_000, 64)) {
+            node.deposit("dep-buyer", BUYER, "USD", 1_000L);
+            node.deposit("dep-seller", SELLER, "BTC", 10L);
+
+            submit(node, SELLER, newOrder(1L, SELLER, "SELL", 100L, 5L));
+            submit(node, SELLER, newOrder(2L, SELLER, "SELL", 110L, 5L));
+            // MARKET BUY 10 with a 945 cap: 5 @ 100 + 4 @ 110 = 940; a 10th unit would need 1,050.
+            submit(node, BUYER, new OrderCommandMessage("new-3", "NEW_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(),
+                    3L, BUYER, "BUY", "MARKET", "IOC", "CANCEL_RESTING", 945L, 10L, System.nanoTime(), 3L));
+
+            assertBalance(node, BUYER, "USD", 60L, 0L);
+            assertBalance(node, BUYER, "BTC", 9L, 0L);
+            assertBalance(node, SELLER, "USD", 940L, 0L);
+            assertBalance(node, SELLER, "BTC", 0L, 1L); // 1 BTC still resting @ 110
+            assertTrue(node.reconcile().balanced(), "ledger must reconcile: " + node.reconcile().findings());
+        }
+    }
+
     /** Asserts both the ledger and the risk store hold exactly these numbers (zero drift). */
     private static void assertBalance(final VortexExchangeNode node, final long accountId, final String asset,
                                       final long available, final long locked) {
