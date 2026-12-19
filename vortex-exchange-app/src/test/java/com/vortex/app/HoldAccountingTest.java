@@ -96,6 +96,20 @@ class HoldAccountingTest {
         }
     }
 
+    @Test
+    void rejectedCancelFromAnotherAccountDoesNotFreeTheRestingOrdersHold() {
+        try (VortexExchangeNode node = new VortexExchangeNode(BTC_USD, JWT_SECRET, 1_000, 64)) {
+            node.deposit("dep-buyer", BUYER, "USD", 1_000L);
+
+            submit(node, BUYER, newOrder(5L, BUYER, "BUY", 100L, 5L)); // rests, locks 500
+            // Another account tries to cancel it: the engine rejects the cancel (ORDER_NOT_FOUND)...
+            submit(node, SELLER, cancel(5L, SELLER));
+
+            // ...and the resting order must still own its 500.
+            assertBalance(node, BUYER, "USD", 500L, 500L);
+        }
+    }
+
     /** Asserts both the ledger and the risk store hold exactly these numbers (zero drift). */
     private static void assertBalance(final VortexExchangeNode node, final long accountId, final String asset,
                                       final long available, final long locked) {
@@ -121,7 +135,7 @@ class HoldAccountingTest {
     }
 
     private static OrderCommandMessage cancel(final long orderId, final long accountId) {
-        return new OrderCommandMessage("cancel-" + orderId, "CANCEL_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(),
+        return new OrderCommandMessage("cancel-" + orderId + "-" + accountId, "CANCEL_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(),
                 orderId, accountId, "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 0L, 0L, System.nanoTime(), orderId);
     }
 }

@@ -3,6 +3,7 @@ package com.vortex.app;
 import com.lmax.disruptor.YieldingWaitStrategy;
 import com.lmax.disruptor.dsl.ProducerType;
 import com.vortex.contracts.BookDiffMessage;
+import com.vortex.contracts.HoldReleaseRule;
 import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
@@ -49,8 +50,6 @@ import java.util.concurrent.atomic.AtomicLong;
  * </pre>
  */
 public final class VortexExchangeNode implements AutoCloseable {
-    private static final java.util.logging.Logger LOG =
-            java.util.logging.Logger.getLogger(VortexExchangeNode.class.getName());
     private final SymbolConfig symbol;
     private final JwtVerifier jwtVerifier;
     private final AtomicInMemoryBalanceHoldStore riskHoldStore;
@@ -227,18 +226,9 @@ public final class VortexExchangeNode implements AutoCloseable {
          */
         private void mirrorTradeIntoRiskStore(final TradeEvent trade) {
             final long notional = Math.multiplyExact(trade.price, trade.quantity);
-            consumeOrWarn(trade.buyOrderId, notional);
-            consumeOrWarn(trade.sellOrderId, trade.quantity);
-            riskHoldStore.creditAvailable(trade.sellerAccountId, symbol.quoteAsset(), notional);
-            riskHoldStore.creditAvailable(trade.buyerAccountId, symbol.baseAsset(), trade.quantity);
-        }
-
-        private void consumeOrWarn(final long orderId, final long amount) {
-            final var result = riskHoldStore.consume(orderId, amount);
-            if (result.consumedAmount() != amount) {
-                LOG.warning("Hold for order " + orderId + " covered " + result.consumedAmount()
-                        + " of " + amount + "; risk store and ledger may drift");
-            }
+            riskHoldStore.applyTrade("sym-" + trade.symbolId + "-trade-" + trade.tradeId, trade.buyOrderId,
+                    trade.sellOrderId, trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
+                    symbol.baseAsset(), notional, trade.quantity);
         }
 
         /**
@@ -248,11 +238,8 @@ public final class VortexExchangeNode implements AutoCloseable {
          */
         @Override
         public void onOrderEvent(final OrderEvent event) {
-            final boolean terminal = event.status == OrderStatus.FILLED
-                    || event.status == OrderStatus.CANCELLED
-                    || event.status == OrderStatus.REJECTED;
-            // A duplicate order id never got its own hold; releasing here would free the original order's hold.
-            if (!terminal || event.rejectReason == RejectReason.DUPLICATE_ORDER_ID || event.side == null) {
+            if (event.side == null
+                    || !HoldReleaseRule.releasesHold(event.status.name(), event.rejectReason.name())) {
                 return;
             }
             final var released = riskHoldStore.release(event.orderId, 0L);

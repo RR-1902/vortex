@@ -10,6 +10,12 @@ public final class VortexTopics {
     public static final String ORDERS_EVENTS = "orders.events";
     public static final String ORDERBOOK_DIFFS = "orderbook.diffs";
     public static final String ORDERS_DLQ = "orders.dlq";
+    /**
+     * Holds, trades and order lifecycle events in the exact order the engine produced them (one partition per
+     * symbol key). Settlement and risk sync consume this single stream so a hold is always seen before the
+     * trades that spend it; separate topics give no ordering guarantee across each other.
+     */
+    public static final String SETTLEMENT_EVENTS = "settlement.events";
 
     private VortexTopics() {
     }

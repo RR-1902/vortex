@@ -3,6 +3,7 @@ package com.vortex.matching.eventsource;
 import com.vortex.contracts.BookDiffMessage;
 import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.OrderLifecycleMessage;
+import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.contracts.VortexWireCodec;
 import com.vortex.matching.eventsource.EventSourcedMatchingRunner.InboundRecord;
@@ -50,14 +51,15 @@ class KafkaCrashRecoveryLiveTest {
     @Test
     void killedEngineRecoversToTheExactSameOrderBook(@TempDir final Path snapshotDir) throws Exception {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
-        final String topic = "orders.inbound.crashtest-" + System.currentTimeMillis();
+        final String suffix = "crashtest-" + System.currentTimeMillis();
+        final String topic = TopicNames.withSuffix(suffix).ordersInbound();
         createTopic(topic);
         final List<byte[]> log = generateOrders(ORDERS, 42L);
         produce(topic, log);
 
         // 1. Run the engine as its own OS process and kill it hard halfway through.
         final AtomicLong progress = new AtomicLong(-1L);
-        final Process engine = startEngine(topic, snapshotDir, progress);
+        final Process engine = startEngine(suffix, snapshotDir, progress);
         final long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
         while (progress.get() < ORDERS / 2 && System.nanoTime() < killDeadline && engine.isAlive()) {
             Thread.sleep(2L);
@@ -161,12 +163,12 @@ class KafkaCrashRecoveryLiveTest {
         }
     }
 
-    private static Process startEngine(final String topic, final Path snapshotDir, final AtomicLong progress)
+    private static Process startEngine(final String topicSuffix, final Path snapshotDir, final AtomicLong progress)
             throws Exception {
         final String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         final String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         final Process p = new ProcessBuilder(java, "-Xmx1g", "-cp", classpath,
-                MatchingNodeMain.class.getName(), BOOTSTRAP, topic, snapshotDir.toString(),
+                MatchingNodeMain.class.getName(), BOOTSTRAP, topicSuffix, snapshotDir.toString(),
                 String.valueOf(SYMBOL_ID), SYMBOL, String.valueOf(SNAPSHOT_INTERVAL))
                 .redirectErrorStream(true)
                 .start();

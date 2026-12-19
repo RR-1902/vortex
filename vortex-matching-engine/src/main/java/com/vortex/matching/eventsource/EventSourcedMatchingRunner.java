@@ -2,6 +2,7 @@ package com.vortex.matching.eventsource;
 
 import com.vortex.contracts.BookDiffMessage;
 import com.vortex.contracts.OrderCommandMessage;
+import com.vortex.contracts.OrderHoldMessage;
 import com.vortex.contracts.OrderLifecycleMessage;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.contracts.VortexWireCodec;
@@ -155,6 +156,9 @@ public final class EventSourcedMatchingRunner {
             return false;
         }
 
+        if (!suppressPublishing && reusableCommand.commandType == CommandType.NEW_ORDER) {
+            publishHold(msg, record.offset());
+        }
         orderBook.process(reusableCommand, record.offset());
         reusableCommand.reset();
         return true;
@@ -164,6 +168,31 @@ public final class EventSourcedMatchingRunner {
      * Flushes outbound events first: a snapshot claims "everything up to offset N is done", so the events
      * produced by those N records must already be durable, or a crash would lose them for good.
      */
+    /**
+     * Tells settlement how much this order holds before any of its trades exist, so the ledger always locks
+     * before it settles. Same amount the pre-trade risk check reserved. The id is deterministic per order,
+     * so a replayed or duplicate command cannot lock twice.
+     */
+    private void publishHold(final OrderCommandMessage msg, final long offset) {
+        final long amount;
+        try {
+            if ("SELL".equals(msg.side())) {
+                amount = msg.quantity();
+            } else if ("BUY".equals(msg.side())) {
+                amount = "MARKET".equals(msg.orderType()) ? msg.price() : Math.multiplyExact(msg.price(), msg.quantity());
+            } else {
+                return;
+            }
+        } catch (final ArithmeticException e) {
+            return; // the engine rejects it anyway; nothing was reserved
+        }
+        if (amount <= 0L) {
+            return;
+        }
+        publisher.publishOrderHold(symbol, new OrderHoldMessage("sym-" + symbolId + "-hold-" + msg.orderId(),
+                msg.orderId(), msg.accountId(), symbolId, msg.side(), amount, offset));
+    }
+
     public void saveSnapshot() throws IOException {
         publisher.flush();
         snapshotStore.save(orderBook.snapshot());

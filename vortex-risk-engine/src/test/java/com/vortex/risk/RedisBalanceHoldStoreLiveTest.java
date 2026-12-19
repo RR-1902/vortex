@@ -53,6 +53,21 @@ class RedisBalanceHoldStoreLiveTest {
     }
 
     @Test
+    void largeAmountsStayExactToTheLastUnit() {
+        // 1 BTC at $50,000.00 in cents x satoshis is ~5e14 units: past where Lua's tostring() switches to
+        // scientific notation and drops digits.
+        final long acct = RUN + 3, order = RUN + 3;
+        final long funds = 987_654_321_987_654L;
+        final long hold = 123_456_789_012_345L;
+        store.creditAvailable(acct, "USD", funds);
+        assertEquals(ReserveStatus.RESERVED, store.reserve(order, acct, "USD", hold).status());
+        assertEquals(new BalanceHoldStore.Balance(funds - hold, hold), store.getBalance(acct, "USD"));
+        assertEquals(1L, store.consume(order, 1L).consumedAmount());
+        assertEquals(hold - 1L, store.release(order, 0L).releasedAmount());
+        assertEquals(new BalanceHoldStore.Balance(funds - 1L, 0L), store.getBalance(acct, "USD"));
+    }
+
+    @Test
     void concurrentReservesNeverSpendMoreThanTheAccountHas() throws Exception {
         final long acct = RUN + 2;
         final int threads = 32, attemptsPerThread = 500, holdAmount = 7;

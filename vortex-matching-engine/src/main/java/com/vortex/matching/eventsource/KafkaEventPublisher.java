@@ -1,9 +1,10 @@
 package com.vortex.matching.eventsource;
 
 import com.vortex.contracts.BookDiffMessage;
+import com.vortex.contracts.OrderHoldMessage;
 import com.vortex.contracts.OrderLifecycleMessage;
+import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.TradeExecutedMessage;
-import com.vortex.contracts.VortexTopics;
 import com.vortex.contracts.VortexWireCodec;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -24,7 +25,14 @@ import java.util.Properties;
 public final class KafkaEventPublisher implements EventPublisher {
     private final KafkaProducer<String, byte[]> producer;
 
+    private final TopicNames topics;
+
     public KafkaEventPublisher(final String bootstrapServers) {
+        this(bootstrapServers, TopicNames.defaults());
+    }
+
+    public KafkaEventPublisher(final String bootstrapServers, final TopicNames topics) {
+        this.topics = topics;
         final Properties props = new Properties();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
@@ -39,26 +47,32 @@ public final class KafkaEventPublisher implements EventPublisher {
 
     @Override
     public void publishTrade(final String symbol, final TradeExecutedMessage trade) {
-        producer.send(new ProducerRecord<>(
-                VortexTopics.TRADES_EXECUTED, symbol, VortexWireCodec.encodeTradeExecuted(trade)));
+        final byte[] payload = VortexWireCodec.encodeTradeExecuted(trade);
+        producer.send(new ProducerRecord<>(topics.tradesExecuted(), symbol, payload));
+        producer.send(new ProducerRecord<>(topics.settlementEvents(), symbol, payload));
     }
 
     @Override
     public void publishOrderLifecycle(final String symbol, final OrderLifecycleMessage event) {
-        producer.send(new ProducerRecord<>(
-                VortexTopics.ORDERS_EVENTS, symbol, VortexWireCodec.encodeOrderLifecycle(event)));
+        final byte[] payload = VortexWireCodec.encodeOrderLifecycle(event);
+        producer.send(new ProducerRecord<>(topics.ordersEvents(), symbol, payload));
+        producer.send(new ProducerRecord<>(topics.settlementEvents(), symbol, payload));
+    }
+
+    @Override
+    public void publishOrderHold(final String symbol, final OrderHoldMessage hold) {
+        producer.send(new ProducerRecord<>(topics.settlementEvents(), symbol, VortexWireCodec.encodeOrderHold(hold)));
     }
 
     @Override
     public void publishBookDiff(final String symbol, final BookDiffMessage diff) {
-        producer.send(new ProducerRecord<>(
-                VortexTopics.ORDERBOOK_DIFFS, symbol, VortexWireCodec.encodeBookDiff(diff)));
+        producer.send(new ProducerRecord<>(topics.orderbookDiffs(), symbol, VortexWireCodec.encodeBookDiff(diff)));
     }
 
     @Override
     public void publishDlq(final String key, final byte[] rawPayload, final String reason) {
         final ProducerRecord<String, byte[]> record = new ProducerRecord<>(
-                VortexTopics.ORDERS_DLQ,
+                topics.ordersDlq(),
                 null,
                 key,
                 rawPayload,

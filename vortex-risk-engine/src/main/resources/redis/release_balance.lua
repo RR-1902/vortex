@@ -4,35 +4,34 @@
 -- ARGV[1]: amount to release (integer fixed-point units; 0 releases full remaining hold)
 -- Returns: {status, releasedAmount, available, locked}
 --   status: 1 = released, 0 = no_active_hold (idempotent), -1 = invalid_release
+-- All writes use HINCRBY (exact integers); see reserve_balance.lua.
 if redis.call('EXISTS', KEYS[2]) == 0 then
-    local avail = tonumber(redis.call('HGET', KEYS[1], 'available') or '0')
-    local locked = tonumber(redis.call('HGET', KEYS[1], 'locked') or '0')
-    return {0, 0, avail, locked}
+    return {0, 0, tonumber(redis.call('HGET', KEYS[1], 'available') or '0'),
+            tonumber(redis.call('HGET', KEYS[1], 'locked') or '0')}
 end
 
-local held = tonumber(redis.call('HGET', KEYS[2], 'amount') or '0')
+local heldStr = redis.call('HGET', KEYS[2], 'amount') or '0'
+local held = tonumber(heldStr)
 local requested = tonumber(ARGV[1])
 if not requested or requested < 0 then
     return {-1, 0, 0, 0}
 end
 
-local toRelease = requested == 0 and held or math.min(requested, held)
-local available = tonumber(redis.call('HGET', KEYS[1], 'available') or '0')
+-- Pick the amount as a string so HINCRBY gets the exact integer, not a rounded double.
+local toReleaseStr = heldStr
+if requested ~= 0 and requested < held then
+    toReleaseStr = ARGV[1]
+end
 local locked = tonumber(redis.call('HGET', KEYS[1], 'locked') or '0')
-
-if locked < toRelease then
-    return {-1, 0, available, locked}
+if locked < tonumber(toReleaseStr) then
+    return {-1, 0, tonumber(redis.call('HGET', KEYS[1], 'available') or '0'), locked}
 end
 
-local newAvailable = available + toRelease
-local newLocked = locked - toRelease
-local remainingHold = held - toRelease
-
-redis.call('HSET', KEYS[1], 'available', tostring(newAvailable), 'locked', tostring(newLocked))
+local newAvailable = redis.call('HINCRBY', KEYS[1], 'available', toReleaseStr)
+local newLocked = redis.call('HINCRBY', KEYS[1], 'locked', '-' .. toReleaseStr)
+local remainingHold = redis.call('HINCRBY', KEYS[2], 'amount', '-' .. toReleaseStr)
 if remainingHold == 0 then
     redis.call('DEL', KEYS[2])
-else
-    redis.call('HSET', KEYS[2], 'amount', tostring(remainingHold))
 end
 
-return {1, toRelease, newAvailable, newLocked}
+return {1, tonumber(toReleaseStr), newAvailable, newLocked}

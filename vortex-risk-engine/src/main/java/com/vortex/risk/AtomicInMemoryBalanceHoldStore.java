@@ -16,6 +16,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     private final Object lock = new Object();
     private final ConcurrentHashMap<AccountAsset, Balance> balances = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, HoldRecord> holds = new ConcurrentHashMap<>();
+    private final java.util.Set<String> appliedTrades = ConcurrentHashMap.newKeySet();
 
     @Override
     public void creditAvailable(final long accountId, final String asset, final long amount) {
@@ -81,6 +82,22 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
                 holds.put(orderId, new HoldRecord(hold.key(), rem));
             }
             return new ConsumeResult(true, toConsume, updated.available(), updated.locked());
+        }
+    }
+
+    @Override
+    public boolean applyTrade(final String eventId, final long buyOrderId, final long sellOrderId,
+                              final long buyerAccountId, final long sellerAccountId, final String quoteAsset,
+                              final String baseAsset, final long notional, final long qty) {
+        synchronized (lock) {
+            if (!appliedTrades.add(eventId)) {
+                return false;
+            }
+            consume(buyOrderId, notional);
+            consume(sellOrderId, qty);
+            creditAvailable(sellerAccountId, quoteAsset, notional);
+            creditAvailable(buyerAccountId, baseAsset, qty);
+            return true;
         }
     }
 

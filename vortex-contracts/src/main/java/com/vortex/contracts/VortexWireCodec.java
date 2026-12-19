@@ -17,10 +17,60 @@ public final class VortexWireCodec {
     private static final byte TYPE_TRADE_EXECUTED = 2;
     private static final byte TYPE_ORDER_LIFECYCLE = 3;
     private static final byte TYPE_BOOK_DIFF = 4;
+    private static final byte TYPE_ORDER_HOLD = 5;
+
+    /** Payload kinds, read from the header without decoding the body. */
+    public enum MessageType {
+        ORDER_COMMAND, TRADE_EXECUTED, ORDER_LIFECYCLE, BOOK_DIFF, ORDER_HOLD
+    }
 
     private static final int MAX_STRING_BYTES = 1024;
 
     private VortexWireCodec() {
+    }
+
+    /** Reads the type tag so a consumer of a mixed stream knows which decoder to call. */
+    public static MessageType messageType(final byte[] bytes) {
+        if (bytes == null || bytes.length < 4 || bytes[0] != MAGIC_0 || bytes[1] != MAGIC_1 || bytes[2] != VERSION) {
+            throw new IllegalArgumentException("Not a Vortex v" + VERSION + " payload");
+        }
+        return switch (bytes[3]) {
+            case TYPE_ORDER_COMMAND -> MessageType.ORDER_COMMAND;
+            case TYPE_TRADE_EXECUTED -> MessageType.TRADE_EXECUTED;
+            case TYPE_ORDER_LIFECYCLE -> MessageType.ORDER_LIFECYCLE;
+            case TYPE_BOOK_DIFF -> MessageType.BOOK_DIFF;
+            case TYPE_ORDER_HOLD -> MessageType.ORDER_HOLD;
+            default -> throw new IllegalArgumentException("Unknown message type " + bytes[3]);
+        };
+    }
+
+    public static byte[] encodeOrderHold(final OrderHoldMessage m) {
+        final byte[] eventId = utf8(m.eventId());
+        final byte[] side = utf8(m.side());
+        final int size = 4 + strLen(eventId) + 8 + 8 + 4 + strLen(side) + 8 + 8;
+        final ByteBuffer buf = ByteBuffer.allocate(size);
+        writeHeader(buf, TYPE_ORDER_HOLD);
+        putStr(buf, eventId);
+        buf.putLong(m.orderId());
+        buf.putLong(m.accountId());
+        buf.putInt(m.symbolId());
+        putStr(buf, side);
+        buf.putLong(m.amount());
+        buf.putLong(m.sequence());
+        return buf.array();
+    }
+
+    public static OrderHoldMessage decodeOrderHold(final byte[] bytes) {
+        final ByteBuffer buf = wrapAndValidateHeader(bytes, TYPE_ORDER_HOLD);
+        final String eventId = getStr(buf);
+        final long orderId = getLong(buf);
+        final long accountId = getLong(buf);
+        final int symbolId = getInt(buf);
+        final String side = getStr(buf);
+        final long amount = getLong(buf);
+        final long sequence = getLong(buf);
+        ensureFullyConsumed(buf);
+        return new OrderHoldMessage(eventId, orderId, accountId, symbolId, side, amount, sequence);
     }
 
     public static byte[] encodeOrderCommand(final OrderCommandMessage m) {

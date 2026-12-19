@@ -18,7 +18,7 @@ import java.util.UUID;
  * Production Lettuce 7.9.0 adapter executing {@code redis/idempotency.lua} and
  * {@code redis/rate_limit.lua} atomically in Redis 7.4+.
  */
-public final class RedisPerimeterClient implements AutoCloseable {
+public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseable {
     private final RedisClient client;
     private final StatefulRedisConnection<String, String> connection;
     private final RedisCommands<String, String> commands;
@@ -49,6 +49,22 @@ public final class RedisPerimeterClient implements AutoCloseable {
 
     public void storeIdempotencyResponse(final String key, final String responsePayload, final Duration ttl) {
         commands.set(key, responsePayload, SetArgs.Builder.ex(ttl.toSeconds()));
+    }
+
+    @Override
+    public InMemoryIdempotencyStore.ClaimResult claim(final String key, final String initialPayload,
+                                                      final Duration ttl, final long nowMillis) {
+        return claimIdempotency(key, initialPayload, ttl);
+    }
+
+    @Override
+    public void storeResponse(final String key, final String responsePayload, final Duration ttl, final long nowMillis) {
+        storeIdempotencyResponse(key, responsePayload, ttl);
+    }
+
+    @Override
+    public void release(final String key) {
+        commands.del(key);
     }
 
     public SlidingWindowRateLimiter.Decision allowRequest(

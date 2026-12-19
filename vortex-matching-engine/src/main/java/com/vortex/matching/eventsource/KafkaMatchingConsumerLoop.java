@@ -9,10 +9,12 @@ import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.WakeupException;
+import org.apache.kafka.common.utils.Utils;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Properties;
@@ -74,7 +76,10 @@ public final class KafkaMatchingConsumerLoop implements AutoCloseable {
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "512");
 
         this.consumer = new KafkaConsumer<>(props);
-        this.partition = new TopicPartition(inboundTopic, partitionNumber);
+        final int resolved = partitionNumber >= 0
+                ? partitionNumber
+                : partitionFor(symbol, consumer.partitionsFor(inboundTopic, Duration.ofSeconds(30)).size());
+        this.partition = new TopicPartition(inboundTopic, resolved);
         this.publisher = publisher;
         this.runner = new EventSourcedMatchingRunner(
                 symbolId, symbol, snapshotStore, publisher, orderCapacity, priceLevelCapacity);
@@ -114,6 +119,18 @@ public final class KafkaMatchingConsumerLoop implements AutoCloseable {
             }
         }
         runner.saveSnapshot();
+    }
+
+    /**
+     * The partition Kafka's default partitioner picks for a record keyed by {@code symbol}: the gateway sends
+     * orders keyed by symbol, so the engine for that symbol must read exactly this partition.
+     */
+    public static int partitionFor(final String symbol, final int partitionCount) {
+        return Utils.toPositive(Utils.murmur2(symbol.getBytes(StandardCharsets.UTF_8))) % partitionCount;
+    }
+
+    public int partition() {
+        return partition.partition();
     }
 
     /** Offset this run resumed from (snapshot offset + 1, or 0); -1 before {@link #run()} starts. */

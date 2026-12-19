@@ -26,6 +26,14 @@ class VortexWireCodecTest {
 
         final BookDiffMessage diff = new BookDiffMessage(1, "BUY", 50_000_00L, 5L, 1, 12346L, 1L);
         assertEquals(diff, VortexWireCodec.decodeBookDiff(VortexWireCodec.encodeBookDiff(diff)));
+
+        final OrderHoldMessage hold = new OrderHoldMessage("sym-1-hold-7", 7L, 42L, 1, "BUY", 1_000L, 9L);
+        final byte[] holdBytes = VortexWireCodec.encodeOrderHold(hold);
+        assertEquals(hold, VortexWireCodec.decodeOrderHold(holdBytes));
+        assertEquals(VortexWireCodec.MessageType.ORDER_HOLD, VortexWireCodec.messageType(holdBytes));
+        assertEquals(VortexWireCodec.MessageType.TRADE_EXECUTED,
+                VortexWireCodec.messageType(VortexWireCodec.encodeTradeExecuted(trade)));
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.messageType(new byte[]{'V', 'X', 1, 99}));
     }
 
     @Test

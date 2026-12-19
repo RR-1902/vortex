@@ -59,3 +59,13 @@ CREATE TABLE IF NOT EXISTS outbox_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
+
+-- Remaining unspent hold per order. Placed when the engine logs the order (ORDER_HOLD), reduced by each
+-- trade in the same transaction as the settlement, released to available when the order finishes.
+CREATE TABLE IF NOT EXISTS order_holds (
+    order_id BIGINT PRIMARY KEY,
+    account_id BIGINT NOT NULL,
+    asset VARCHAR(16) NOT NULL,
+    remaining NUMERIC(20, 0) NOT NULL CHECK (remaining >= 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

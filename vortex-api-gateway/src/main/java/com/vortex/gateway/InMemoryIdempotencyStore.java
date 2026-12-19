@@ -6,7 +6,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Atomic idempotency store mirroring {@code redis/idempotency.lua} ({@code SET key val NX EX ttl}).
  */
-public final class InMemoryIdempotencyStore {
+public final class InMemoryIdempotencyStore implements IdempotencyStore {
     public record ClaimResult(boolean claimed, String payload) {
     }
 
@@ -15,6 +15,7 @@ public final class InMemoryIdempotencyStore {
 
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
 
+    @Override
     public ClaimResult claim(final String key, final String initialPayload, final Duration ttl, final long nowMillis) {
         final long expiresAt = nowMillis + ttl.toMillis();
         final Entry[] existing = {null};
@@ -34,7 +35,13 @@ public final class InMemoryIdempotencyStore {
                 : new ClaimResult(false, existing[0].payload());
     }
 
+    @Override
     public void storeResponse(final String key, final String responsePayload, final Duration ttl, final long nowMillis) {
         entries.put(key, new Entry(responsePayload, nowMillis + ttl.toMillis()));
+    }
+
+    @Override
+    public void release(final String key) {
+        entries.remove(key);
     }
 }

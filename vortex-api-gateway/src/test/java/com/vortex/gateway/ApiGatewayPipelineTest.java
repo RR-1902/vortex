@@ -78,6 +78,45 @@ class ApiGatewayPipelineTest {
     }
 
     @Test
+    void failedOrderLogPublishKeepsTheHoldAndLetsTheSameKeyRetrySafely() {
+        final JwtVerifier jwt = new JwtVerifier(SECRET);
+        final AtomicInMemoryBalanceHoldStore holdStore = new AtomicInMemoryBalanceHoldStore();
+        holdStore.creditAvailable(7L, "USD", 100_000L);
+        final boolean[] logDown = {true};
+        final List<OrderCommandMessage> published = new ArrayList<>();
+        final ApiGatewayPipeline gateway = new ApiGatewayPipeline(
+                jwt,
+                new SlidingWindowRateLimiter(100, 1_000L),
+                new InMemoryIdempotencyStore(),
+                new PreTradeRiskService(holdStore, Map.of("BTC-USD", BTC_USD)),
+                order -> {
+                    if (logDown[0]) {
+                        throw new IllegalStateException("Kafka unavailable");
+                    }
+                    published.add(order);
+                },
+                Duration.ofMinutes(5));
+        final Instant now = Instant.ofEpochSecond(1_700_000_000L);
+        final String token = "Bearer " + jwt.issueToken(7L, now.plusSeconds(60));
+        final OrderCommandMessage order = new OrderCommandMessage(
+                "e1", "NEW_ORDER", 1, "BTC-USD", 1L, 7L, "BUY", "LIMIT", "GTC", "CANCEL_RESTING",
+                10_000L, 2L, 1L, 1L);
+
+        // Outcome unknown (the log may or may not have it): the hold must stay, the key must not stick.
+        final var failed = gateway.submitOrder(token, "idem-1", order, 0L, now);
+        assertEquals(503, failed.statusCode());
+        assertEquals(20_000L, holdStore.getBalance(7L, "USD").locked());
+
+        logDown[0] = false;
+        final var retried = gateway.submitOrder(token, "idem-1", order, 0L, now.plusMillis(5));
+        assertEquals(202, retried.statusCode());
+        assertEquals(1, published.size());
+        // The retry reused the existing hold instead of reserving a second time.
+        assertEquals(20_000L, holdStore.getBalance(7L, "USD").locked());
+        assertEquals(80_000L, holdStore.getBalance(7L, "USD").available());
+    }
+
+    @Test
     void rejectsWeakJwtSecret() {
         assertThrows(IllegalArgumentException.class, () -> new JwtVerifier("too-short".getBytes(StandardCharsets.UTF_8)));
     }

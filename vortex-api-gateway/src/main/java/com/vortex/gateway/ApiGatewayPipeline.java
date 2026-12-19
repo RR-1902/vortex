@@ -17,7 +17,7 @@ public final class ApiGatewayPipeline {
 
     private final JwtVerifier jwtVerifier;
     private final SlidingWindowRateLimiter rateLimiter;
-    private final InMemoryIdempotencyStore idempotencyStore;
+    private final IdempotencyStore idempotencyStore;
     private final PreTradeRiskService riskService;
     private final Consumer<OrderCommandMessage> inboundPublisher;
     private final Duration idempotencyTtl;
@@ -25,7 +25,7 @@ public final class ApiGatewayPipeline {
     public ApiGatewayPipeline(
             final JwtVerifier jwtVerifier,
             final SlidingWindowRateLimiter rateLimiter,
-            final InMemoryIdempotencyStore idempotencyStore,
+            final IdempotencyStore idempotencyStore,
             final PreTradeRiskService riskService,
             final Consumer<OrderCommandMessage> inboundPublisher,
             final Duration idempotencyTtl) {
@@ -74,7 +74,15 @@ public final class ApiGatewayPipeline {
             return new HttpResponse(422, body);
         }
 
-        inboundPublisher.accept(order);
+        try {
+            inboundPublisher.accept(order);
+        } catch (final RuntimeException e) {
+            // The order may or may not be in the log (a timeout is not a "no"), so the funds hold stays:
+            // if the order was logged, the engine will use it. Free the key so the client can retry with the
+            // same orderId; risk reuses the existing hold and the engine drops a second copy of the order.
+            idempotencyStore.release(scopedKey);
+            return new HttpResponse(503, "ORDER_LOG_UNAVAILABLE: retry with the same orderId");
+        }
         final String acceptedBody = "ACCEPTED:" + order.orderId();
         idempotencyStore.storeResponse(scopedKey, acceptedBody, idempotencyTtl, nowMillis);
         return new HttpResponse(202, acceptedBody);

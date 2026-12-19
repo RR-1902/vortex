@@ -43,6 +43,15 @@ public final class PostgresSettlementRepository {
     private static final String INSERT_BALANCE_LEDGER_SQL =
             "INSERT INTO ledger_entries (trade_id, account_id, asset, bucket, delta, reason) "
                     + "VALUES (NULL, ?, ?, ?, ?, ?)";
+    private static final String INSERT_ORDER_HOLD_SQL =
+            "INSERT INTO order_holds (order_id, account_id, asset, remaining) VALUES (?, ?, ?, ?) "
+                    + "ON CONFLICT (order_id) DO NOTHING";
+    private static final String SPEND_ORDER_HOLD_SQL =
+            "UPDATE order_holds SET remaining = GREATEST(remaining - ?, 0) WHERE order_id = ?";
+    private static final String LOCK_ORDER_HOLD_SQL =
+            "SELECT account_id, asset, remaining FROM order_holds WHERE order_id = ? FOR UPDATE";
+    private static final String CLEAR_ORDER_HOLD_SQL =
+            "UPDATE order_holds SET remaining = 0 WHERE order_id = ?";
     private static final String INSERT_TRADE_SQL =
             "INSERT INTO trades (trade_id, event_id, symbol_id, buy_order_id, sell_order_id, "
                     + "buyer_account_id, seller_account_id, price, quantity, base_asset, quote_asset) "
@@ -153,6 +162,10 @@ public final class PostgresSettlementRepository {
                 insertLedgerEntry(conn, trade.tradeId(), trade.sellerAccountId(), symbol.baseAsset(), "LOCKED", qty.negate());
                 insertLedgerEntry(conn, trade.tradeId(), trade.buyerAccountId(), symbol.baseAsset(), "AVAILABLE", qty);
 
+                // Both orders' unspent holds shrink by what this trade spent (no-op for orders without a row).
+                spendOrderHold(conn, trade.buyOrderId(), notional);
+                spendOrderHold(conn, trade.sellOrderId(), qty);
+
                 try (PreparedStatement ps = conn.prepareStatement(INSERT_OUTBOX_SQL)) {
                     ps.setString(1, String.valueOf(trade.tradeId()));
                     ps.setString(2, "{\"tradeId\":" + trade.tradeId() + ",\"eventId\":\"" + trade.eventId() + "\"}");
@@ -246,6 +259,123 @@ public final class PostgresSettlementRepository {
             ps.setString(3, bucket);
             ps.setBigDecimal(4, BigDecimal.valueOf(delta));
             ps.setString(5, reason);
+            ps.executeUpdate();
+        }
+    }
+
+    /**
+     * The engine logged a new order holding {@code amount}: move it from available to locked and remember it
+     * per order, in one transaction. Returns {@code false} if this event was already applied.
+     */
+    public boolean placeHold(final String eventId, final long orderId, final long accountId, final String asset,
+                             final long amount) throws SQLException {
+        if (amount <= 0L) {
+            throw new IllegalArgumentException("hold amount must be positive: " + amount);
+        }
+        return withRetry(() -> {
+            try (Connection conn = dataSource.getConnection()) {
+                conn.setAutoCommit(false);
+                conn.setTransactionIsolation(ISOLATION);
+                try {
+                    if (!markEvent(conn, eventId, "ORDER_HOLD")) {
+                        conn.rollback();
+                        return false;
+                    }
+                    ensureAccount(conn, accountId, asset);
+                    final BigDecimal[] cur = lockAccount(conn, accountId, asset);
+                    final BigDecimal amt = BigDecimal.valueOf(amount);
+                    if (cur[0].compareTo(amt) < 0) {
+                        throw new InsufficientFundsException("hold for order " + orderId + " exceeds available "
+                                + accountId + "/" + asset);
+                    }
+                    updateAccount(conn, accountId, asset, cur[0].subtract(amt), cur[1].add(amt));
+                    insertBalanceLedger(conn, accountId, asset, "AVAILABLE", -amount, "ORDER_HOLD");
+                    insertBalanceLedger(conn, accountId, asset, "LOCKED", amount, "ORDER_HOLD");
+                    try (PreparedStatement ps = conn.prepareStatement(INSERT_ORDER_HOLD_SQL)) {
+                        ps.setLong(1, orderId);
+                        ps.setLong(2, accountId);
+                        ps.setString(3, asset);
+                        ps.setBigDecimal(4, amt);
+                        ps.executeUpdate();
+                    }
+                    conn.commit();
+                    return true;
+                } catch (final RuntimeException | SQLException e) {
+                    conn.rollback();
+                    throw e;
+                }
+            }
+        });
+    }
+
+    /**
+     * The order finished (filled, cancelled or rejected): return whatever of its hold no trade spent, in one
+     * transaction. Returns the amount released (0 if nothing was left or the event was already applied).
+     */
+    public long releaseRemaining(final String eventId, final long orderId) throws SQLException {
+        return withRetry(() -> {
+            try (Connection conn = dataSource.getConnection()) {
+                conn.setAutoCommit(false);
+                conn.setTransactionIsolation(ISOLATION);
+                try {
+                    if (!markEvent(conn, eventId, "ORDER_RELEASE")) {
+                        conn.rollback();
+                        return 0L;
+                    }
+                    long accountId;
+                    String asset;
+                    BigDecimal remaining;
+                    try (PreparedStatement ps = conn.prepareStatement(LOCK_ORDER_HOLD_SQL)) {
+                        ps.setLong(1, orderId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (!rs.next()) {
+                                conn.commit(); // no hold was ever placed (e.g. rejected before risk)
+                                return 0L;
+                            }
+                            accountId = rs.getLong(1);
+                            asset = rs.getString(2);
+                            remaining = rs.getBigDecimal(3);
+                        }
+                    }
+                    if (remaining.signum() == 0) {
+                        conn.commit();
+                        return 0L;
+                    }
+                    final BigDecimal[] cur = lockAccount(conn, accountId, asset);
+                    if (cur[1].compareTo(remaining) < 0) {
+                        throw new InsufficientFundsException("locked below remaining hold for order " + orderId);
+                    }
+                    updateAccount(conn, accountId, asset, cur[0].add(remaining), cur[1].subtract(remaining));
+                    insertBalanceLedger(conn, accountId, asset, "LOCKED", -remaining.longValueExact(), "ORDER_RELEASE");
+                    insertBalanceLedger(conn, accountId, asset, "AVAILABLE", remaining.longValueExact(), "ORDER_RELEASE");
+                    try (PreparedStatement ps = conn.prepareStatement(CLEAR_ORDER_HOLD_SQL)) {
+                        ps.setLong(1, orderId);
+                        ps.executeUpdate();
+                    }
+                    conn.commit();
+                    return remaining.longValueExact();
+                } catch (final RuntimeException | SQLException e) {
+                    conn.rollback();
+                    throw e;
+                }
+            }
+        });
+    }
+
+    private static boolean markEvent(final Connection conn, final String eventId, final String type)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_PROCESSED_TYPED_SQL)) {
+            ps.setString(1, eventId);
+            ps.setString(2, type);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    private static void spendOrderHold(final Connection conn, final long orderId, final BigDecimal amount)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(SPEND_ORDER_HOLD_SQL)) {
+            ps.setBigDecimal(1, amount);
+            ps.setLong(2, orderId);
             ps.executeUpdate();
         }
     }
