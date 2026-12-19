@@ -58,6 +58,33 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     }
 
     @Override
+    public ConsumeResult consume(final long orderId, final long amount) {
+        if (amount <= 0L) {
+            return new ConsumeResult(false, 0L, 0L, 0L);
+        }
+        synchronized (lock) {
+            final HoldRecord hold = holds.get(orderId);
+            if (hold == null) {
+                return new ConsumeResult(false, 0L, 0L, 0L);
+            }
+            final long toConsume = Math.min(amount, hold.amount());
+            final Balance cur = balances.getOrDefault(hold.key(), new Balance(0L, 0L));
+            if (cur.locked() < toConsume) {
+                throw new IllegalStateException("Locked balance invariant violated for " + hold.key());
+            }
+            final Balance updated = new Balance(cur.available(), cur.locked() - toConsume);
+            balances.put(hold.key(), updated);
+            final long rem = hold.amount() - toConsume;
+            if (rem == 0L) {
+                holds.remove(orderId);
+            } else {
+                holds.put(orderId, new HoldRecord(hold.key(), rem));
+            }
+            return new ConsumeResult(true, toConsume, updated.available(), updated.locked());
+        }
+    }
+
+    @Override
     public ReleaseResult release(final long orderId, final long amount) {
         if (amount < 0L) {
             return new ReleaseResult(false, 0L, 0L, 0L);

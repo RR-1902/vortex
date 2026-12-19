@@ -20,6 +20,10 @@ public interface BalanceHoldStore {
     record ReleaseResult(boolean released, long releasedAmount, long available, long locked) {
     }
 
+    /** {@code consumedAmount} below the requested amount means the hold was smaller than the trade needed. */
+    record ConsumeResult(boolean consumed, long consumedAmount, long available, long locked) {
+    }
+
     record Balance(long available, long locked) {
     }
 
@@ -29,5 +33,12 @@ public interface BalanceHoldStore {
 
     ReserveResult reserve(long orderId, long accountId, String asset, long amount);
 
+    /** Releases up to {@code amount} of the order's hold back to available ({@code 0} = whatever remains). */
     ReleaseResult release(long orderId, long amount);
+
+    /**
+     * A trade spent part of the order's hold: the funds leave the account, so {@code locked} drops
+     * and {@code available} does not change. Leaves only the unspent remainder for a later release.
+     */
+    ConsumeResult consume(long orderId, long amount);
 }

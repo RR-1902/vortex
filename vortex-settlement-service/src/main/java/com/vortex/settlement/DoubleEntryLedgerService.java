@@ -125,6 +125,33 @@ public final class DoubleEntryLedgerService {
         }
     }
 
+    /**
+     * Returns the unspent part of an order's hold (cancel, reject, IOC remainder, price improvement)
+     * from {@code locked} back to {@code available}. Idempotent per {@code eventId}.
+     */
+    public void releaseFunds(final String eventId, final long accountId, final String asset, final long amount) {
+        if (amount <= 0L) {
+            throw new IllegalArgumentException("Release amount must be positive: " + amount);
+        }
+        synchronized (txLock) {
+            if (!processedEvents.add(eventId)) {
+                return;
+            }
+            final AccountKey key = new AccountKey(accountId, asset);
+            final AccountBalance cur = accounts.getOrDefault(key, new AccountBalance(0L, 0L, 0L));
+            if (cur.locked() < amount) {
+                processedEvents.remove(eventId);
+                throw new InsufficientFundsException("Insufficient locked balance for release: " + key);
+            }
+            accounts.put(key, new AccountBalance(Math.addExact(cur.available(), amount),
+                    cur.locked() - amount, cur.version() + 1L));
+            ledgerEntries.add(new LedgerEntry(entrySeq.getAndIncrement(), null, accountId, asset,
+                    Bucket.LOCKED, -amount, "ORDER_RELEASE", Instant.now()));
+            ledgerEntries.add(new LedgerEntry(entrySeq.getAndIncrement(), null, accountId, asset,
+                    Bucket.AVAILABLE, amount, "ORDER_RELEASE", Instant.now()));
+        }
+    }
+
     public SettlementResult settleTrade(final TradeExecutedMessage trade) {
         final SymbolConfig sym = symbolsById.get(String.valueOf(trade.symbolId()));
         if (sym == null) {

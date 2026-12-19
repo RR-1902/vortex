@@ -14,7 +14,7 @@ import java.util.Map;
 
 /**
  * Production Lettuce 7.9.0 adapter executing {@code redis/reserve_balance.lua} and
- * {@code redis/release_balance.lua} via {@code EVALSHA} with automatic {@code EVAL} fallback.
+ * {@code redis/release_balance.lua} and {@code redis/consume_balance.lua} via {@code EVALSHA} with automatic {@code EVAL} fallback.
  */
 public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoCloseable {
     private final RedisClient client;
@@ -22,8 +22,12 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
     private final RedisCommands<String, String> commands;
     private final String reserveScript;
     private final String releaseScript;
+    private final String consumeScript;
     private volatile String reserveSha;
     private volatile String releaseSha;
+    private volatile String consumeSha;
+
+    private enum Script { RESERVE, RELEASE, CONSUME }
 
     public RedisBalanceHoldStore(final String redisUri) {
         this.client = RedisClient.create(redisUri);
@@ -33,6 +37,8 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         this.releaseScript = loadClasspathResource("/redis/release_balance.lua");
         this.reserveSha = commands.scriptLoad(reserveScript);
         this.releaseSha = commands.scriptLoad(releaseScript);
+        this.consumeScript = loadClasspathResource("/redis/consume_balance.lua");
+        this.consumeSha = commands.scriptLoad(consumeScript);
     }
 
     @Override
@@ -55,7 +61,7 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
     public ReserveResult reserve(final long orderId, final long accountId, final String asset, final long amount) {
         final String[] keys = {balanceKey(accountId, asset), holdKey(orderId)};
         final String[] args = {String.valueOf(amount), asset, String.valueOf(accountId), "0"};
-        final List<Long> res = evalShaWithFallback(true, keys, args);
+        final List<Long> res = evalShaWithFallback(Script.RESERVE, keys, args);
         final int code = res.get(0).intValue();
         final ReserveStatus status = switch (code) {
             case 1 -> ReserveStatus.RESERVED;
@@ -75,22 +81,44 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         final String balKey = balanceKey(Long.parseLong(hold.get("accountId")), hold.get("asset"));
         final String[] keys = {balKey, holdKey(orderId)};
         final String[] args = {String.valueOf(amount)};
-        final List<Long> res = evalShaWithFallback(false, keys, args);
+        final List<Long> res = evalShaWithFallback(Script.RELEASE, keys, args);
         return new ReleaseResult(res.get(0) == 1L, res.get(1), res.get(2), res.get(3));
     }
 
+    @Override
+    public ConsumeResult consume(final long orderId, final long amount) {
+        final Map<String, String> hold = commands.hgetall(holdKey(orderId));
+        if (hold.isEmpty()) {
+            return new ConsumeResult(false, 0L, 0L, 0L);
+        }
+        final String balKey = balanceKey(Long.parseLong(hold.get("accountId")), hold.get("asset"));
+        final String[] keys = {balKey, holdKey(orderId)};
+        final String[] args = {String.valueOf(amount)};
+        final List<Long> res = evalShaWithFallback(Script.CONSUME, keys, args);
+        return new ConsumeResult(res.get(0) == 1L, res.get(1), res.get(2), res.get(3));
+    }
+
     @SuppressWarnings("unchecked")
-    private List<Long> evalShaWithFallback(final boolean isReserve, final String[] keys, final String[] args) {
-        final String sha = isReserve ? reserveSha : releaseSha;
+    private List<Long> evalShaWithFallback(final Script which, final String[] keys, final String[] args) {
+        final String sha = switch (which) {
+            case RESERVE -> reserveSha;
+            case RELEASE -> releaseSha;
+            case CONSUME -> consumeSha;
+        };
         try {
             return (List<Long>) commands.evalsha(sha, ScriptOutputType.MULTI, keys, args);
         } catch (final RedisNoScriptException e) {
-            final String script = isReserve ? reserveScript : releaseScript;
+            // Redis restarted or SCRIPT FLUSH ran: reload the script and run it once with plain EVAL.
+            final String script = switch (which) {
+                case RESERVE -> reserveScript;
+                case RELEASE -> releaseScript;
+                case CONSUME -> consumeScript;
+            };
             final String reloaded = commands.scriptLoad(script);
-            if (isReserve) {
-                reserveSha = reloaded;
-            } else {
-                releaseSha = reloaded;
+            switch (which) {
+                case RESERVE -> reserveSha = reloaded;
+                case RELEASE -> releaseSha = reloaded;
+                case CONSUME -> consumeSha = reloaded;
             }
             return (List<Long>) commands.eval(script, ScriptOutputType.MULTI, keys, args);
         }

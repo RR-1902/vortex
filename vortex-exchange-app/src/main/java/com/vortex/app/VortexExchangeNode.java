@@ -20,11 +20,13 @@ import com.vortex.matching.model.BookDiffEvent;
 import com.vortex.matching.model.OrderEvent;
 import com.vortex.matching.model.OrderStatus;
 import com.vortex.matching.model.OrderType;
+import com.vortex.matching.model.RejectReason;
 import com.vortex.matching.model.Side;
 import com.vortex.matching.model.StpMode;
 import com.vortex.matching.model.TimeInForce;
 import com.vortex.matching.model.TradeEvent;
 import com.vortex.risk.AtomicInMemoryBalanceHoldStore;
+import com.vortex.risk.BalanceHoldStore;
 import com.vortex.risk.PreTradeRiskService;
 import com.vortex.settlement.DoubleEntryLedgerService;
 import com.vortex.settlement.ReconciliationWorker;
@@ -47,6 +49,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * </pre>
  */
 public final class VortexExchangeNode implements AutoCloseable {
+    private static final java.util.logging.Logger LOG =
+            java.util.logging.Logger.getLogger(VortexExchangeNode.class.getName());
     private final SymbolConfig symbol;
     private final JwtVerifier jwtVerifier;
     private final AtomicInMemoryBalanceHoldStore riskHoldStore;
@@ -131,6 +135,13 @@ public final class VortexExchangeNode implements AutoCloseable {
         return ledger;
     }
 
+    /**
+     * Read-only view of the hot pre-trade risk balance, so callers can check it agrees with the ledger.
+     */
+    public BalanceHoldStore.Balance riskBalance(final long accountId, final String asset) {
+        return riskHoldStore.getBalance(accountId, asset);
+    }
+
     public ReconciliationWorker.ReconciliationReport reconcile() {
         return reconciliationWorker.reconcile();
     }
@@ -199,14 +210,49 @@ public final class VortexExchangeNode implements AutoCloseable {
                     trade.timestampNanos,
                     trade.sequence);
             ledger.settleTrade(msg);
+            mirrorTradeIntoRiskStore(trade);
             broadcaster.broadcast("{\"type\":\"trade\",\"tradeId\":" + trade.tradeId
                     + ",\"price\":" + trade.price + ",\"qty\":" + trade.quantity + "}");
         }
 
+        /**
+         * The ledger already moved the money; the hot risk store must make the same moves or the two drift.
+         * Each side's hold shrinks by what the trade spent, and each side is credited what it received.
+         */
+        private void mirrorTradeIntoRiskStore(final TradeEvent trade) {
+            final long notional = Math.multiplyExact(trade.price, trade.quantity);
+            consumeOrWarn(trade.buyOrderId, notional);
+            consumeOrWarn(trade.sellOrderId, trade.quantity);
+            riskHoldStore.creditAvailable(trade.sellerAccountId, symbol.quoteAsset(), notional);
+            riskHoldStore.creditAvailable(trade.buyerAccountId, symbol.baseAsset(), trade.quantity);
+        }
+
+        private void consumeOrWarn(final long orderId, final long amount) {
+            final var result = riskHoldStore.consume(orderId, amount);
+            if (result.consumedAmount() != amount) {
+                LOG.warning("Hold for order " + orderId + " covered " + result.consumedAmount()
+                        + " of " + amount + "; risk store and ledger may drift");
+            }
+        }
+
+        /**
+         * When an order reaches a final state, whatever is left of its hold was never spent:
+         * cancel, IOC/market remainder, engine reject, or price improvement on a full fill.
+         * Release it in both books so neither keeps funds locked forever.
+         */
         @Override
         public void onOrderEvent(final OrderEvent event) {
-            if (event.status == OrderStatus.CANCELLED && event.remainingQty > 0L) {
-                riskService.releaseHold(event.orderId, 0L);
+            final boolean terminal = event.status == OrderStatus.FILLED
+                    || event.status == OrderStatus.CANCELLED
+                    || event.status == OrderStatus.REJECTED;
+            // A duplicate order id never got its own hold; releasing here would free the original order's hold.
+            if (!terminal || event.rejectReason == RejectReason.DUPLICATE_ORDER_ID || event.side == null) {
+                return;
+            }
+            final var released = riskHoldStore.release(event.orderId, 0L);
+            if (released.released() && released.releasedAmount() > 0L) {
+                final String asset = event.side == Side.BUY ? symbol.quoteAsset() : symbol.baseAsset();
+                ledger.releaseFunds("release-" + event.orderId, event.accountId, asset, released.releasedAmount());
             }
         }
 
