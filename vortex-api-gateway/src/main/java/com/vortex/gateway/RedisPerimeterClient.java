@@ -16,7 +16,7 @@ import java.util.UUID;
 
 /**
  * Production Lettuce 7.9.0 adapter executing {@code redis/idempotency.lua} and
- * {@code redis/rate_limit.lua} atomically in Redis 7.8+.
+ * {@code redis/rate_limit.lua} atomically in Redis 7.4+.
  */
 public final class RedisPerimeterClient implements AutoCloseable {
     private final RedisClient client;

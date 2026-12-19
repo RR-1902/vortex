@@ -67,4 +67,4 @@ Executed via Maven `3.10.0` (`mvn -o test -B`) on Temurin OpenJDK `25.0.4.1 LTS`
 - Total: **28 run, 0 failed, 0 errors, BUILD SUCCESS**.
 
 ## Unverified / pending live infra
-- Live execution of `redis/*.lua` against Redis `7.8` and `schema.sql` against PostgreSQL `18.7` has **not yet been executed** because Docker Desktop is not running locally.
+- Live execution of `redis/*.lua` against Redis `7.4.8` and `schema.sql` against PostgreSQL `18.7` has **not yet been executed** because Docker Desktop is not running locally.

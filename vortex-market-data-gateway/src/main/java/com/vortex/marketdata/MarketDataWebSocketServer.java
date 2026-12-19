@@ -56,6 +56,9 @@ public final class MarketDataWebSocketServer implements AutoCloseable {
         final ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
+                // Accept queue for connections the server has not accepted yet. Netty's default follows the OS
+                // (often small); a larger queue absorbs reconnect bursts after a gateway restart.
+                .option(ChannelOption.SO_BACKLOG, 4096)
                 .childOption(ChannelOption.TCP_NODELAY, true)
                 .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(32 * 1024, 64 * 1024))
                 .childHandler(new ChannelInitializer<SocketChannel>() {

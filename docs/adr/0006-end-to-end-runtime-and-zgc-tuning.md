@@ -64,6 +64,6 @@ Following Phases 1–4 (matching core, event sourcing, risk/settlement/gateway l
   - Includes `VortexEndToEndIntegrationTest` (1 passed, 0.749 s).
 
 ## Remaining production deployment items (not yet executed locally)
-- Start Docker Desktop and run `docker compose up -d` to verify live Kafka `4.4.0` KRaft broker kill/restart, Redis `7.8` Lua script execution, PostgreSQL `18.7` `schema.sql` load, and Prometheus/Grafana scraping.
+- Start Docker Desktop and run `docker compose up -d` to verify live Kafka `4.4.0` KRaft broker kill/restart, Redis `7.4.8` Lua script execution, PostgreSQL `18.7` `schema.sql` load, and Prometheus/Grafana scraping.
 - Add real Netty WebSocket transport handler + k6/Gatling multi-socket load test when benchmarking network I/O separately from in-process fan-out.
 - Run `ScaleBenchmark` solo on a pinned Linux core (`taskset`) to confirm `p99.9 < 5 ms` without Windows scheduler contention.

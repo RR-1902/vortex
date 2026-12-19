@@ -19,3 +19,4 @@ Every architectural, data-structure, protocol, concurrency, and operational deci
 | [0006](0006-end-to-end-runtime-and-zgc-tuning.md) | Phase 5: Runnable Exchange Runtime, CI & G1GC vs ZGC Tuning | Accepted | 2026-12-19 |
 | [0007](0007-production-adapters-grpc-websocket-otel.md) | Phase 6: Real JDBC, Redis Lua, Netty WebSocket, gRPC & OpenTelemetry Adapters | Accepted | 2026-12-19 |
 | [0008](0008-zero-allocation-ladder-and-hardening.md) | Phase 7: Zero-Allocation `PrimitivePriceLadder`, Retry Hardening & Real Multi-Socket WebSocket Proof | Accepted | 2026-12-19 |
+| [0009](0009-live-infra-verification.md) | Live Infrastructure Verification: Hold Accounting, Crash Recovery & Pessimistic Ledger Locking | Accepted | 2026-12-19 |

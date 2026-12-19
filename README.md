@@ -26,18 +26,25 @@ Every architectural, concurrency, data-structure, and trade-off decision is reco
 | `vortex-market-data-gateway` | 4, 6–7 | `L2OrderBookView`, backpressure `MarketDataBroadcaster`, Netty `4.2.22` `MarketDataWebSocketServer`, `WebSocketLoadBenchmark`, `VortexMetrics` | 4 |
 | `vortex-exchange-app` | 5 | Runnable Virtual-Thread HTTP server (`VortexHttpServer`), full end-to-end node (`VortexExchangeNode`), HTTP integration test, G1GC vs ZGC & 10k-subscriber `ScaleBenchmark` | 1 |
 
-Total verified reactor suite: **37 tests run, 0 failed, 0 errors, BUILD SUCCESS**.
+Test suite: **45 tests**. `mvn test` runs 40 and skips the 5 live-infrastructure tests; `VORTEX_LIVE=1` runs all 45 against the Docker stack (all pass, 2026-12-19).
 
-## Benchmark Summary (Java 25.0.4.1, 2026-12-19)
+## Verified Results (live Docker stack, 2026-12-19)
 
-| Workload | Throughput | p50 | p99 | p99.9 | Max |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| Hot-path allocation (`AllocProbe`, 1M ops) | **0.00 B/op** (160 B total) | — | — | — | *(down from 23.16 B/op)* |
-| Raw `OrderBook` (`PrimitivePriceLadder`, 1M ops) | **4,670,697 ops/sec** | **0.100 µs** | **0.600 µs** | **1.900 µs** | **0.129 ms** |
-| Disruptor `4.0` peak saturated (1M ops) | **4,905,833 ops/sec** | *(full-ring queue)* | *(full-ring queue)* | *(full-ring queue)* | *(full-ring queue)* |
-| Disruptor `4.0` paced @ 250k/s (**ZGC**) | **249,989 ops/sec** | **0.300 µs** | **25.311 µs** | **173.567 µs** | **1.188 ms** |
-| Real TCP Netty WS (1,000 sockets × 100 ticks) | **145,706 frames/sec** | — | — | — | 100,000/100,000 delivered |
-| In-process Fan-Out (10k subs, 50 slow) | **11,624,110 msgs/sec** | — | — | — | 50/50 slow evicted |
+Measured on an Intel Core i5-1345U laptop (10 cores / 12 threads, 32 GB), Windows 11, Java 25.0.4.1. Details and method: [ADR 0009](docs/adr/0009-live-infra-verification.md).
+
+| Claim | Evidence |
+| :--- | :--- |
+| **Crash recovery, zero state drift** | 300,000 orders; engine run as a separate OS process and force-killed at offset 150,417 (no shutdown hooks, no final snapshot). Restart loaded the snapshot at 150,000, replayed 150,000 records from Kafka in 2.33 s, and rebuilt a book identical to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids. |
+| **No double-spend** | Partial fill + cancel, price improvement and reused order ids keep the risk store and the ledger equal to the unit (`HoldAccountingTest`, mutation-checked). |
+| **Atomic pre-trade holds (Redis Lua)** | 16,000 concurrent reserves from 32 threads on funds for exactly 1,428 holds: exactly 1,428 succeed, 0 overspend. |
+| **Exactly-once, balanced ledger (PostgreSQL)** | 2,000 trades settled by 16 threads across 20 hot accounts: 0 deadlocks, funds conserved, every trade's legs sum to 0, 0 drift; redelivered events are ignored. |
+| **Matching speed** (median of 5 runs) | Raw book 3.73M orders/s, p99 0.7 µs, p99.9 2.4 µs. Disruptor at a steady 250k orders/s: p99 16.8 µs, p99.9 139 µs. Disruptor peak 4.27M orders/s. |
+
+**Known limits (not yet resume claims):** settlement runs at 75–83 trades/s (no connection pool yet: a new connection costs 13.7 ms); WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
+
+## Earlier Benchmark Notes (Phase 7, superseded by the verified table above)
+
+The original Phase 7 run reported 4.67M raw ops/s and a paced p99.9 of 173.6 µs; the 5-run medians above are the numbers to quote. The 10k-subscriber fan-out figure (11.6M msgs/s, 50 slow consumers evicted) is an **in-process** broadcaster test with no sockets.
 
 ## What Broke & How We Fixed It
 - **Cross-thread JMM visibility race (`OrderBook.lastProcessedSequence`):** Plain `long` written at the *start* of `process()` let `awaitProcessed()` observe sequence numbers before trades completed. Fixed with `AtomicLong.setRelease(seq)` inside `finally` + `getAcquire()` and a 1,000-pair regression test ([ADR 0002](docs/adr/0002-matching-engine-core.md)).
@@ -52,15 +59,20 @@ See [ADR 0002](docs/adr/0002-matching-engine-core.md), [ADR 0006](docs/adr/0006-
 Copy `.env.example` to `.env` and fill strong secrets before starting Docker Compose.
 
 ```powershell
-# Run full 6-module test suite
+# Unit + integration suite (no Docker needed; live tests are skipped)
+mvn test
+
+# Live suite against Kafka, PostgreSQL and Redis (needs .env and the Docker stack)
+docker compose up -d kafka postgres redis
+$env:VORTEX_LIVE = "1"; Get-Content .env | ForEach-Object { $k, $v = $_ -split '=', 2; if ($k -and $k -notmatch '^#') { Set-Item "env:$k" $v } }
 mvn test
 
 # Run Phase 1 matching benchmark
 mvn compile
 java -Xms512m -Xmx512m -XX:+AlwaysPreTouch -cp "vortex-matching-engine/target/classes;$env:USERPROFILE/.m2/repository/com/lmax/disruptor/4.0.0/disruptor-4.0.0.jar;$env:USERPROFILE/.m2/repository/org/agrona/agrona/2.7.1/agrona-2.7.1.jar;$env:USERPROFILE/.m2/repository/org/hdrhistogram/HdrHistogram/2.2.2/HdrHistogram-2.2.2.jar" com.vortex.matching.bench.MatchingEngineBenchmark
 
-# Start infra stack (Kafka 4.4.0 KRaft, PostgreSQL 18.7, Redis 7.8, Prometheus, Grafana)
+# Start infra stack (Kafka 4.4.0 KRaft, PostgreSQL 18.7, Redis 7.4.8, Prometheus, Grafana)
 docker compose up -d
 ```
 
-Note: Live Docker Compose integration tests (Kafka broker kill/restart, Redis Lua scripts, PostgreSQL schema, Prometheus/Grafana scraping) have not yet been executed on this machine because Docker Desktop daemon was not running during the build.
+Prometheus and Grafana scraping have not been verified live yet; Kafka, PostgreSQL and Redis have (see Verified Results).

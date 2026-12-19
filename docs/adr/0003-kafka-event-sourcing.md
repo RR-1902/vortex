@@ -54,7 +54,7 @@ Docker Desktop daemon was not running on this workstation during build verificat
   - Deterministic `eventId` generation: `sym-<id>-trade-<tradeId>` and `sym-<id>-seq-<seq>-ord-<orderId>-<status>`.
   - `recover(log)`: loads snapshot if valid (suppressing outbound publishing during restore), falls back to offset `0` on `SnapshotCorruptedException`, skips `offset <= checkpoint`, replays delta, routes invalid payloads to DLQ.
 - `KafkaMatchingConsumerLoop`: assigns symbol partition, seeks to `checkpoint + 1`, processes records sequentially, writes periodic snapshots, manually commits offsets.
-- `docker-compose.yml`: Apache Kafka `4.4.0` KRaft, PostgreSQL `18.7`, Redis `7.8`, Prometheus, Grafana.
+- `docker-compose.yml`: Apache Kafka `4.4.0` KRaft, PostgreSQL `18.7`, Redis `7.4.8`, Prometheus, Grafana.
 
 ## Verification results
 

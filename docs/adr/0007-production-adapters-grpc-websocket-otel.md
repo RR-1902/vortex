@@ -66,4 +66,4 @@ Executed via Maven `3.10.0` (`mvn test -B`) on Temurin OpenJDK `25.0.4.1 LTS`:
 - `MarketDataWebSocketServer.java`: Netty `4.2` marks `WRITE_BUFFER_HIGH_WATER_MARK` / `LOW` deprecated in favor of `WRITE_BUFFER_WATER_MARK`.
 
 ## Still requires running external servers (not executed locally)
-- `PostgresSettlementRepository`, `RedisBalanceHoldStore`, `RedisPerimeterClient`, `KafkaEventPublisher`, and `KafkaMatchingConsumerLoop` have **not been executed against live Docker servers** because Docker Desktop is not running on this workstation. Run `docker compose up -d` (with `.env` populated from `.env.example`) to run live end-to-end tests against PostgreSQL `18.7`, Redis `7.8`, Kafka `4.4.0` KRaft, Prometheus, and Grafana.
+- `PostgresSettlementRepository`, `RedisBalanceHoldStore`, `RedisPerimeterClient`, `KafkaEventPublisher`, and `KafkaMatchingConsumerLoop` have **not been executed against live Docker servers** because Docker Desktop is not running on this workstation. Run `docker compose up -d` (with `.env` populated from `.env.example`) to run live end-to-end tests against PostgreSQL `18.7`, Redis `7.4.8`, Kafka `4.4.0` KRaft, Prometheus, and Grafana.
