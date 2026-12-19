@@ -2,7 +2,7 @@
 
 - **Status**: Accepted (amends 0003 and 0004; corrects version claims in 0001)
 - **Date**: 2026-12-19
-- **Deciders**: Project owner (Rohith), Claude engineering pair
+- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
 - **Modules**: `vortex-exchange-app`, `vortex-risk-engine`, `vortex-settlement-service`, `vortex-matching-engine`, `vortex-market-data-gateway`, `docker-compose.yml`
 
 ## Context

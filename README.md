@@ -1,83 +1,131 @@
 # Vortex
 
-Event-sourced, low-latency order matching engine and exchange backend built on Java 25 LTS, LMAX Disruptor `4.0.0`, Agrona `2.7.1`, and Apache Kafka `4.4.0` (KRaft).
+**An event-sourced order matching engine and exchange backend in Java 25, with every headline claim backed by a test or benchmark you can rerun.**
 
-## Architecture Decision Records (ADRs)
+[![CI](https://github.com/RR-1902/vortex/actions/workflows/ci.yml/badge.svg)](https://github.com/RR-1902/vortex/actions/workflows/ci.yml)
+![Java 25](https://img.shields.io/badge/Java-25-orange)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Every architectural, concurrency, data-structure, and trade-off decision is recorded in [docs/adr/](docs/adr/README.md):
-- [ADR 0001: Core Technology Stack & Architecture Baseline](docs/adr/0001-tech-stack.md)
-- [ADR 0002: Phase 1 — Lock-Free Matching Engine Core](docs/adr/0002-matching-engine-core.md)
-- [ADR 0003: Phase 2 — Event Sourcing, Snapshotting & Crash Recovery](docs/adr/0003-kafka-event-sourcing.md)
-- [ADR 0004: Phase 3 — API Gateway, Pre-Trade Risk & ACID Double-Entry Settlement](docs/adr/0004-perimeter-risk-and-settlement.md)
-- [ADR 0005: Phase 4 — Market Data Fan-Out & Observability](docs/adr/0005-market-data-and-observability.md)
-- [ADR 0006: Phase 5 — Runnable Exchange Runtime, CI & G1GC vs ZGC Tuning](docs/adr/0006-end-to-end-runtime-and-zgc-tuning.md)
-- [ADR 0007: Phase 6 — Real JDBC, Redis Lua, Netty WebSocket, gRPC & OpenTelemetry Adapters](docs/adr/0007-production-adapters-grpc-websocket-otel.md)
-- [ADR 0008: Phase 7 — Zero-Allocation `PrimitivePriceLadder`, Retry Hardening & Multi-Socket WS Proof](docs/adr/0008-zero-allocation-ladder-and-hardening.md)
+Vortex matches limit and market orders with strict price-time priority on a single-threaded LMAX Disruptor pipeline, records every input in Kafka so a crashed engine can rebuild its exact state, holds funds atomically in Redis before an order is accepted, and settles trades into a double-entry PostgreSQL ledger exactly once.
 
-## Modules (All 7 Phases Built & Verified)
+## Highlights
 
-| Module | Phase | Responsibility | Tests |
-| :--- | :--- | :--- | ---: |
-| `vortex-contracts` | 2, 6 | Kafka topics, symbol config, event records, binary `VortexWireCodec`, `vortex.proto` | 2 |
-| `vortex-matching-engine` | 1–2, 7 | Disruptor `4.0.0` ring buffer, zero-alloc `PrimitivePriceLadder` + fixed-point `OrderBook`, pools, SHA-256 `FileSnapshotStore`, Kafka `4.4.0` adapter, crash-recovery replay | 18 |
-| `vortex-risk-engine` | 3, 6 | Redis Lua balance-hold scripts + Lettuce `7.9.0` `RedisBalanceHoldStore` + `PreTradeRiskService` | 3 |
-| `vortex-settlement-service` | 3, 6–7 | PostgreSQL `18.7` `schema.sql`, JDBC `42.7.15` `PostgresSettlementRepository`, `SerializableRetry` (`40001`/`40P01`), `DoubleEntryLedgerService`, `ReconciliationWorker` | 6 |
-| `vortex-api-gateway` | 3, 6 | HS256 `JwtVerifier`, Redis Lua `RedisPerimeterClient`, `ApiGatewayPipeline`, gRPC `1.86.0` `VortexGrpcServer`, OpenTelemetry `1.69.0` `VortexTracer` | 3 |
-| `vortex-market-data-gateway` | 4, 6–7 | `L2OrderBookView`, backpressure `MarketDataBroadcaster`, Netty `4.2.22` `MarketDataWebSocketServer`, `WebSocketLoadBenchmark`, `VortexMetrics` | 4 |
-| `vortex-exchange-app` | 5 | Runnable Virtual-Thread HTTP server (`VortexHttpServer`), full end-to-end node (`VortexExchangeNode`), HTTP integration test, G1GC vs ZGC & 10k-subscriber `ScaleBenchmark` | 1 |
+All measured on 2026-12-19 on an Intel Core i5-1345U laptop; method and raw numbers in [ADR 0009](docs/adr/0009-live-infra-verification.md).
 
-Test suite: **47 tests**. `mvn test` runs 40 and skips the 7 live-infrastructure tests; `VORTEX_LIVE=1` runs all 47 against the Docker stack (all pass, 2026-12-19).
+- **Crash recovery with identical state.** The engine process was force-killed halfway through 300,000 orders (no shutdown hooks, no final snapshot). On restart it loaded its last snapshot, replayed 150,000 orders from Kafka, and rebuilt a book identical to a crash-free run: 75,673 bids, 74,961 asks, 28,983 trades with the same ids.
+- **Fast matching core.** 3.73M orders/s with p99 0.7 µs in the raw book; p99 16.8 µs and p99.9 139 µs through the Disruptor at a steady 250k orders/s (median of 5 runs).
+- **No double-spend.** 16,000 concurrent fund holds raced for money covering exactly 1,428 of them: exactly 1,428 succeeded. Partial fills, cancels and price improvement keep the risk store and the ledger equal to the unit.
+- **Exactly-once, deadlock-free ledger.** 2,000 concurrent settlements on 20 heavily shared accounts: 0 deadlocks, 0 balance drift, every trade's ledger legs sum to zero, at 472–488 settlements/s (up to 1,069/s without row contention).
 
-## Verified Results (live Docker stack, 2026-12-19)
+## Architecture
 
-Measured on an Intel Core i5-1345U laptop (10 cores / 12 threads, 32 GB), Windows 11, Java 25.0.4.1. Details and method: [ADR 0009](docs/adr/0009-live-infra-verification.md).
-
-| Claim | Evidence |
-| :--- | :--- |
-| **Crash recovery, zero state drift** | 300,000 orders; engine run as a separate OS process and force-killed at offset 150,417 (no shutdown hooks, no final snapshot). Restart loaded the snapshot at 150,000, replayed 150,000 records from Kafka in 2.3–4.4 s (two runs), and rebuilt a book identical to a crash-free reference: 75,673 bids, 74,961 asks, 28,983 trades with the same ids. |
-| **No double-spend** | Partial fill + cancel, price improvement and reused order ids keep the risk store and the ledger equal to the unit (`HoldAccountingTest`, mutation-checked). |
-| **Atomic pre-trade holds (Redis Lua)** | 16,000 concurrent reserves from 32 threads on funds for exactly 1,428 holds: exactly 1,428 succeed, 0 overspend. |
-| **Exactly-once, balanced ledger (PostgreSQL)** | 2,000 trades settled by 16 threads across 20 hot accounts: 0 deadlocks, funds conserved, every trade's legs sum to 0, 0 drift; redelivered events are ignored. |
-| **Settlement throughput** (HikariCP pool, client inside the Docker network, 3 runs) | 472–488 trades/s on 20 hot accounts, 704–935 on 200 accounts, 866–1,069 with no row contention; 11.6–12.8 ms per settlement. |
-| **Matching speed** (median of 5 runs) | Raw book 3.73M orders/s, p99 0.7 µs, p99.9 2.4 µs. Disruptor at a steady 250k orders/s: p99 16.8 µs, p99.9 139 µs. Disruptor peak 4.27M orders/s. |
-
-**Known limits (not yet resume claims):** settlement measured from Windows through Docker Desktop's port forwarder is ~3.6× slower than from inside the Docker network (the same transaction: 5.1 ms in-container vs 63.6 ms via the forwarder), so only in-network numbers are quoted; WebSocket scale beyond 1,000 real sockets is unproven (the JDK test client fails to connect in about 1 of 5 runs on Windows); the book benchmark uses ~100 price levels, so deep-book insert cost is not measured.
-
-## Earlier Benchmark Notes (Phase 7, superseded by the verified table above)
-
-The original Phase 7 run reported 4.67M raw ops/s and a paced p99.9 of 173.6 µs; the 5-run medians above are the numbers to quote. The 10k-subscriber fan-out figure (11.6M msgs/s, 50 slow consumers evicted) is an **in-process** broadcaster test with no sockets.
-
-## What Broke & How We Fixed It
-- **Cross-thread JMM visibility race (`OrderBook.lastProcessedSequence`):** Plain `long` written at the *start* of `process()` let `awaitProcessed()` observe sequence numbers before trades completed. Fixed with `AtomicLong.setRelease(seq)` inside `finally` + `getAcquire()` and a 1,000-pair regression test ([ADR 0002](docs/adr/0002-matching-engine-core.md)).
-- **`TreeMap<Long>` hot-path boxing (`23.16 B/op`):** Replaced with `PrimitivePriceLadder` (Agrona `Long2ObjectHashMap` + intrusive sorted `PriceLevel` list) and pre-sized maps, dropping steady-state allocation to **160 bytes across 1M ops (`0.00 B/op`)** and cutting paced `p99.9` **50×** (`8.75 ms` → `173.6 µs`) under ZGC ([ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md)).
-- **OTel test shutdown trap (`InMemorySpanExporter`):** Closing `SdkTracerProvider` cleared buffered spans before assertion. Fixed with `forceFlush()` + read before `close()` ([ADR 0007](docs/adr/0007-production-adapters-grpc-websocket-otel.md)).
-- **Netty transitive minor version skew:** Lettuce `7.9` pulls Netty `4.2.17` while `netty-codec-http` uses `4.2.22`; keep separate service JVMs or import `netty-bom` in parent POM ([ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md)).
-
-See [ADR 0002](docs/adr/0002-matching-engine-core.md), [ADR 0006](docs/adr/0006-end-to-end-runtime-and-zgc-tuning.md), and [ADR 0008](docs/adr/0008-zero-allocation-ladder-and-hardening.md) for exact conditions and methodology.
-
-## Run Locally
-
-Copy `.env.example` to `.env` and fill strong secrets before starting Docker Compose.
-
-```powershell
-# Unit + integration suite (no Docker needed; live tests are skipped)
-mvn test
-
-# Live suite against Kafka, PostgreSQL and Redis (needs .env and the Docker stack)
-docker compose up -d kafka postgres redis
-# (for settlement throughput, run the same tests from a container on the compose network:
-#  docker run --rm --network vortex_default -v ${PWD}:/src -v $HOME/.m2:/root/.m2 -w /src -e VORTEX_LIVE=1
-#    -e VORTEX_DB_URL=jdbc:postgresql://postgres:5432/vortex -e VORTEX_DB_USER -e VORTEX_DB_PASSWORD
-#    eclipse-temurin:25-jdk sh ./mvnw -o test -pl vortex-settlement-service)
-$env:VORTEX_LIVE = "1"; Get-Content .env | ForEach-Object { $k, $v = $_ -split '=', 2; if ($k -and $k -notmatch '^#') { Set-Item "env:$k" $v } }
-mvn test
-
-# Run Phase 1 matching benchmark
-mvn compile
-java -Xms512m -Xmx512m -XX:+AlwaysPreTouch -cp "vortex-matching-engine/target/classes;$env:USERPROFILE/.m2/repository/com/lmax/disruptor/4.0.0/disruptor-4.0.0.jar;$env:USERPROFILE/.m2/repository/org/agrona/agrona/2.7.1/agrona-2.7.1.jar;$env:USERPROFILE/.m2/repository/org/hdrhistogram/HdrHistogram/2.2.2/HdrHistogram-2.2.2.jar" com.vortex.matching.bench.MatchingEngineBenchmark
-
-# Start infra stack (Kafka 4.4.0 KRaft, PostgreSQL 18.7, Redis 7.4.8, Prometheus, Grafana)
-docker compose up -d
+```mermaid
+flowchart LR
+    C[Clients] -->|REST / gRPC| GW[API Gateway<br/>JWT, rate limit,<br/>idempotency keys]
+    GW --> RISK[Pre-trade Risk<br/>Redis Lua fund holds]
+    RISK -.->|producer not built yet| K[(Kafka<br/>orders.inbound)]
+    K --> ME[Matching Engine<br/>Disruptor + order book<br/>snapshots on disk]
+    ME --> OUT[(Kafka<br/>trades, order events,<br/>book diffs)]
+    OUT -.->|consumer not built yet| SET[Settlement<br/>PostgreSQL double-entry ledger]
+    OUT -.->|consumer not built yet| MD[Market Data Gateway<br/>Netty WebSocket L2 feed]
+    MD -->|WebSocket| C
 ```
 
-Prometheus and Grafana scraping have not been verified live yet; Kafka, PostgreSQL and Redis have (see Verified Results).
+Solid arrows exist and are tested; dashed arrows are the remaining distributed wiring. Today the system runs in two shapes:
+
+- **Single-node mode** (`VortexExchangeNode`): gateway → risk → Disruptor matching → settlement and market data, wired in one process, with an HTTP API and an end-to-end test.
+- **Kafka mode** (`MatchingNodeMain`): the engine runs as its own process, consumes `orders.inbound`, snapshots to disk and publishes trades, order events and book diffs to Kafka. This is the path the crash-recovery test kills and restarts.
+
+- **Matching engine:** one thread owns the book, so the hot path has no locks. Price levels are an intrusive sorted list over a primitive `long` hash map; orders within a level are an intrusive FIFO list, giving O(1) cancel. Order and level objects are pooled to keep garbage collection off the hot path (ADR 0008 measured 0.00 bytes allocated per order; not re-measured since).
+- **Event sourcing:** Kafka's `orders.inbound` log is the source of truth. The engine snapshots its book every N records (10,000 in the crash test; checksummed, written to a temp file, fsynced, then atomically renamed) and on restart seeks to the snapshot's offset + 1. Output events carry deterministic ids, so replays are deduplicated downstream.
+- **Settlement:** READ COMMITTED with `SELECT ... FOR UPDATE` on exactly the rows that change, always locked in `(account_id, asset)` order; a `processed_events` primary key makes every event apply at most once. Why not SERIALIZABLE: see ADR 0009.
+
+## Modules
+
+| Module | What it does |
+| :--- | :--- |
+| `vortex-contracts` | Event records, Kafka topic names, binary wire codec, `vortex.proto` |
+| `vortex-matching-engine` | Order book, Disruptor pipeline, snapshots, Kafka consumer loop, standalone `MatchingNodeMain`, benchmarks |
+| `vortex-risk-engine` | Pre-trade checks; reserve / consume / release fund holds via Redis Lua scripts |
+| `vortex-settlement-service` | Double-entry ledger (in-memory and PostgreSQL), HikariCP pool, reconciliation |
+| `vortex-api-gateway` | JWT auth, sliding-window rate limiter and idempotency in Redis Lua, gRPC server, OpenTelemetry tracing |
+| `vortex-market-data-gateway` | L2 book view, backpressure-aware broadcaster, Netty WebSocket server |
+| `vortex-exchange-app` | Single-node runtime with an HTTP API, end-to-end and hold-accounting tests |
+
+## Quick start
+
+Requires Java 25. Docker is only needed for the live tests.
+
+```bash
+# Build and run the test suite (40 tests; the 7 live-infrastructure tests skip themselves)
+./mvnw test
+
+# Start Kafka, PostgreSQL and Redis (copy .env.example to .env and set real secrets first)
+docker compose up -d kafka postgres redis
+
+# Run all 47 tests, including the live ones, against the stack
+VORTEX_LIVE=1 VORTEX_DB_USER=... VORTEX_DB_PASSWORD=... ./mvnw test
+```
+
+On Windows PowerShell, load `.env` into the session and set `$env:VORTEX_LIVE = "1"` before `./mvnw test`.
+
+Measure settlement from inside the Docker network (on Windows, Docker Desktop's port forwarder makes host-side numbers about 3.6× slower):
+
+```bash
+docker run --rm --network vortex_default -v "$PWD":/src -v "$HOME/.m2":/root/.m2 -w /src \
+  -e VORTEX_LIVE=1 -e VORTEX_DB_URL=jdbc:postgresql://postgres:5432/vortex \
+  -e VORTEX_DB_USER -e VORTEX_DB_PASSWORD \
+  eclipse-temurin:25-jdk sh ./mvnw -o test -pl vortex-settlement-service
+```
+
+Matching benchmark:
+
+```bash
+./mvnw -q compile
+java -Xms512m -Xmx512m -XX:+AlwaysPreTouch -XX:+UseZGC \
+  -cp "vortex-matching-engine/target/classes:$HOME/.m2/repository/com/lmax/disruptor/4.0.0/disruptor-4.0.0.jar:$HOME/.m2/repository/org/agrona/agrona/2.7.1/agrona-2.7.1.jar:$HOME/.m2/repository/org/hdrhistogram/HdrHistogram/2.2.2/HdrHistogram-2.2.2.jar" \
+  com.vortex.matching.bench.MatchingEngineBenchmark
+```
+
+(On Windows use `;` instead of `:` between classpath entries.)
+
+## Verified results
+
+Environment: Intel Core i5-1345U (10 cores / 12 threads), 32 GB, Windows 11, Java 25.0.4.1, Docker Desktop 29.8.2 with Kafka 4.4.0 (KRaft), PostgreSQL 18.7, Redis 7.4.8.
+
+| What | Result | Test |
+| :--- | :--- | :--- |
+| Crash recovery | Killed at offset 150,417 / 150,929 (two runs); replayed 150,000 records in 2.3–4.4 s; book identical to the reference | `KafkaCrashRecoveryLiveTest` |
+| Fund holds under contention | 16,000 concurrent reserves → exactly 1,428 succeed, 0 overspend | `RedisBalanceHoldStoreLiveTest` |
+| Hold accounting | Risk store and ledger agree after partial fill + cancel, price improvement, reused order id | `HoldAccountingTest` |
+| Ledger correctness | 2,000 concurrent trades: 0 deadlocks, funds conserved, 0 drift; redelivered events ignored | `PostgresSettlementLiveTest` |
+| Settlement throughput (in-network, 3 runs) | 472–488/s on 20 hot accounts, 704–935/s on 200, 866–1,069/s with no contention; 11.6–12.8 ms each | `PostgresSettlementLiveTest` |
+| Matching (median of 5) | Raw book 3.73M/s, p99 0.7 µs, p99.9 2.4 µs; Disruptor at 250k/s p99 16.8 µs, p99.9 139 µs; Disruptor peak 4.27M/s | `MatchingEngineBenchmark` |
+
+Two of these tests were mutation-checked: putting the original bug back makes them fail (removing the restart `seek` loses 163 trades; removing the duplicate-order guard frees funds that are still committed).
+
+## Known limits
+
+- **Distributed wiring is incomplete.** No gateway producer writes to `orders.inbound` yet, and settlement and market data do not yet consume the engine's Kafka topics (single-node mode wires them in process).
+- **WebSocket scale is unproven past 1,000 sockets.** Every run that connected delivered all frames, but the JDK `HttpClient` load generator fails to connect in about 1 of 5 runs on Windows. A Netty-based load client is the next step.
+- **Deep books are not benchmarked.** Inserting a new price level walks the sorted list, O(levels); benchmarks use ~100 levels.
+- **MARKET buy spending cap** is reserved by the risk engine but not enforced by the matcher.
+- **Output-event loss on crash** is prevented by flushing before every snapshot and offset commit, but not yet fault-injected.
+- **Prometheus and Grafana** are configured but not verified live.
+
+## Engineering notes: bugs found and fixed
+
+- **Double-spend on cancel** after a partial fill: holds never shrank on trades. Fixed test-first; trades now consume holds and finished orders release the remainder in both books.
+- **Restart lost the order book:** the Kafka consumer never loaded its snapshot and trusted the group's committed offset. Fixed with restore + explicit seek; proven by the kill test.
+- **Ledger deadlocks:** rows were locked buyer-first instead of in a global order. Fixed with ordered locking; SERIALIZABLE was then replaced after it failed live under contention.
+- **The compose stack had never started:** `redis:7.8-alpine` does not exist and PostgreSQL 18 needs a different volume path.
+- **Settlement looked 4× slower than it was:** traced with `pgbench` to Docker Desktop's Windows port forwarder (5.1 ms per transaction inside the container vs 63.6 ms through it), not the code.
+- Earlier: a cross-thread visibility race on `lastProcessedSequence` (fixed with release/acquire ordering) and `TreeMap` boxing on the hot path (replaced by a zero-allocation ladder; see ADR 0008).
+
+## Design docs
+
+Every design decision, with the options that were rejected and why, is in [docs/adr](docs/adr/README.md).
+
+## License
+
+[MIT](LICENSE) © Rohith Rajan V

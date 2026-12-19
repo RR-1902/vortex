@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-19
-- **Deciders**: Project owner (user), Antigravity engineering pair
+- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
 - **Modules**: `vortex-matching-engine`, `vortex-settlement-service`, `vortex-api-gateway`, `vortex-market-data-gateway`
 
 ## Context

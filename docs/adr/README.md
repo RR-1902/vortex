@@ -13,8 +13,8 @@ Every architectural, data-structure, protocol, concurrency, and operational deci
 | :--- | :--- | :--- | :--- |
 | [0001](0001-tech-stack.md) | Core Technology Stack & Architecture Baseline | Accepted | 2026-12-19 |
 | [0002](0002-matching-engine-core.md) | Phase 1: Lock-Free Matching Engine Core Design | Accepted | 2026-12-19 |
-| [0003](0003-kafka-event-sourcing.md) | Phase 2: Event Sourcing, Snapshotting & Crash Recovery | Accepted | 2026-12-19 |
-| [0004](0004-perimeter-risk-and-settlement.md) | Phase 3: API Gateway, Pre-Trade Risk & ACID Double-Entry Settlement | Accepted | 2026-12-19 |
+| [0003](0003-kafka-event-sourcing.md) | Phase 2: Event Sourcing, Snapshotting & Crash Recovery | Amended by 0009 | 2026-12-19 |
+| [0004](0004-perimeter-risk-and-settlement.md) | Phase 3: API Gateway, Pre-Trade Risk & ACID Double-Entry Settlement | Amended by 0009 | 2026-12-19 |
 | [0005](0005-market-data-and-observability.md) | Phase 4: Market Data Fan-Out & Observability | Accepted | 2026-12-19 |
 | [0006](0006-end-to-end-runtime-and-zgc-tuning.md) | Phase 5: Runnable Exchange Runtime, CI & G1GC vs ZGC Tuning | Accepted | 2026-12-19 |
 | [0007](0007-production-adapters-grpc-websocket-otel.md) | Phase 6: Real JDBC, Redis Lua, Netty WebSocket, gRPC & OpenTelemetry Adapters | Accepted | 2026-12-19 |

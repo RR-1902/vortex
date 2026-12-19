@@ -1,8 +1,8 @@
 # ADR 0004: Phase 3 — API Gateway, Pre-Trade Risk & ACID Double-Entry Settlement
 
-- **Status**: Accepted
+- **Status**: Accepted, amended by [ADR 0009](0009-live-infra-verification.md)
 - **Date**: 2026-12-19
-- **Deciders**: Project owner (user), Antigravity engineering pair
+- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
 - **Modules**: `vortex-api-gateway`, `vortex-risk-engine`, `vortex-settlement-service`
 
 ## Context

@@ -2,11 +2,11 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-19
-- **Deciders**: Project owner (user), Antigravity engineering pair
+- **Deciders**: Rohith Rajan V (AI-assisted pair programming)
 
 ## Context
 
-Vortex is a single-developer, production-grade financial exchange backend designed to demonstrate lock-free concurrency, deterministic event sourcing, CQRS, strict idempotency, ACID double-entry settlement, and backpressure-aware WebSocket fan-out.
+Vortex is a single-developer, portfolio-scale exchange backend designed to demonstrate lock-free concurrency, deterministic event sourcing, CQRS, strict idempotency, ACID double-entry settlement, and backpressure-aware WebSocket fan-out.
 
 Target benchmarks from the project specification:
 - Matching core throughput: >= 100,000 orders/sec (single-symbol partition)
