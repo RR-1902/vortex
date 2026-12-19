@@ -54,7 +54,11 @@ public final class OrderBook {
     private final OrderEvent orderEvent = new OrderEvent();
     private final BookDiffEvent bookDiffEvent = new BookDiffEvent();
 
-    private long nextTradeId = 1L;
+    /** Bits below the symbol id in a trade id: 2^40 (about 1.1 trillion) trades per symbol. */
+    public static final int TRADE_SEQUENCE_BITS = 40;
+
+    private final long tradeIdBase;
+    private long nextTradeId;
     // Published with release semantics strictly after all mutations & callbacks complete
     // so cross-thread awaiters observe consistent book and listener state.
     private final AtomicLong lastProcessedSequence = new AtomicLong(-1L);
@@ -73,6 +77,8 @@ public final class OrderBook {
         }
         this.symbolId = symbolId;
         this.listener = listener;
+        this.tradeIdBase = tradeIdBase(symbolId);
+        this.nextTradeId = tradeIdBase + 1L;
         this.orderNodePool = new OrderNodePool(orderCapacity);
         this.priceLevelPool = new PriceLevelPool(priceLevelCapacity);
         this.bids = new PrimitivePriceLadder(true, priceLevelCapacity);
@@ -571,6 +577,19 @@ public final class OrderBook {
         return lastProcessedSequence.getAcquire();
     }
 
+    /**
+     * Trade ids are {@code (symbolId << 40) | sequence}: unique across symbols, so one ledger can store every
+     * symbol's trades under a single primary key without collisions.
+     */
+    public static long tradeIdBase(final int symbolId) {
+        return ((long) symbolId) << TRADE_SEQUENCE_BITS;
+    }
+
+    /** Trades this book has executed since its id sequence started (survives snapshot + restore). */
+    public long tradeCount() {
+        return nextTradeId - 1L - tradeIdBase;
+    }
+
     public long nextTradeId() {
         return nextTradeId;
     }
@@ -653,7 +672,7 @@ public final class OrderBook {
         bids.clear();
         asks.clear();
         orderIndex.clear();
-        nextTradeId = 1L;
+        nextTradeId = tradeIdBase + 1L;
         lastProcessedSequence.setRelease(-1L);
     }
 

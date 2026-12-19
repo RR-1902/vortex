@@ -114,7 +114,7 @@ class KafkaCrashRecoveryLiveTest {
         assertEquals(expected.bids(), actual.bids(), "bids diverged (price, FIFO order, quantities)");
         assertEquals(expected.asks(), actual.asks(), "asks diverged (price, FIFO order, quantities)");
         System.out.printf("[LIVE kafka] book identical: %,d resting bids, %,d resting asks, %,d trades%n",
-                actual.bids().size(), actual.asks().size(), actual.lastTradeId());
+                actual.bids().size(), actual.asks().size(), restarted.orderBook().tradeCount());
     }
 
     /** Deterministic mixed flow: limit orders near the touch, some IOC, ~20% cancels of earlier orders. */
