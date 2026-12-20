@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -19,6 +20,12 @@ public final class InMemoryIdempotencyStore implements IdempotencyStore {
     }
 
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+
+    @Override
+    public Optional<String> lookup(final String key, final long nowMillis) {
+        final Entry e = entries.get(key);
+        return e == null || nowMillis >= e.expiresAtMillis() ? Optional.empty() : Optional.of(e.payload());
+    }
 
     @Override
     public ClaimResult claim(final String key, final String intentPayload, final Duration intentTtl,

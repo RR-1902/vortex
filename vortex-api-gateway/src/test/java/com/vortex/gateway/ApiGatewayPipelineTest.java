@@ -187,7 +187,7 @@ class ApiGatewayPipelineTest {
         assertEquals(503, f.submit("k-1", buy(0L)).statusCode());
         final long id = f.published.get(0).orderId();
         // Meanwhile the engine matched the order completely: the risk sync spent the whole hold.
-        assertTrue(f.holds.applyTrade(BTC_USD.symbolId(), 1L, id, 0L, ACCT, ACCT + 1, "USD", "BTC", 20_000L, 2L));
+        assertTrue(f.holds.applyTrade(BTC_USD.symbolId(), 1L, id, 0L, ACCT, ACCT + 1, "USD", "BTC", 20_000L, 2L).applied());
 
         f.log = f.published::add;
         assertEquals(id, orderId(f.submit("k-1", buy(0L))));
@@ -414,7 +414,10 @@ class ApiGatewayPipelineTest {
                 with(o, o.side(), o.orderType(), "IOC", o.stpMode()),
                 with(o, o.side(), o.orderType(), o.timeInForce(), "CANCEL_BOTH"));
         for (final OrderCommandMessage other : different) {
-            final var resp = f.submit("k-1", other);
+            // Each of these is a valid order in its own right (the market buy has its cap): a request that is
+            // refused for its own shape is told so before the key is even looked at.
+            final var resp = f.gateway.submitOrder(f.token, "k-1", other,
+                    "MARKET".equals(other.orderType()) ? 20_000L : 0L, NOW);
             assertEquals(422, resp.statusCode(), other.toString());
             assertTrue(resp.body().startsWith("IDEMPOTENCY_KEY_REUSED"), resp.body());
         }
@@ -523,6 +526,11 @@ class ApiGatewayPipelineTest {
         final boolean[] storeDown = {true};
         final IdempotencyStore flaky = new IdempotencyStore() {
             @Override
+            public java.util.Optional<String> lookup(final String key, final long now) {
+                return real.lookup(key, now);
+            }
+
+            @Override
             public ClaimResult claim(final String key, final String intent, final Duration ttl, final long now) {
                 return real.claim(key, intent, ttl, now);
             }
@@ -585,6 +593,138 @@ class ApiGatewayPipelineTest {
         assertTrue(f.published.isEmpty());
         assertEquals(new Balance(100_000L, 0L), f.usd());
         assertEquals(0, f.recovery(Duration.ZERO).runOnce(NOW.toEpochMilli() + 1L), "none of them left an intent");
+    }
+
+    /**
+     * Every id taken from the sequence moves it forward, and ids taken faster than the clock shorten the time
+     * the engine's replay window covers. A retry of a key that already exists must not take one.
+     */
+    @Test
+    void aRetryOrReplayOfAnExistingKeyTakesNoNewOrderId() {
+        final Fixture f = new Fixture();
+        assertEquals(1L, orderId(f.submit("k-1", buy(0L))));
+        for (int i = 0; i < 5; i++) {
+            assertEquals(1L, orderId(f.submit("k-1", buy(0L)))); // replays of a finished request
+        }
+        // A pending intent (the log is down) retried by the client: resumed each time, still no new id.
+        f.log = cmd -> {
+            throw new IllegalStateException("kafka down");
+        };
+        for (int i = 0; i < 5; i++) {
+            assertEquals(503, f.submit("k-2", buy(0L)).statusCode());
+        }
+        f.log = f.published::add;
+        assertEquals(2L, orderId(f.submit("k-2", buy(0L))), "the pending order keeps the one id it was given");
+        assertEquals(3L, orderId(f.submit("k-3", buy(0L))), "ten retries in between took no id from the sequence");
+    }
+
+    /** A request that is refused before it could ever be published must not take an order id or claim its key. */
+    @Test
+    void requestsRefusedBeforeTheyCanBePublishedTakeNoOrderIdAndClaimNoKey() {
+        final Fixture f = new Fixture();
+        final OrderCommandMessage o = buy(0L);
+        final OrderCommandMessage marketBuy = new OrderCommandMessage(o.eventId(), o.commandType(), o.symbolId(),
+                o.symbol(), 0L, ACCT, "BUY", "MARKET", "IOC", o.stpMode(), 0L, 1L, o.submitTimeNanos(), 0L);
+        final OrderCommandMessage unknownSymbol = new OrderCommandMessage(o.eventId(), o.commandType(), 1,
+                "DOGE-USD", 0L, ACCT, o.side(), o.orderType(), o.timeInForce(), o.stpMode(), o.price(), o.quantity(),
+                o.submitTimeNanos(), 0L);
+
+        assertEquals("RISK_REJECTED:INVALID_QUANTITY", f.submit("k-1", buy(0L, 10_000L, 0L)).body());
+        assertEquals("RISK_REJECTED:INVALID_QUANTITY", f.submit("k-1", buy(0L, 10_000L, -3L)).body());
+        assertEquals("RISK_REJECTED:INVALID_PRICE", f.submit("k-1", buy(0L, 0L, 2L)).body());
+        assertEquals("RISK_REJECTED:NOTIONAL_OVERFLOW", f.submit("k-1", buy(0L, Long.MAX_VALUE, 2L)).body());
+        assertEquals("RISK_REJECTED:MISSING_MARKET_BUY_CAP", f.gateway.submitOrder(f.token, "k-1", marketBuy, 0L, NOW).body());
+        assertEquals(422, f.submit("k-1", buy(0L, 10_000L, 0L)).statusCode());
+        assertEquals(400, f.submit("k-1", unknownSymbol).statusCode());
+
+        // None of them left anything behind: no intent, no hold, and the key is still free for a real order,
+        // which gets the first id of the sequence.
+        assertEquals(0, f.recovery(Duration.ZERO).runOnce(NOW.toEpochMilli() + 1L));
+        assertEquals(new Balance(100_000L, 0L), f.usd());
+        assertEquals(1L, orderId(f.submit("k-1", buy(0L))), "seven refused requests took no order id");
+        assertEquals(1, f.published.size());
+    }
+
+    /** Price, quantity and notional are bounded so no balance can be pushed towards the 64-bit edge. */
+    @Test
+    void ordersBeyondTheAmountBoundsAreRefused() {
+        final Fixture f = new Fixture();
+        final long max = com.vortex.contracts.AmountLimits.MAX_ORDER_AMOUNT;
+        final OrderCommandMessage o = buy(0L);
+        final OrderCommandMessage marketBuy = new OrderCommandMessage(o.eventId(), o.commandType(), o.symbolId(),
+                o.symbol(), 0L, ACCT, "BUY", "MARKET", "IOC", o.stpMode(), 0L, 1L, o.submitTimeNanos(), 0L);
+        final OrderCommandMessage hugeSell = new OrderCommandMessage(o.eventId(), o.commandType(), o.symbolId(),
+                o.symbol(), 0L, ACCT, "SELL", "LIMIT", "GTC", o.stpMode(), 1L, max + 1, o.submitTimeNanos(), 0L);
+
+        assertEquals("RISK_REJECTED:AMOUNT_TOO_LARGE", f.submit("k-1", buy(0L, max + 1, 1L)).body(), "price");
+        assertEquals("RISK_REJECTED:AMOUNT_TOO_LARGE", f.submit("k-2", hugeSell).body(), "quantity");
+        assertEquals("RISK_REJECTED:AMOUNT_TOO_LARGE",
+                f.submit("k-3", buy(0L, 2_000_000_000L, 1_000_000_000L)).body(), "notional 2 x 10^18");
+        assertEquals("RISK_REJECTED:AMOUNT_TOO_LARGE",
+                f.gateway.submitOrder(f.token, "k-4", marketBuy, max + 1, NOW).body(), "market buy cap");
+        assertTrue(f.published.isEmpty());
+
+        // Exactly at the bound the order passes the static checks and reaches the funds decision.
+        assertEquals("RISK_REJECTED:INSUFFICIENT_FUNDS",
+                f.submit("k-5", buy(0L, 1_000_000_000L, 1_000_000_000L)).body(), "notional exactly 10^18");
+        assertEquals("RISK_REJECTED:INSUFFICIENT_FUNDS",
+                f.gateway.submitOrder(f.token, "k-6", marketBuy, max, NOW).body());
+    }
+
+    /**
+     * The store accepts the claim but its reply is lost. Answering "nothing happened" would be false: the
+     * intent exists and the sweeper will execute it. The answer has to say so.
+     */
+    @Test
+    void whenTheStoreDoesNotAnswerTheReplySaysTheRequestMayStillBeExecuted() {
+        final InMemoryIdempotencyStore real = new InMemoryIdempotencyStore();
+        final java.util.concurrent.atomic.AtomicBoolean loseReply = new java.util.concurrent.atomic.AtomicBoolean(true);
+        final IdempotencyStore lossy = new IdempotencyStore() {
+            @Override
+            public java.util.Optional<String> lookup(final String key, final long now) {
+                return real.lookup(key, now);
+            }
+
+            @Override
+            public ClaimResult claim(final String key, final String intent, final Duration ttl, final long now) {
+                final ClaimResult result = real.claim(key, intent, ttl, now);
+                if (loseReply.getAndSet(false)) {
+                    throw new IllegalStateException("connection reset after the command was sent");
+                }
+                return result;
+            }
+
+            @Override
+            public void complete(final String key, final String response, final Duration ttl, final long now) {
+                real.complete(key, response, ttl, now);
+            }
+
+            @Override
+            public List<PendingIntent> stalePending(final long notAfter, final long now, final int limit) {
+                return real.stalePending(notAfter, now, limit);
+            }
+        };
+        final Fixture f = new Fixture();
+        final List<OrderCommandMessage> published = new ArrayList<>();
+        final ApiGatewayPipeline gateway = new ApiGatewayPipeline(f.jwt, new SlidingWindowRateLimiter(100, 1_000L),
+                lossy, new InMemoryOrderIdAllocator(), new PreTradeRiskService(f.holds, Map.of("BTC-USD", BTC_USD)),
+                published::add, Duration.ofMinutes(5));
+
+        final var unknown = gateway.submitOrder(f.token, "k-1", buy(0L), 0L, NOW);
+        assertEquals(503, unknown.statusCode());
+        assertTrue(unknown.body().startsWith("GATEWAY_STATE_UNAVAILABLE:"), unknown.body());
+        assertTrue(unknown.body().contains("may still be executed"), unknown.body());
+        assertTrue(unknown.body().contains("same Idempotency-Key"), unknown.body());
+        assertTrue(published.isEmpty());
+
+        // And it is: nobody retries, the sweeper finds the intent and publishes the order.
+        final PendingIntentRecovery recovery =
+                new PendingIntentRecovery(gateway, lossy, Duration.ZERO, 10, Duration.ofSeconds(1));
+        assertEquals(1, recovery.runOnce(NOW.toEpochMilli() + 1L));
+        assertEquals(1, published.size());
+        // The client's retry with the same key gets that order, not a second one.
+        assertEquals(published.get(0).orderId(), orderId(gateway.submitOrder(f.token, "k-1", buy(0L), 0L, NOW)));
+        assertEquals(1, published.size());
     }
 
     @Test
