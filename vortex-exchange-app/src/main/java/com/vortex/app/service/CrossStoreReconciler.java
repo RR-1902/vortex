@@ -1,5 +1,6 @@
 package com.vortex.app.service;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -30,9 +31,23 @@ public final class CrossStoreReconciler {
     public record Key(long accountId, String asset) {
     }
 
-    /** Available and locked, in the asset's fixed-point units. */
-    public record Balances(long available, long locked) {
+    /**
+     * Available and locked, in the asset's fixed-point units. {@link BigDecimal} because the ledger's columns
+     * are {@code NUMERIC(20,0)}: a damaged balance may not fit a {@code long}, and a reconciliation that
+     * cannot read a damaged balance cannot report it. Both are held at scale 0, so two equal amounts are
+     * {@code equals}.
+     */
+    public record Balances(BigDecimal available, BigDecimal locked) {
         public static final Balances ZERO = new Balances(0L, 0L);
+
+        public Balances {
+            available = available.setScale(0);
+            locked = locked.setScale(0);
+        }
+
+        public Balances(final long available, final long locked) {
+            this(BigDecimal.valueOf(available), BigDecimal.valueOf(locked));
+        }
     }
 
     /** A difference that has not changed for {@code passes} consecutive passes. */

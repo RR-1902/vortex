@@ -42,7 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class GatewayHttpApiTest {
     private static final byte[] JWT_SECRET = "gateway-http-api-test-secret-32-bytes!!".getBytes(StandardCharsets.UTF_8);
     private static final SymbolCatalog CATALOG =
-            SymbolCatalog.parse("BTC-USD:1:BTC:USD:100:100000000,ETH-USD:2:ETH:USD:100:1");
+            // Two symbols quoting USD must agree on USD's unit: 100 x 10^8 = 10^10 x 1.
+            SymbolCatalog.parse("BTC-USD:1:BTC:USD:100:100000000,ETH-USD:2:ETH:USD:10000000000:1");
     private static final String ADMIN_TOKEN = "test-admin-token-0123456789";
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String BUY =
@@ -61,6 +62,7 @@ class GatewayHttpApiTest {
     private final AtomicLong demoAccounts = new AtomicLong(5_000_000_000L);
     private final HttpClient client = HttpClient.newHttpClient();
     private GatewayHttpApi api;
+    private TrustedProxies trustedProxies = TrustedProxies.NONE;
     private int keys;
 
     private void start(final boolean demoMode, final String adminToken, final int demoPerMinute) throws Exception {
@@ -74,7 +76,7 @@ class GatewayHttpApiTest {
                 }, Duration.ofMinutes(5));
         final GatewayHttpApi.Settings settings = new GatewayHttpApi.Settings("127.0.0.1", 0, demoMode,
                 demoMode ? Map.of("USD", 1_000_000L, "BTC", 50L) : Map.of(), Duration.ofMinutes(10),
-                Duration.ofMillis(300), adminToken, false, 200);
+                Duration.ofMillis(300), adminToken, trustedProxies, 200, 1_000_000_000_000_000L);
         api = new GatewayHttpApi(settings, CATALOG, jwt, pipeline, balances, projection, deposit -> {
             if (fundsLogDown.get()) {
                 throw new IllegalStateException("broker unreachable");
@@ -83,7 +85,8 @@ class GatewayHttpApiTest {
             if (settlementRunning.get()) {
                 balances.creditAvailableOnce(deposit.eventId(), deposit.accountId(), deposit.asset(), deposit.amount());
             }
-        }, demoAccounts::incrementAndGet, new SlidingWindowRateLimiter(demoPerMinute, 60_000L),
+        }, GatewayHttpApi.DepositIds.inMemory(), demoAccounts::incrementAndGet,
+                new SlidingWindowRateLimiter(demoPerMinute, 60_000L),
                 new SlidingWindowRateLimiter(1_000, 1_000L), () -> true, () -> true, () -> "extra_metric 1\n");
         api.start();
     }
@@ -142,7 +145,7 @@ class GatewayHttpApiTest {
 
         assertEquals("[{\"symbolId\":1,\"symbol\":\"BTC-USD\",\"baseAsset\":\"BTC\",\"quoteAsset\":\"USD\","
                         + "\"priceScale\":100,\"qtyScale\":100000000},{\"symbolId\":2,\"symbol\":\"ETH-USD\","
-                        + "\"baseAsset\":\"ETH\",\"quoteAsset\":\"USD\",\"priceScale\":100,\"qtyScale\":1}]",
+                        + "\"baseAsset\":\"ETH\",\"quoteAsset\":\"USD\",\"priceScale\":10000000000,\"qtyScale\":1}]",
                 send("GET", "/v1/symbols", null).body());
 
         assertError(send("GET", "/v1/nope", null), 404, "NOT_FOUND");
@@ -220,7 +223,105 @@ class GatewayHttpApiTest {
         assertError(send("POST", "/v1/demo/session", ""), 503, "FUNDS_LOG_UNAVAILABLE");
     }
 
+    /**
+     * X-Real-IP names the client only when the connection comes from a trusted proxy. From the proxy, each
+     * client address has its own limit; IPv6 clients share one per /64; a header that is not an address is
+     * ignored.
+     */
+    @Test
+    void xRealIpIsBelievedFromATrustedProxyOnlyAndIpv6ClientsAreCountedByTheirSlash64() throws Exception {
+        trustedProxies = TrustedProxies.parse("127.0.0.0/8, ::1"); // this test's own connections
+        start(true, null, 1);
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "203.0.113.9").statusCode());
+        assertError(send("POST", "/v1/demo/session", "", "X-Real-IP", "203.0.113.9"), 429, "RATE_LIMIT_EXCEEDED");
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "203.0.113.10").statusCode(),
+                "another client behind the same proxy has its own limit");
+
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "2001:db8:1:2::1").statusCode());
+        assertError(send("POST", "/v1/demo/session", "", "X-Real-IP", "2001:db8:1:2:ffff:ffff:ffff:9"), 429,
+                "RATE_LIMIT_EXCEEDED"); // a different address in the same /64: the same subscriber
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "2001:db8:1:3::1").statusCode());
+
+        // Not an address: ignored, so the request is counted under the proxy's own address.
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "abc").statusCode());
+        assertError(send("POST", "/v1/demo/session", "", "X-Real-IP", "localhost"), 429, "RATE_LIMIT_EXCEEDED");
+        assertError(send("POST", "/v1/demo/session", ""), 429, "RATE_LIMIT_EXCEEDED");
+    }
+
+    @Test
+    void xRealIpFromAPeerThatIsNotATrustedProxyIsIgnored() throws Exception {
+        trustedProxies = TrustedProxies.parse("10.0.0.0/8"); // a proxy somewhere else, not this connection
+        start(true, null, 1);
+        assertEquals(200, send("POST", "/v1/demo/session", "", "X-Real-IP", "203.0.113.1").statusCode());
+        // A direct client inventing a new address for every request gets nowhere.
+        for (int i = 2; i < 6; i++) {
+            assertError(send("POST", "/v1/demo/session", "", "X-Real-IP", "203.0.113." + i), 429,
+                    "RATE_LIMIT_EXCEEDED");
+        }
+    }
+
     // ---- admin deposits ----------------------------------------------------------------------------------
+
+    /**
+     * An event id is applied once by the ledger, whatever it says the second time. Reusing one for a different
+     * deposit used to be answered 202 while the ledger dropped it as a duplicate.
+     */
+    @Test
+    void anEventIdReusedForADifferentDepositIsAnswered409AndNotPublished() throws Exception {
+        start(false, ADMIN_TOKEN, 100);
+        final String first = "{\"eventId\":\"dep-7\",\"accountId\":42,\"asset\":\"USD\",\"amount\":100}";
+        assertEquals(202, send("POST", "/v1/admin/deposits", first, "X-Admin-Token", ADMIN_TOKEN).statusCode());
+
+        for (final String different : List.of(
+                "{\"eventId\":\"dep-7\",\"accountId\":42,\"asset\":\"USD\",\"amount\":101}",
+                "{\"eventId\":\"dep-7\",\"accountId\":43,\"asset\":\"USD\",\"amount\":100}",
+                "{\"eventId\":\"dep-7\",\"accountId\":42,\"asset\":\"BTC\",\"amount\":100}")) {
+            assertError(send("POST", "/v1/admin/deposits", different, "X-Admin-Token", ADMIN_TOKEN), 409,
+                    "EVENT_ID_REUSED");
+        }
+        assertEquals(1, fundsLog.size(), "the mismatching deposits were not published");
+        assertEquals(100L, balances.getBalance(42L, "USD").available());
+        assertEquals(0L, balances.getBalance(43L, "USD").available());
+
+        // The very same deposit again is a retry: accepted, published again, applied once.
+        assertEquals(202, send("POST", "/v1/admin/deposits", first, "X-Admin-Token", ADMIN_TOKEN).statusCode());
+        assertEquals(2, fundsLog.size());
+        assertEquals(100L, balances.getBalance(42L, "USD").available());
+
+        // A deposit whose publish failed keeps its event id for the retry, and only for the same contents.
+        fundsLogDown.set(true);
+        final String failed = "{\"eventId\":\"dep-8\",\"accountId\":42,\"asset\":\"USD\",\"amount\":5}";
+        assertError(send("POST", "/v1/admin/deposits", failed, "X-Admin-Token", ADMIN_TOKEN), 503, "FUNDS_LOG_UNAVAILABLE");
+        fundsLogDown.set(false);
+        assertError(send("POST", "/v1/admin/deposits", failed.replace(":5}", ":6}"), "X-Admin-Token", ADMIN_TOKEN),
+                409, "EVENT_ID_REUSED");
+        assertEquals(202, send("POST", "/v1/admin/deposits", failed, "X-Admin-Token", ADMIN_TOKEN).statusCode());
+        assertEquals(105L, balances.getBalance(42L, "USD").available());
+    }
+
+    @Test
+    void aDepositAboveTheConfiguredMaximumIsRefused() throws Exception {
+        start(false, ADMIN_TOKEN, 100);
+        assertError(send("POST", "/v1/admin/deposits",
+                "{\"eventId\":\"big-1\",\"accountId\":42,\"asset\":\"USD\",\"amount\":1000000000000001}",
+                "X-Admin-Token", ADMIN_TOKEN), 400, "AMOUNT_TOO_LARGE");
+        assertTrue(fundsLog.isEmpty());
+        assertEquals(202, send("POST", "/v1/admin/deposits",
+                "{\"eventId\":\"big-1\",\"accountId\":42,\"asset\":\"USD\",\"amount\":1000000000000000}",
+                "X-Admin-Token", ADMIN_TOKEN).statusCode(), "exactly the maximum is accepted, and the id was not burned");
+        assertEquals(1_000_000_000_000_000L, balances.getBalance(42L, "USD").available());
+    }
+
+    /** An order beyond the amount bounds is a 422 with its own code, and nothing is published. */
+    @Test
+    void anOrderBeyondTheAmountBoundsIsRefused() throws Exception {
+        start(false, null, 10);
+        balances.creditAvailableOnce("d-bound", 7L, "USD", 1_000_000L);
+        final HttpResponse<String> tooLarge = placeOrder(7L, "bound-1",
+                BUY.replace("\"price\":100", "\"price\":2000000000").replace("\"quantity\":5", "\"quantity\":1000000000"));
+        assertError(tooLarge, 422, "AMOUNT_TOO_LARGE");
+        assertTrue(orderLog.isEmpty());
+    }
 
     @Test
     void adminDepositsAreNotFoundUnlessATokenIsConfigured() throws Exception {

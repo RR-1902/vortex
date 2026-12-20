@@ -90,6 +90,32 @@ class ServicePlumbingTest {
         return r.statusCode() + " " + r.body();
     }
 
+    /**
+     * The JDK HttpServer has no request timeout and no connection limit unless these system properties are set
+     * before the first server is created. Loading OpsServer (or GatewayHttpApi) sets them; a value given on the
+     * command line is left alone.
+     */
+    @Test
+    void theJdkHttpServerGetsARequestTimeoutAndAConnectionLimit() throws Exception {
+        try (OpsServer ops = new OpsServer("127.0.0.1", 0, () -> true, () -> true, () -> "").start()) {
+            assertTrue(ops.port() > 0);
+        }
+        assertEquals("30", System.getProperty("sun.net.httpserver.maxReqTime"));
+        assertEquals("120", System.getProperty("sun.net.httpserver.maxRspTime"));
+        assertEquals("4096", System.getProperty("jdk.httpserver.maxConnections"));
+        assertEquals("30", System.getProperty("sun.net.httpserver.idleInterval"));
+        assertEquals("200", System.getProperty("sun.net.httpserver.maxIdleConnections"));
+
+        final String name = "sun.net.httpserver.maxRspTime";
+        System.setProperty(name, "7");
+        try {
+            OpsServer.applyConnectionLimits();
+            assertEquals("7", System.getProperty(name), "an explicit setting wins");
+        } finally {
+            System.setProperty(name, "120");
+        }
+    }
+
     @Test
     void prometheusTextDeclaresEachMetricOnceAndWritesWholeNumbersPlainly() {
         final String text = new PrometheusText()

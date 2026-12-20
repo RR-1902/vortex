@@ -37,9 +37,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * its offset, this process exits 1, and after the restart the same event is delivered again. If it can never
  * be applied the service crash-loops on purpose; see the runbook ("settlement crash-looping on a poison event").
  *
+ * <p><b>{@code /ready}</b> is 200 only while the consumer holds its partitions and has polled since it got
+ * them ({@link SettlementEventConsumer#ready()}); it refuses to start on a truncated topic rather than skip
+ * into it.
+ *
  * <p>Environment: {@code VORTEX_KAFKA_BOOTSTRAP}, {@code VORTEX_SYMBOLS}, {@code VORTEX_TOPIC_SUFFIX},
  * {@code VORTEX_DB_URL} / {@code VORTEX_DB_USER} / {@code VORTEX_DB_PASSWORD}, {@code VORTEX_DB_POOL_SIZE}
- * (default 4), {@code VORTEX_REDIS_URL}, {@code VORTEX_RECONCILE_SECONDS} (default 30),
+ * (default 4), {@code VORTEX_DB_SOCKET_TIMEOUT_SECONDS} (default 60), {@code VORTEX_DB_STATEMENT_TIMEOUT_MS}
+ * (default 30000), {@code VORTEX_DB_LOCK_TIMEOUT_MS} (default 10000; a hung connection or a row lock held by
+ * someone else's open transaction then fails the event instead of stalling the consumer for ever),
+ * {@code VORTEX_REDIS_URL}, {@code VORTEX_RECONCILE_SECONDS} (default 30),
  * {@code VORTEX_RECONCILE_LOOKBACK_SECONDS} (accounts changed within this window are compared with Redis,
  * default 900), {@code VORTEX_RECONCILE_MAX_ACCOUNTS} (default 5000), {@code VORTEX_OPS_HOST} /
  * {@code VORTEX_OPS_PORT}.
@@ -69,6 +76,7 @@ public final class SettlementServiceMain {
         final TopicNames topics = ServiceConfig.topics(env);
         final ServiceConfig.Db db = ServiceConfig.db(env);
         final int poolSize = ServiceConfig.positiveInt(env, "VORTEX_DB_POOL_SIZE", 4);
+        final PostgresDataSources.Timeouts dbTimeouts = ServiceConfig.dbTimeouts(env);
         final String redisUrl = ServiceConfig.redisUrl(env);
         final long reconcileSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_SECONDS", 30L);
         final long lookbackSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_LOOKBACK_SECONDS", 900L);
@@ -79,7 +87,7 @@ public final class SettlementServiceMain {
 
         final AtomicBoolean failed = new AtomicBoolean();
         try (HikariDataSource ds = Startup.connect("postgres at " + db.url(),
-                () -> PostgresDataSources.pooled(db.url(), db.user(), db.password(), poolSize));
+                () -> PostgresDataSources.pooled(db.url(), db.user(), db.password(), poolSize, dbTimeouts));
              RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl));
              Admin admin = TopicProvisionerMain.admin(bootstrap)) {
             final List<String> created = Startup.connect("ledger schema", () -> LedgerSchema.ensure(ds));
@@ -105,7 +113,7 @@ public final class SettlementServiceMain {
             try (ReconciliationLoop reconciliation = new ReconciliationLoop(
                          new JdbcRedisStores(ds, ledger, risk, lookbackSeconds, maxAccounts));
                  OpsServer ops = new OpsServer(opsHost, opsPort, () -> !failed.get(),
-                         () -> consumer.failure() == null,
+                         consumer::ready,
                          () -> metrics(consumer, ledger, reconciliation, lag.groupLag(group, consumed), failed.get()))
                          .route("/reconciliation",
                                  () -> new OpsServer.Reply(200, "application/json", reconciliation.toJson()))
@@ -194,7 +202,9 @@ public final class SettlementServiceMain {
                 ps.setInt(2, maxAccounts);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
-                        out.put(new Key(rs.getLong(1), rs.getString(2)), new Balances(rs.getLong(3), rs.getLong(4)));
+                        // NUMERIC columns, read exactly: getLong throws on a balance beyond 64 bits.
+                        out.put(new Key(rs.getLong(1), rs.getString(2)),
+                                new Balances(rs.getBigDecimal(3), rs.getBigDecimal(4)));
                     }
                 }
             }
@@ -210,7 +220,7 @@ public final class SettlementServiceMain {
                     ps.setString(2, key.asset());
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
-                            out.put(key, new Balances(rs.getLong(1), rs.getLong(2)));
+                            out.put(key, new Balances(rs.getBigDecimal(1), rs.getBigDecimal(2)));
                         }
                     }
                 }

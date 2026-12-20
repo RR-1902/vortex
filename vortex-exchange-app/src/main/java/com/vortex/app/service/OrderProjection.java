@@ -33,8 +33,34 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p><b>Replays.</b> After an engine restart the events since its last snapshot are published again. An event
  * is applied only if it moves the order forward: a higher input sequence, or the same sequence with at least
  * as much filled while the order is still open. So a replay can never turn FILLED back into ACCEPTED.
+ *
+ * <p><b>A finished order stays finished.</b> A second copy of an order's command can reach the engine long
+ * after the order is done (a resumed intent, a client's late retry). The engine refuses it:
+ * {@code DUPLICATE_ORDER_ID} while it still remembers the id, {@code STALE_ORDER_ID} once the id has left its
+ * replay window. That refusal is a <em>new</em> event with a higher sequence, carrying the order's own id and
+ * account, and it says nothing about the order that already ran. So once an order is FILLED, CANCELLED or
+ * REJECTED here, a later {@code STALE_ORDER_ID} for its id is ignored ({@code DUPLICATE_ORDER_ID} always is).
+ *
+ * <p><b>An order that was accepted and then turned away as stale is shown as such.</b> If the id has no
+ * finished state here, a {@code STALE_ORDER_ID} rejection <em>is</em> the outcome of that order: the gateway
+ * answered 202, the command reached the log too late (more than the replay window after its id was
+ * allocated; see the runbook), and the engine refused it and released its hold. The order appears as
+ * {@code REJECTED} with reason {@code STALE_ORDER_ID}, so the client can see that its accepted order never
+ * executed. (After a gateway restart the view has forgotten earlier orders, so a late duplicate of an order
+ * that finished before the restart also shows this way: the view is a convenience, not the record.)
+ *
+ * <p><b>Size.</b> Worst case the view holds {@code ordersPerAccount x maxAccounts} orders. One order costs
+ * about 200 bytes on a 64-bit JVM with compressed references: the {@link OrderView} record (16-byte header,
+ * six longs, four references: 80 bytes), its {@code LinkedHashMap} entry (40 bytes), its boxed {@code Long}
+ * key (24 bytes) and its share of the hash table (8 to 16 bytes), plus the per-account map. The defaults,
+ * {@value #DEFAULT_ORDERS_PER_ACCOUNT} orders for {@value #DEFAULT_MAX_ACCOUNTS} accounts, are 200,000 orders:
+ * about 40 MB, under a tenth of the gateway's heap (70% of a 768 MB container is about 540 MB). The previous
+ * defaults (200 x 10,000 = 2,000,000 orders, about 400 MB) could fill that heap by themselves.
  */
 public final class OrderProjection {
+    public static final int DEFAULT_ORDERS_PER_ACCOUNT = 100;
+    public static final int DEFAULT_MAX_ACCOUNTS = 2_000;
+    private static final String STALE_ORDER_ID = "STALE_ORDER_ID";
     private static final Set<String> NOT_ABOUT_THE_ORDER =
             Set.of("ORDER_NOT_FOUND", "DUPLICATE_ORDER_ID", "INVALID_ORDER_ID");
     private static final Set<String> TERMINAL = Set.of("FILLED", "CANCELLED", "REJECTED");
@@ -86,7 +112,10 @@ public final class OrderProjection {
                 }
             }
             final OrderView current = orders.get(ev.orderId());
-            if (current != null && !movesForward(current, next)) {
+            // A late copy of a finished order's command, refused by the engine: not news about that order.
+            final boolean lateCopyOfAFinishedOrder = current != null && TERMINAL.contains(current.status())
+                    && STALE_ORDER_ID.equals(next.rejectReason());
+            if (lateCopyOfAFinishedOrder || (current != null && !movesForward(current, next))) {
                 ignored.incrementAndGet();
                 return false;
             }

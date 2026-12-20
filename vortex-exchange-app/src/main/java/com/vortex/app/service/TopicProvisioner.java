@@ -1,6 +1,9 @@
 package com.vortex.app.service;
 
 import com.vortex.contracts.TopicNames;
+import com.vortex.contracts.SymbolCatalog;
+import com.vortex.contracts.SymbolConfig;
+import com.vortex.matching.eventsource.KafkaMatchingConsumerLoop;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AlterConfigOp;
 import org.apache.kafka.clients.admin.Config;
@@ -62,6 +65,88 @@ public final class TopicProvisioner {
     }
 
     private TopicProvisioner() {
+    }
+
+    /**
+     * An existing topic does not have the layout the deployment needs (its partition count differs from the
+     * plan, or two symbols share a partition). Nothing a retry can change: the provisioner fails at once.
+     */
+    public static final class TopicLayoutException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public TopicLayoutException(final String message) {
+            super(message);
+        }
+    }
+
+    /** The largest partition count {@link #requireOnePartitionPerSymbol} suggests. */
+    static final int MAX_SUGGESTED_PARTITIONS = 4_096;
+
+    /**
+     * Fails unless every configured symbol maps to its own partition of {@code orders.inbound}.
+     *
+     * <p>An order is written keyed by its symbol, so it lands on partition
+     * {@code hash(symbol) % partitions}; the matching engine of a symbol reads exactly that partition
+     * ({@link KafkaMatchingConsumerLoop#partitionFor}) and dead-letters every command whose symbol is not its
+     * own. If two symbols hash to one partition, each engine reads the other's orders too: every order of
+     * either symbol is processed by one engine and written to the dead-letter topic by the other, for ever.
+     * Nothing is lost, but the DLQ fills with good orders and stops being evidence of anything.
+     *
+     * @param partitions the partition count of {@code orders.inbound}
+     * @throws TopicLayoutException naming the symbols that collide and a partition count without collisions
+     */
+    public static void requireOnePartitionPerSymbol(final SymbolCatalog catalog, final String ordersInbound,
+                                                    final int partitions) {
+        final Map<Integer, List<String>> byPartition = symbolsByPartition(catalog, partitions);
+        final List<String> collisions = new ArrayList<>();
+        byPartition.forEach((partition, symbols) -> {
+            if (symbols.size() > 1) {
+                collisions.add(symbols + " -> partition " + partition);
+            }
+        });
+        if (collisions.isEmpty()) {
+            return;
+        }
+        int free = -1;
+        for (int n = Math.max(partitions + 1, catalog.all().size()); n <= MAX_SUGGESTED_PARTITIONS; n++) {
+            if (symbolsByPartition(catalog, n).values().stream().allMatch(s -> s.size() == 1)) {
+                free = n;
+                break;
+            }
+        }
+        throw new TopicLayoutException("Refusing to start: with " + partitions + " partitions of " + ordersInbound
+                + " these symbols share a partition: " + String.join("; ", collisions) + ". Each matching engine "
+                + "reads the whole partition its symbol hashes to and dead-letters every command for another "
+                + "symbol, so every order of these symbols would also be written to the DLQ by the other engine. "
+                + (free > 0 ? "With " + free + " partitions no two of the configured symbols collide: for a new "
+                + "deployment set " + TopicProvisionerMain.PARTITIONS_VAR + "=" + free + " before the topics are "
+                + "first created. " : "No partition count up to " + MAX_SUGGESTED_PARTITIONS + " separates them. ")
+                + "A topic that already holds orders cannot be repartitioned (a symbol's history would stay "
+                + "behind in its old partition): give the colliding symbol a different name instead, or move to a "
+                + "new topic set (VORTEX_TOPIC_SUFFIX) and migrate.");
+    }
+
+    /** Which configured symbols land on which partition, in configuration order. */
+    static Map<Integer, List<String>> symbolsByPartition(final SymbolCatalog catalog, final int partitions) {
+        if (partitions <= 0) {
+            throw new IllegalArgumentException("partitions must be greater than zero, got: " + partitions);
+        }
+        final Map<Integer, List<String>> out = new java.util.TreeMap<>();
+        for (final SymbolConfig symbol : catalog.all()) {
+            out.computeIfAbsent(KafkaMatchingConsumerLoop.partitionFor(symbol.symbol(), partitions),
+                    p -> new ArrayList<>()).add(symbol.symbol());
+        }
+        return out;
+    }
+
+    /** How many partitions an existing topic has. */
+    public static int partitionCount(final Admin admin, final String topic)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        final TopicDescription d = describeExisting(admin, List.of(topic)).get(topic);
+        if (d == null) {
+            throw new IllegalStateException("topic " + topic + " does not exist (run TopicProvisionerMain)");
+        }
+        return d.partitions().size();
     }
 
     public static List<TopicSpec> plan(final TopicNames topics, final int partitions, final int replication) {
@@ -165,7 +250,7 @@ public final class TopicProvisioner {
     /**
      * Creates missing topics and corrects differing configs.
      *
-     * @throws IllegalStateException if an existing topic has a different partition count than planned
+     * @throws TopicLayoutException if an existing topic has a different partition count than planned
      */
     public static void provision(final Admin admin, final List<TopicSpec> plan)
             throws ExecutionException, InterruptedException, TimeoutException {
@@ -176,7 +261,7 @@ public final class TopicProvisioner {
             if (d == null) {
                 toCreate.add(new NewTopic(spec.name(), spec.partitions(), spec.replication()).configs(spec.configs()));
             } else if (d.partitions().size() != spec.partitions()) {
-                throw new IllegalStateException("topic " + spec.name() + " has " + d.partitions().size()
+                throw new TopicLayoutException("topic " + spec.name() + " has " + d.partitions().size()
                         + " partitions but the plan says " + spec.partitions() + ". Refusing to change it: "
                         + "orders are routed by hash(symbol) % partitions, so a different count sends a symbol to "
                         + "a partition that does not hold its history, and settlement.events / funds.commands "
