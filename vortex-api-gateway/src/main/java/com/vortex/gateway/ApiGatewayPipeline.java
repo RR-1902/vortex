@@ -17,8 +17,26 @@ import java.util.function.Consumer;
 
 /**
  * The gateway's request pipeline:
- * Auth (HS256 JWT) -> rate limit -> Idempotency-Key -> symbol lookup -> assign order id -> write-ahead intent
- * -> resume.
+ * Auth (HS256 JWT) -> rate limit -> Idempotency-Key -> validation (shape, symbol, amounts) -> is the key
+ * already known? -> assign order id -> write-ahead intent -> resume.
+ *
+ * <p><b>When an order id is allocated, and why there.</b> Every id taken from the sequence moves it forward,
+ * and ids taken faster than the clock's floor rate shorten the time the engine's replay window covers
+ * ({@link RedisOrderIdAllocator}). So an id is taken as late as the design allows and only for a request that
+ * can become an order:
+ * <ul>
+ *   <li>after authentication, the rate limit and every check that needs no state: a request refused for its
+ *       shape, its symbol, or an amount that is zero, missing, overflowing or out of bounds
+ *       ({@link PreTradeRiskService#staticRejection}) is answered without touching the sequence;</li>
+ *   <li>after looking the Idempotency-Key up: a retry or a replay of a key that already exists (the common
+ *       case for any client that retries) reuses the stored command and takes no id;</li>
+ *   <li>but <em>before</em> the claim, not after it: the key must be created already holding the complete
+ *       command, order id included, in one atomic step. If the id were assigned after the claim, a crash
+ *       between the two would leave a claimed key with nothing a sweeper could resume.</li>
+ * </ul>
+ * What still takes an id without producing an order: two first requests racing on one key (the loser's id is
+ * dropped), a claim that fails with the store unreachable, and an order refused for insufficient funds (that
+ * decision is made once per order id by the reserve, so it needs the id).
  *
  * <p><b>Order ids are assigned here</b> ({@link OrderIdAllocator}); an id sent by the client for a new order is
  * ignored. The accepted response carries the id, and cancels refer to it. The <b>symbol id</b> is likewise
@@ -58,6 +76,14 @@ public final class ApiGatewayPipeline {
     private static final String ACCEPTED_PREFIX = "ACCEPTED:";
     private static final HttpResponse KEY_REUSED = new HttpResponse(422,
             "IDEMPOTENCY_KEY_REUSED: this Idempotency-Key was used for a different request; use a new key");
+    /**
+     * The gateway's own state (Redis) did not answer while the request was being registered. The request may
+     * nevertheless have been registered, in which case it will be executed.
+     */
+    static final HttpResponse STATE_UNAVAILABLE = new HttpResponse(503, "GATEWAY_STATE_UNAVAILABLE: the "
+            + "gateway could not confirm whether this request was registered. It may still be executed (an "
+            + "unfinished request is completed by the recovery sweeper). Retry with the same Idempotency-Key: "
+            + "that returns the outcome and can never execute the request twice");
     private static final HttpResponse KEY_UNREADABLE =
             new HttpResponse(409, "IDEMPOTENCY_KEY_UNREADABLE: use a new Idempotency-Key");
     private static final Set<String> SIDES = Set.of("BUY", "SELL");
@@ -183,21 +209,38 @@ public final class ApiGatewayPipeline {
             if (symbol.isEmpty()) {
                 return new HttpResponse(400, "UNKNOWN_SYMBOL");
             }
+            // Everything pre-trade risk would refuse without looking at a balance is refused here, before an
+            // order id is taken and before the key is claimed. The answer depends on the request alone, so a
+            // retry gets it again without it having been stored.
+            if (newOrder) {
+                final Optional<String> refused = riskService.staticRejection(order, marketBuyMaxNotional);
+                if (refused.isPresent()) {
+                    return new HttpResponse(422, "RISK_REJECTED:" + refused.get());
+                }
+            }
             fingerprint = RequestFingerprint.of(order, marketBuyMaxNotional);
-
-            // The id is allocated before the claim so the intent is complete the moment the key exists. If this
-            // request loses the claim (a retry or a race), its id is simply never used.
-            final long orderId = newOrder ? orderIds.next() : order.orderId();
-            final OrderCommandMessage command = new OrderCommandMessage(order.eventId(), order.commandType(),
-                    symbol.get().symbolId(), order.symbol(), orderId, accountId, order.side(), order.orderType(),
-                    order.timeInForce(), order.stpMode(), order.price(), order.quantity(), order.submitTimeNanos(),
-                    order.clientSequence());
             scopedKey = "idem:" + accountId + ":" + idempotencyKey;
-            claim = idempotencyStore.claim(scopedKey, Intent.encode(command, marketBuyMaxNotional, fingerprint),
-                    intentTtl, nowMillis);
+
+            // A key that already exists is replayed or resumed with what it holds: no new order id.
+            final Optional<String> existing = idempotencyStore.lookup(scopedKey, nowMillis);
+            if (existing.isPresent()) {
+                claim = new ClaimResult(false, existing.get());
+            } else {
+                // The id is allocated before the claim so the intent is complete the moment the key exists. If
+                // this request loses the claim (a race with another first request), its id is never used.
+                final long orderId = newOrder ? orderIds.next() : order.orderId();
+                final OrderCommandMessage command = new OrderCommandMessage(order.eventId(), order.commandType(),
+                        symbol.get().symbolId(), order.symbol(), orderId, accountId, order.side(), order.orderType(),
+                        order.timeInForce(), order.stpMode(), order.price(), order.quantity(),
+                        order.submitTimeNanos(), order.clientSequence());
+                claim = idempotencyStore.claim(scopedKey,
+                        Intent.encode(command, marketBuyMaxNotional, fingerprint), intentTtl, nowMillis);
+            }
         } catch (final RuntimeException e) {
-            // Nothing with a side effect has happened yet (at most an order id was skipped).
-            return new HttpResponse(503, "GATEWAY_STATE_UNAVAILABLE: retry with the same Idempotency-Key");
+            // The store did not answer. That is not the same as "nothing happened": the claim may have been
+            // written and only its reply lost, and then the intent exists and the recovery sweeper will
+            // execute it. So the honest answer is "outcome unknown"; the same key makes the retry safe.
+            return STATE_UNAVAILABLE;
         }
         if (!claim.claimed()) {
             // The key already exists. It may only be replayed or resumed by the request it was created for.

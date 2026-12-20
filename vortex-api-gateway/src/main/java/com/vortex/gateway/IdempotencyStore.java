@@ -2,6 +2,7 @@ package com.vortex.gateway;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Per-request state for mutating endpoints, keyed by the client's Idempotency-Key. A key is always in one of
@@ -23,6 +24,13 @@ public interface IdempotencyStore {
 
     record PendingIntent(String key, String payload) {
     }
+
+    /**
+     * What the key holds right now (an intent or a response), without creating or changing anything. The
+     * pipeline asks this first so that a request whose key already exists (every retry, every replay) does not
+     * take a new order id only to throw it away. It is a hint, not a decision: {@link #claim} still decides.
+     */
+    Optional<String> lookup(String key, long nowMillis);
 
     /** Atomically creates the key in the pending state with {@code intentPayload}, or returns what it holds. */
     ClaimResult claim(String key, String intentPayload, Duration intentTtl, long nowMillis);

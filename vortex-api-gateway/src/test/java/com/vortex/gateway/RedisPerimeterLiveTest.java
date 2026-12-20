@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -190,7 +191,6 @@ class RedisPerimeterLiveTest {
             final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
             try (var connection = client.connect()) {
                 final var redis = connection.sync();
-                final long started = System.currentTimeMillis();
                 final int issued = 400;
                 final long first = ids.next();
                 long last = first;
@@ -199,27 +199,134 @@ class RedisPerimeterLiveTest {
                     assertTrue(id > last);
                     last = id;
                 }
-                // The guarantee holds for a long-run rate below RedisOrderIdAllocator.IDS_PER_MILLISECOND; make
-                // sure this loop, however fast the machine, stayed inside it before taking the key away.
-                final long minElapsed = issued / 8 + 2;
-                while (System.currentTimeMillis() - started < minElapsed) {
-                    Thread.sleep(1L);
-                }
+                // The guarantee is conditional (see RedisOrderIdAllocator): between the last id issued and the
+                // first allocation after the loss, the clock must pass that id, i.e. at least one floor step
+                // plus however far a fast loop pushed the sequence ahead. Any real loss takes far longer; a
+                // test has to wait for it explicitly, by Redis' own clock, or it fails on a fast machine.
+                awaitFloorAbove(redis, last);
 
                 redis.del(key); // lost
                 final long afterLoss = ids.next();
                 assertTrue(afterLoss > last, "after losing the key: " + afterLoss + " must be above " + last);
 
+                awaitFloorAbove(redis, afterLoss);
                 redis.set(key, String.valueOf(first)); // rolled back to the first id ever issued
                 final long afterRollback = ids.next();
                 assertTrue(afterRollback > afterLoss, "after a rollback: " + afterRollback + " vs " + afterLoss);
 
+                awaitFloorAbove(redis, afterRollback);
                 redis.set(key, "0"); // reset
-                assertTrue(ids.next() > afterRollback);
+                final long afterReset = ids.next();
+                assertTrue(afterReset > afterRollback, "after a reset: " + afterReset + " vs " + afterRollback);
                 redis.del(key);
             } finally {
                 client.shutdown();
             }
+        }
+    }
+
+    /** Blocks until Redis' own clock has moved the floor above {@code id}: no reliance on this machine's speed. */
+    private static void awaitFloorAbove(final io.lettuce.core.api.sync.RedisCommands<String, String> redis,
+                                        final long id) {
+        while (floorNow(redis) <= id) {
+            Thread.onSpinWait();
+        }
+    }
+
+    private static long floorNow(final io.lettuce.core.api.sync.RedisCommands<String, String> redis) {
+        final List<String> time = redis.time();
+        return RedisOrderIdAllocator.floorAt(Long.parseLong(time.get(0)), Long.parseLong(time.get(1)));
+    }
+
+    /**
+     * The script's floor is the documented function of Redis TIME, and a sequence whose key is missing starts
+     * exactly on it: the id lies between the floor just before the call and the floor just after it.
+     */
+    @Test
+    void aLostSequenceRestartsExactlyOnTheFloorOfRedisTime() {
+        final String key = RUN + ":order-seq-floor";
+        try (RedisPerimeterClient gateway = new RedisPerimeterClient(REDIS_URL, RUN + ":pending", key)) {
+            final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+            try (var connection = client.connect()) {
+                final var redis = connection.sync();
+                redis.del(key);
+                final long before = floorNow(redis);
+                final RedisPerimeterClient.SequenceValue v = gateway.nextOrderIdWithFloor();
+                final long after = floorNow(redis);
+                assertTrue(before <= v.floor() && v.floor() <= after, before + " <= " + v.floor() + " <= " + after);
+                assertEquals(v.floor(), v.id(), "nothing to be ahead of: the first id is the floor");
+                assertEquals(0L, v.lead());
+
+                // While the key exists it is a counter that also follows the clock: never below floor or id + 1.
+                final RedisPerimeterClient.SequenceValue next = gateway.nextOrderIdWithFloor();
+                assertTrue(next.id() > v.id() && next.id() >= next.floor() && next.lead() >= 0L);
+
+                // Pushed far ahead of the clock, it counts by one and reports how far ahead it is.
+                redis.set(key, String.valueOf(after + 10_000_000L));
+                final RedisPerimeterClient.SequenceValue ahead = gateway.nextOrderIdWithFloor();
+                assertEquals(after + 10_000_001L, ahead.id());
+                assertEquals(ahead.id() - ahead.floor(), ahead.lead());
+                assertTrue(ahead.lead() > 0L);
+                redis.del(key);
+            } finally {
+                client.shutdown();
+            }
+        }
+    }
+
+    /** The demo account sequence uses the same script at one id per millisecond: it survives a loss the same way. */
+    @Test
+    void aTimeFlooredSequenceAtOneIdPerMillisecondSurvivesLosingItsKey() {
+        final String key = RUN + ":account-seq";
+        final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+        try (var connection = client.connect()) {
+            final var redis = connection.sync();
+            redis.set(key, "5000000017"); // what the previous INCR-based counter left behind
+            final long first = gatewayA.nextTimeFlooredId(key, 1).id();
+            assertTrue(first > 5_000_000_017L, "jumps from the old counter to the clock: " + first);
+            final long second = gatewayB.nextTimeFlooredId(key, 1).id();
+            assertTrue(second > first);
+
+            while (millisNow(redis) <= second) { // one floor step of this sequence is a millisecond
+                Thread.onSpinWait();
+            }
+            redis.del(key);
+            final long afterLoss = gatewayA.nextTimeFlooredId(key, 1).id();
+            assertTrue(afterLoss > second, "after losing the key: " + afterLoss + " must be above " + second);
+            assertThrows(io.lettuce.core.RedisCommandExecutionException.class, () -> gatewayA.nextTimeFlooredId(key, 0));
+            assertThrows(io.lettuce.core.RedisCommandExecutionException.class,
+                    () -> gatewayA.nextTimeFlooredId(key, 1_001));
+            redis.del(key);
+        } finally {
+            client.shutdown();
+        }
+    }
+
+    private static long millisNow(final io.lettuce.core.api.sync.RedisCommands<String, String> redis) {
+        final List<String> time = redis.time();
+        return Long.parseLong(time.get(0)) * 1_000L + Long.parseLong(time.get(1)) / 1_000L;
+    }
+
+    @Test
+    void lookupReadsAKeyWithoutClaimingItAndBindOnceKeepsTheFirstValue() {
+        final String idem = RUN + ":idem:lookup", bound = RUN + ":bind";
+        assertEquals(java.util.Optional.empty(), gatewayA.lookup(idem, 1L));
+        assertEquals(0, gatewayA.stalePending(Long.MAX_VALUE / 2, 5L, 10).stream()
+                .filter(p -> p.key().equals(idem)).count(), "a lookup must not create or index the key");
+        assertTrue(gatewayA.claim(idem, "I|lookup", TTL, 2L).claimed());
+        assertEquals(java.util.Optional.of("I|lookup"), gatewayB.lookup(idem, 3L));
+        gatewayB.complete(idem, "D|202|ACCEPTED:9", TTL, 4L);
+        assertEquals(java.util.Optional.of("D|202|ACCEPTED:9"), gatewayA.lookup(idem, 5L));
+
+        assertEquals("fp-1", gatewayA.bindOnce(bound, "fp-1"));
+        assertEquals("fp-1", gatewayB.bindOnce(bound, "fp-1"), "the same value again");
+        assertEquals("fp-1", gatewayB.bindOnce(bound, "fp-2"), "a different value does not replace the first");
+        final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+        try (var connection = client.connect()) {
+            assertEquals(-1L, connection.sync().ttl(bound), "permanent");
+            connection.sync().del(bound, idem);
+        } finally {
+            client.shutdown();
         }
     }
 

@@ -56,7 +56,7 @@ class VortexGrpcServerTest {
                     .usePlaintext()
                     .build();
             try {
-                final String token = "Bearer " + jwt.issueToken(42L, Instant.now().plusSeconds(60));
+                final String token = "Bearer " + jwt.issueToken(42L, Instant.now().plusSeconds(86_400));
                 final OrderCommandMessage order = new OrderCommandMessage(
                         "grpc-1", "NEW_ORDER", 1, "BTC-USD", 77L, 42L,
                         "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 10_000L, 3L, 1L, 77L);

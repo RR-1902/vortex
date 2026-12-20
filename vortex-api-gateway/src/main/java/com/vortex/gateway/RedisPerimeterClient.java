@@ -3,6 +3,7 @@ package com.vortex.gateway;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
+import io.lettuce.core.SetArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 
@@ -12,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -104,15 +106,58 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
         return commands.zcard(pendingIndexKey);
     }
 
+    /** One allocation from a time-floored sequence: the id, and the floor the clock stood at when it was made. */
+    public record SequenceValue(long id, long floor) {
+        /** How many ids the sequence is ahead of the clock; 0 when it sits on the floor. */
+        public long lead() {
+            return id - floor;
+        }
+    }
+
     /**
-     * Next exchange order id: {@code max(current + 1, Redis time in ms * idsPerMillisecond)}, computed and
-     * stored atomically in {@code order_id.lua}, so it is unique and increasing across gateway instances and
-     * restarts above every earlier id if the key is lost. See {@link RedisOrderIdAllocator} for the bound.
+     * Next exchange order id: {@code max(current + 1, floor)}, the floor following Redis' clock at
+     * {@link RedisOrderIdAllocator#IDS_PER_MILLISECOND} ids per millisecond, computed and stored atomically in
+     * {@code order_id.lua}. Unique and increasing across gateway instances. See {@link RedisOrderIdAllocator}
+     * for exactly what holds if the key is lost.
      */
     public long nextOrderId() {
-        final String id = eval(Script.ORDER_ID, ScriptOutputType.VALUE, new String[]{orderSequenceKey},
-                new String[]{String.valueOf(RedisOrderIdAllocator.IDS_PER_MILLISECOND)});
-        return Long.parseLong(id);
+        return nextOrderIdWithFloor().id();
+    }
+
+    /** {@link #nextOrderId()} together with the floor at that moment. */
+    public SequenceValue nextOrderIdWithFloor() {
+        return nextTimeFlooredId(orderSequenceKey, RedisOrderIdAllocator.IDS_PER_MILLISECOND);
+    }
+
+    /**
+     * Next id of the time-floored sequence stored at {@code key}: {@code max(current + 1, floor)} with
+     * {@code floor = Redis time in microseconds * idsPerMillisecond / 1000}. A sequence like this does not
+     * re-issue ids after its key is lost or rolled back (within the limits {@code order_id.lua} states), which
+     * a plain {@code INCR} does.
+     *
+     * @param idsPerMillisecond 1 to 1000; must never change for a key once ids were issued from it
+     */
+    public SequenceValue nextTimeFlooredId(final String key, final int idsPerMillisecond) {
+        final List<Object> res = eval(Script.ORDER_ID, ScriptOutputType.MULTI, new String[]{key},
+                new String[]{String.valueOf(idsPerMillisecond)});
+        return new SequenceValue(Long.parseLong(String.valueOf(res.get(0))), Long.parseLong(String.valueOf(res.get(1))));
+    }
+
+    /** What {@code key} holds in the idempotency store, without claiming it. */
+    @Override
+    public Optional<String> lookup(final String key, final long nowMillis) {
+        return Optional.ofNullable(commands.get(key));
+    }
+
+    /**
+     * Binds {@code key} to {@code value} for ever if it is not bound yet, atomically ({@code SET NX GET}).
+     *
+     * @return the value the key is bound to after the call: {@code value} if this call bound it or it was
+     *         already bound to the same value, otherwise the value somebody bound first
+     */
+    public String bindOnce(final String key, final String value) {
+        final String existing = commands.setGet(key, value, SetArgs.Builder.nx());
+        return existing == null ? value : existing;
     }
 
     public SlidingWindowRateLimiter.Decision allowRequest(
