@@ -30,6 +30,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * snapshot or commit past an event that was not written. The failure is never cleared: the process must restart.
  */
 public final class KafkaEventPublisher implements EventPublisher {
+    /**
+     * Every symbol's settlement events go to one partition, so the stream is totally ordered across symbols.
+     * The ledger needs that: an order's ORDER_HOLD may be funded by a trade or a release on a <em>different</em>
+     * symbol. The risk store only makes those funds spendable after it has read the funding event from this
+     * topic, so in a single partition the hold is always appended after its cause; with several partitions a
+     * consumer could apply the hold first and find the money missing. See ADR 0016.
+     */
+    public static final int SETTLEMENT_PARTITION = 0;
+
     private final Producer<String, byte[]> producer;
 
     private final TopicNames topics;
@@ -73,19 +82,19 @@ public final class KafkaEventPublisher implements EventPublisher {
     public void publishTrade(final String symbol, final TradeExecutedMessage trade) {
         final byte[] payload = VortexWireCodec.encodeTradeExecuted(trade);
         send(new ProducerRecord<>(topics.tradesExecuted(), symbol, payload));
-        send(new ProducerRecord<>(topics.settlementEvents(), symbol, payload));
+        send(new ProducerRecord<>(topics.settlementEvents(), SETTLEMENT_PARTITION, symbol, payload));
     }
 
     @Override
     public void publishOrderLifecycle(final String symbol, final OrderLifecycleMessage event) {
         final byte[] payload = VortexWireCodec.encodeOrderLifecycle(event);
         send(new ProducerRecord<>(topics.ordersEvents(), symbol, payload));
-        send(new ProducerRecord<>(topics.settlementEvents(), symbol, payload));
+        send(new ProducerRecord<>(topics.settlementEvents(), SETTLEMENT_PARTITION, symbol, payload));
     }
 
     @Override
     public void publishOrderHold(final String symbol, final OrderHoldMessage hold) {
-        send(new ProducerRecord<>(topics.settlementEvents(), symbol, VortexWireCodec.encodeOrderHold(hold)));
+        send(new ProducerRecord<>(topics.settlementEvents(), SETTLEMENT_PARTITION, symbol, VortexWireCodec.encodeOrderHold(hold)));
     }
 
     @Override

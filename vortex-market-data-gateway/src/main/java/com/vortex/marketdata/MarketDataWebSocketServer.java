@@ -176,6 +176,9 @@ public final class MarketDataWebSocketServer implements AutoCloseable {
         protected void channelRead0(final ChannelHandlerContext ctx, final FullHttpRequest req) {
             final String uri = req.uri();
             if (uri.equals(WS_PATH) || uri.startsWith(WS_PATH + "?")) {
+                // The protocol handler matches the path exactly; with a query string left on, the upgrade
+                // request would match nothing and the connection would hang with no response.
+                req.setUri(WS_PATH);
                 ctx.fireChannelRead(req);
                 return;
             }

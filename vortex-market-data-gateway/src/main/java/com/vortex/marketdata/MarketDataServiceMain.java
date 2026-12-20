@@ -87,6 +87,9 @@ public final class MarketDataServiceMain {
                     : new HttpReply(503, "application/json", "{\"status\":\"failed\"}");
         }
         if (path.equals("/ready")) {
+            if (consumer.truncatedDiffLog()) {
+                return new HttpReply(503, "application/json", "{\"status\":\"diff_log_truncated\"}");
+            }
             return consumer.caughtUp() && consumer.failure() == null
                     ? new HttpReply(200, "application/json", "{\"status\":\"ready\"}")
                     : new HttpReply(503, "application/json", "{\"status\":\"catching_up\"}");
@@ -153,6 +156,10 @@ public final class MarketDataServiceMain {
                 + "vortex_market_data_trades_seen_total " + consumer.tradeCount() + "\n"
                 + "# TYPE vortex_market_data_unknown_symbol_records_total counter\n"
                 + "vortex_market_data_unknown_symbol_records_total " + consumer.skippedUnknownSymbolCount() + "\n"
+                + "# TYPE vortex_market_data_undecodable_records_total counter\n"
+                + "vortex_market_data_undecodable_records_total " + consumer.undecodableCount() + "\n"
+                + "# TYPE vortex_market_data_diff_log_truncated gauge\n"
+                + "vortex_market_data_diff_log_truncated " + (consumer.truncatedDiffLog() ? 1 : 0) + "\n"
                 + "# TYPE vortex_market_data_caught_up gauge\n"
                 + "vortex_market_data_caught_up " + (consumer.caughtUp() ? 1 : 0) + "\n";
     }

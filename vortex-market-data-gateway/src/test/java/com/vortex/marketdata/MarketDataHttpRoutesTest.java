@@ -42,7 +42,7 @@ class MarketDataHttpRoutesTest {
             // The upgrade request still reaches the WebSocket handler behind the plain-HTTP one.
             final CountDownLatch got = new CountDownLatch(1);
             final WebSocket ws = http.newWebSocketBuilder().buildAsync(
-                    URI.create("ws://127.0.0.1:" + server.port() + MarketDataWebSocketServer.WS_PATH),
+                    URI.create("ws://127.0.0.1:" + server.port() + MarketDataWebSocketServer.WS_PATH + "?client=test"),
                     new WebSocket.Listener() {
                         @Override
                         public CompletionStage<?> onText(final WebSocket w, final CharSequence data, final boolean last) {

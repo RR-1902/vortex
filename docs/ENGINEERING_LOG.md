@@ -51,4 +51,58 @@ connects them. Entries are in the order the work happened.
   The compose project is now named explicitly (`name: vortex`) so the network name does not depend on the
   directory the repository is checked out into.
 
-<!-- Sections 3+ are appended as each piece of work lands. -->
+## 3. The four parallel pieces (2026-12-20 to 21)
+
+Each piece was specified in writing (what is wrong, the design to implement, the tests that must fail first,
+what "done" means, what not to touch), built in its own git worktree, and reported back with test totals.
+All four merged without conflicts because the ownership boundaries were files, not features.
+
+| Piece | Finding(s) | What changed | ADR |
+| :--- | :--- | :--- | :--- |
+| Matching engine | 1, 3, 4 | Sliding-bitmap anti-replay window over order ids, stored in a v2 snapshot (v1 still loads); a failed Kafka send stops the engine before the next snapshot or offset commit; the engine refuses to start when the offset it must resume from is gone or the snapshot is ahead of the log; `auto.offset.reset=none`; snapshot directory fsync; restore inserts levels worst-to-best (50,000 levels: 741–1,372 ms → 33–44 ms). | [0011](adr/0011-order-id-replay-window.md), [0012](adr/0012-engine-fail-stop-and-log-truncation-guard.md) |
+| Risk + gateway + single-node app | 1, 5, 9 | Gateway-assigned order ids; write-ahead intent in the idempotency store with one resume path; recovery sweeper for intents nobody retried; reserve decides once per order id (match on account, asset, original amount; tombstone for finished ids); JWT and request bodies parsed with Jackson; Redis-backed rate limit wired in. | [0013](adr/0013-gateway-assigned-order-ids-and-write-ahead-intents.md) |
+| Settlement + wire codec | 2, 8 | Self-trade settled correctly (each account row locked once, written once); dead outbox removed; deposits as a `funds.commands` event applied ledger-first, then credited to Redis; 23 → 3 round trips per trade; one disk flush per poll batch before Kafka offsets are committed; visible fail-stop with an `onFailure` hook. | [0014](adr/0014-ledger-self-trades-deposits-and-outbox-removal.md) |
+| Web frontend | n/a | Lessons, in-browser simulator (a TypeScript port of the matching rules and hold accounting with its own property tests), live console, benchmark charts, decision browser. | n/a |
+
+Things the pieces found that the review had not:
+
+- `deposit` accepted negative amounts (settlement).
+- The old regex JWT verifier authenticated `{"meta":{"sub":"999"},"sub":"7",…}` as account 999, and rejected valid
+  tokens with spaces in the header JSON (gateway; proven by putting the old verifier back).
+- `scripts/mvn-docker.sh` computed a two-line repository root under Git Bash (all three hit it; fixed).
+- The Kafka health check (`kafka-topics.sh`, a JVM per probe) reported a healthy broker as unhealthy under load;
+  replaced with a TCP probe.
+
+### First run of everything together
+
+After merging all three backend branches: **179 tests, 0 failures, 0 skipped**, with every live test running
+against real Kafka, PostgreSQL and Redis. A step was added to the distributed end-to-end test for the headline
+fix: after the random flow, a second copy of every fifth order command is put on `orders.inbound` byte for byte
+(514 commands; some originals had filled, some were cancelled, some still rested). Result: 0 new trades, no
+settlement failure, ledger = risk store for every account, nothing locked, funds conserved.
+
+## 4. Independent review of the merged diff (2026-12-21)
+
+A reviewer that wrote none of the code and was given only the claimed guarantees, not the reasoning behind them,
+was asked to break each one. It read the files in full and reported concrete failure scenarios. The anti-replay
+window and the JWT/HTTP handling held; these did not:
+
+| # | Severity | Finding | Fix |
+| - | :--- | :--- | :--- |
+| R1 | High | Lua compares amounts as doubles: above 2^53 Redis accepts a hold of B+1 against a balance of B; the ledger compares exactly, refuses the ORDER_HOLD, and settlement stops on a poison event. | No magnitude comparison in Lua at all: exact `HINCRBY`, decide on the sign, roll back with the exact inverse. Amounts returned as strings. |
+| R2 | High (multi-symbol) | `settlement.events` was keyed by symbol across 3 partitions, so an ORDER_HOLD on one symbol could reach the ledger before the trade on another symbol that funded it. | One partition for the settlement stream. Redis only makes funds spendable after reading the funding event from that log, so the hold is always appended after its cause. |
+| R3 | Medium | The per-batch flush is not a durability barrier if PostgreSQL crashes and the pool silently reconnects mid-batch. | Capture the server's start time with the batch's first commit; verify it in the flush; mismatch fail-stops and Kafka redelivers. |
+| R4 | Medium | Redis dedupe markers expired after 7 days, but a replay from offset 0 re-emits every trade ever: old trades would be credited again. | Permanent per-symbol high-water mark on trade id (ids are monotonic and identical on replay); permanent deposit markers. |
+| R5 | Medium | Deposit flow and fail-stop exit existed but were wired to nothing outside tests. | Service entry points (section 5). |
+| R6 | Medium | An Idempotency-Key reused with a different request replayed the first response (a cancel could be reported accepted and never published). | Request fingerprint stored with the intent; mismatch → 422 `IDEMPOTENCY_KEY_REUSED`. |
+| R7 | Medium | If the Redis order-id counter ever went backwards, re-issued ids were dropped by the engine as duplicates and their holds leaked. | Self-healing sequence: `max(current + 1, server time in ms × 8)`. |
+| R8 | Low | ADR 0011 said staleness needs a million later orders "in the same partition"; ids are global, so it is a million orders exchange-wide. | ADR corrected. |
+| R9 | Low | A command the engine dead-letters (client-supplied `symbolId` mismatch over gRPC) leaked its hold. | Gateway overwrites `symbolId` from its own symbol configuration. |
+| R10 | Low | Market data: WebSocket upgrade with a query string hung; one undecodable record crash-looped the feed; a truncated diff log produced a wrong book silently; an `Error` left a zombie serving a stale book. | Query string stripped before the upgrade; bad records counted and skipped; truncation reported by `/ready` and a metric; any `Throwable` marks the consumer failed. |
+| R11 | Low | A trade for an order with no hold row silently spent the account's other orders' locked funds. | Settlement is strict: both hold rows must exist and cover the trade, or it fail-stops. |
+
+The reviewer also listed what it tried to break and could not (bitmap arithmetic at every boundary, hold release
+through a stale or duplicate reject, snapshot v1 → v2, replay determinism, two resumers of one intent, cancel
+authorisation, self-trade settlement, JWT algorithm confusion). That list is the coverage statement for the review.
+
+<!-- Sections 5+ are appended as each piece of work lands. -->
