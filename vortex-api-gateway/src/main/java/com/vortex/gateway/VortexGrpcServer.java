@@ -30,6 +30,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Propagates {@code authorization} and {@code idempotency-key} via gRPC {@link Metadata} headers
  * and wraps each call in an OpenTelemetry span via {@link VortexTracer}.
+ *
+ * <p>For {@code NEW_ORDER} the request's {@code orderId} is ignored: the gateway assigns the id and returns it
+ * in the response body ({@code ACCEPTED:<orderId>}, see {@link GrpcOrderResponse#acceptedOrderId()}).
  */
 public final class VortexGrpcServer implements AutoCloseable {
     public static final Metadata.Key<String> AUTH_HEADER =
@@ -41,6 +44,10 @@ public final class VortexGrpcServer implements AutoCloseable {
     private static final io.grpc.Context.Key<String> CTX_IDEM = io.grpc.Context.key("vortex.idem");
 
     public record GrpcOrderResponse(int statusCode, String body) {
+        /** The gateway-assigned order id when the order was accepted (202), first-hand or replayed. */
+        public java.util.OptionalLong acceptedOrderId() {
+            return new ApiGatewayPipeline.HttpResponse(statusCode, body).acceptedOrderId();
+        }
     }
 
     public static final MethodDescriptor<OrderCommandMessage, GrpcOrderResponse> SUBMIT_ORDER_METHOD =
@@ -63,7 +70,6 @@ public final class VortexGrpcServer implements AutoCloseable {
                     final String idem = CTX_IDEM.get();
                     final ApiGatewayPipeline.HttpResponse resp = tracer.traceSubmitOrder(
                             "grpc",
-                            req.orderId(),
                             req.symbol(),
                             () -> pipeline.submitOrder(auth, idem, req,
                                     "BUY".equals(req.side()) && "MARKET".equals(req.orderType()) ? req.price() : 0L,

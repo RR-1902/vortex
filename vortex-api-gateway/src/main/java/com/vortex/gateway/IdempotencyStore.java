@@ -1,17 +1,37 @@
 package com.vortex.gateway;
 
 import java.time.Duration;
+import java.util.List;
 
 /**
- * Per-request idempotency for mutating endpoints: the first request with a key claims it, later ones replay
- * the stored response. Implemented in memory (single gateway) and in Redis (shared by many gateways).
+ * Per-request state for mutating endpoints, keyed by the client's Idempotency-Key. A key is always in one of
+ * two states, and never claimed without a payload that says how to finish the request:
+ * <ul>
+ *   <li><b>pending</b>: holds the write-ahead intent (the exact command to execute). Anyone may resume it.</li>
+ *   <li><b>completed</b>: holds the final response, replayed to every later request with the same key.</li>
+ * </ul>
+ * There is deliberately no way to release a key: a request whose outcome is unknown is resumed, never forgotten.
+ * Implemented in memory (single gateway) and in Redis (shared by many gateways).
  */
 public interface IdempotencyStore {
+    /** {@code claimed}: this call created the key. Otherwise {@code payload} is what the key already holds. */
+    record ClaimResult(boolean claimed, String payload) {
+    }
 
-    InMemoryIdempotencyStore.ClaimResult claim(String key, String initialPayload, Duration ttl, long nowMillis);
+    record PendingIntent(String key, String payload) {
+    }
 
-    void storeResponse(String key, String responsePayload, Duration ttl, long nowMillis);
+    /** Atomically creates the key in the pending state with {@code intentPayload}, or returns what it holds. */
+    ClaimResult claim(String key, String intentPayload, Duration intentTtl, long nowMillis);
 
-    /** Forgets a claim so the same key can be retried, e.g. when the order log could not be reached. */
-    void release(String key);
+    /** Moves the key to the completed state with the response to replay. Safe to call more than once. */
+    void complete(String key, String responsePayload, Duration responseTtl, long nowMillis);
+
+    /**
+     * Up to {@code limit} pending intents claimed (or last returned by this method) at or before
+     * {@code notAfterMillis}, oldest first. Each returned intent is re-stamped with {@code nowMillis}, so it is
+     * not handed out again until it has been stale for a full threshold once more: one stuck intent cannot
+     * starve the rest, and several recovery workers do not all take the same batch.
+     */
+    List<PendingIntent> stalePending(long notAfterMillis, long nowMillis, int limit);
 }

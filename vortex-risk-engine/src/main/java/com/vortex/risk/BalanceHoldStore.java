@@ -5,13 +5,27 @@ package com.vortex.risk;
  */
 public interface BalanceHoldStore {
     enum ReserveStatus {
+        /** Funds moved from available to locked for this order id. */
         RESERVED,
+        /** The order's hold already exists with the same account, asset and original amount: nothing moved. */
         DUPLICATE_IDEMPOTENT,
+        /**
+         * Not enough available funds. Sticky per order id: asking again for the same id is refused again, even
+         * if funds arrived in between, so two callers resuming the same request can never get different answers.
+         */
         INSUFFICIENT_FUNDS,
-        INVALID_AMOUNT
+        INVALID_AMOUNT,
+        /** The order id is already bound to a different account, asset or amount. Nothing moved. */
+        ORDER_ID_CONFLICT,
+        /**
+         * This exact reservation was made earlier and its hold no longer exists: the order reached the engine
+         * and finished. Nothing is reserved again; the caller must not treat this as a fresh acceptance.
+         */
+        ALREADY_PROCESSED
     }
 
     record ReserveResult(ReserveStatus status, long available, long locked) {
+        /** True only when a live hold backs the order ({@code RESERVED} or {@code DUPLICATE_IDEMPOTENT}). */
         public boolean accepted() {
             return status == ReserveStatus.RESERVED || status == ReserveStatus.DUPLICATE_IDEMPOTENT;
         }
@@ -29,8 +43,20 @@ public interface BalanceHoldStore {
 
     void creditAvailable(long accountId, String asset, long amount);
 
+    /**
+     * Credits {@code available} at most once per {@code eventId}; a repeat with the same id is a no-op.
+     * Returns {@code true} if this call credited. Used to mirror a ledger deposit after the ledger commit,
+     * where the same event can be delivered more than once.
+     */
+    boolean creditAvailableOnce(String eventId, long accountId, String asset, long amount);
+
     Balance getBalance(long accountId, String asset);
 
+    /**
+     * Makes the one funds decision for {@code orderId}. The first call either reserves or refuses; every later
+     * call for the same id reports what happened instead of deciding again (see {@link ReserveStatus}).
+     * An id can therefore never be reused to ride on another order's hold.
+     */
     ReserveResult reserve(long orderId, long accountId, String asset, long amount);
 
     /** Releases up to {@code amount} of the order's hold back to available ({@code 0} = whatever remains). */

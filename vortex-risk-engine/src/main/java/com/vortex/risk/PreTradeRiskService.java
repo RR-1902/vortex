@@ -9,10 +9,20 @@ import java.util.Objects;
 
 /**
  * Validates pre-trade solvency and atomically reserves funds before orders enter Kafka {@code orders.inbound}.
+ *
+ * <p>The decision for an order id is made once: calling {@link #evaluateAndReserve} again with the same command
+ * returns a consistent answer and never reserves twice, so a caller may safely repeat it after a crash.
  */
 public final class PreTradeRiskService {
     public record RiskDecision(boolean accepted, String reason, String heldAsset, long heldAmount,
                                long remainingAvailable, long locked) {
+        /**
+         * The same reservation was made before and its hold is gone: the order already reached the engine and
+         * finished. Not {@link #accepted()} (nothing is held now), but not a refusal of the order either.
+         */
+        public boolean alreadyProcessed() {
+            return !accepted && "ALREADY_PROCESSED".equals(reason);
+        }
     }
 
     private final BalanceHoldStore holdStore;
