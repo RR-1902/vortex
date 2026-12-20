@@ -1,6 +1,6 @@
 # ADR 0014: Ledger Hardening — Self-Trades, Deposits as Events, Outbox Removal & Batched Durability
 
-- **Status**: Accepted (amends 0004 and 0009; extends 0010)
+- **Status**: Accepted (amends 0004 and 0009; extends 0010; amended by 0016, see the notes marked *Amended*)
 - **Date**: 2026-12-20
 - **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-settlement-service`, `vortex-contracts`
@@ -28,6 +28,10 @@ remains and is harmless today: a release locks the hold row and then the account
 rows and then updates hold rows. The two can only meet for the same order, whose events arrive on one partition
 and are applied by one thread; if that ever changes, PostgreSQL reports a deadlock (40P01) and the repository
 retries.
+*Amended (ADR 0016 §7): two things here were wrong or are no longer true. The hold update was not purely
+relative: it was `GREATEST(remaining - ?, 0)`, and it silently updated nothing for an order without a hold row.
+And the ordering difference is gone: every transaction now locks account rows first (ascending account, asset)
+and hold rows second (ascending order id), a release included.*
 
 ## Decisions
 
@@ -126,12 +130,21 @@ commit costs about 22 ms (45 transactions/s) (pgbench, one client, one WAL recor
   offsets were not committed, so they are delivered and applied again. Deposits do not use this path: the
   credit to the risk store is an effect outside the database, so the deposit is committed synchronously first.
   Direct callers of the repository keep the old behaviour (durable on return).
+  *Amended (ADR 0016 §3): "those are exactly events whose offsets were not committed" assumed a crash ends the
+  batch. If PostgreSQL crashes and recovers inside one batch and the pool reconnects, the rest of the batch
+  applies, the flush succeeds, and offsets were committed past events whose commits the crash had lost.
+  `flush()` now checks the batch (same server run, every event still recorded, no connection error) before it
+  vouches for it.*
 
 ### 6. Fail-stop that an operator can see
 The consumer already stopped on an event it could not apply, but silently: `failure()` was set and the thread
 ended. It now logs at ERROR with the event's type, id, topic, partition and offset, and runs an `onFailure` hook
-once; the service main exits non-zero from it. A poison event therefore makes the service **crash-loop
-visibly** at the same offset instead of stalling quietly. That is deliberate:
+once. *Amended (ADR 0016 §8): this sentence used to end "the service main exits non-zero from it", but when it
+was written no service main existed; the consumer only offers the hook. It is a contract on whoever wires the
+consumer into a process: **the `onFailure` hook must end the process with a non-zero exit status**, and its
+supervisor must restart it. A wiring that ignores the hook leaves a stopped consumer inside a live process,
+which is the silent stall this decision exists to prevent.* Given that contract, a poison event makes the
+service **crash-loop visibly** at the same offset instead of stalling quietly. That is deliberate:
 
 - *Skip the event / dead-letter it and continue* — **Rejected**: every later event for those accounts would be
   applied to balances that are already wrong, and the ledger would diverge from the engine and the risk store
@@ -173,7 +186,7 @@ position. Reading them honestly:
 | Self-trade on PostgreSQL | Fails before the fix (`locked` 990 instead of 0, drift + notional / + quantity); passes after: `available`/`locked` exact for both assets, 4 ledger legs, holds spent, 0 drift. |
 | Trade without enough locked funds | `InsufficientFundsException`, nothing written, event not marked; settles once the funds are locked. |
 | Second event reusing a settled trade id | Fails with `23505`; balances and `processed_events` unchanged. |
-| Deferred commits | Redeliveries ignored, results visible at once, `pg_current_wal_flush_lsn()` past the last commit after `flush()`, `synchronous_commit` back to `on` on the pooled connection. |
+| Deferred commits | Redeliveries ignored, results visible at once, `pg_current_wal_flush_lsn()` past the last commit after `flush()`, `synchronous_commit` back to `on` on the pooled connection. *Amended: the LSN check alone passes without any `flush()` once the WAL writer has run (about 200 ms); ADR 0016 §3 adds a per-backend WAL fsync count that does not.* |
 | Consumer (Kafka `MockConsumer`, in-memory ledger) | Redelivered deposit: ledger once, sink twice with the same id, ledger before sink. Sink failure, ledger failure, flush failure: stop, no offset commit, hook runs once. Flush precedes every offset commit. Deposit frame on the engine stream refused. |
 | Codec | `FUNDS_DEPOSIT` round trip; unknown type, every truncated prefix, trailing byte, wrong type and out-of-range values rejected. |
 | Suites | `vortex-contracts` 8 tests, `vortex-settlement-service` 24 tests, all green live; 21 of the 32 run without Docker. |

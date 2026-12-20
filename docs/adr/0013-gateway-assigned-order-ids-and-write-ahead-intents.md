@@ -1,6 +1,6 @@
 # ADR 0013: Gateway-Assigned Order Ids, Write-Ahead Intents & a Reserve That Decides Once
 
-- **Status**: Accepted (replaces decision 2 of ADR 0010; amends 0004 and 0009)
+- **Status**: Accepted (replaces decision 2 of ADR 0010; amends 0004 and 0009; amended by 0016, see the notes marked *Amended*)
 - **Date**: 2026-12-20
 - **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-api-gateway`, `vortex-risk-engine`, `vortex-exchange-app`
@@ -36,7 +36,9 @@ safe**, and the gateway is built around it.
 
 ### 1. The gateway assigns order ids
 `OrderIdAllocator.next()` returns ids that are global, strictly increasing and never reused: `INCR
-vortex:order-seq` in Redis (shared by every gateway), an `AtomicLong` in the single-node runtime. For
+vortex:order-seq` in Redis (shared by every gateway), an `AtomicLong` in the single-node runtime.
+*Amended (ADR 0016 §5): the Redis sequence is now `max(current + 1, Redis time in ms × 8)`, computed in
+`order_id.lua`, so that it survives losing the key.* For
 `NEW_ORDER` the pipeline ignores whatever id the client sent; the accepted response carries the assigned id
 (`ACCEPTED:<orderId>`, HTTP `{"orderId":N,"status":"ACCEPTED"}`) and cancels refer to it. The account is taken
 from the verified token, never from the request.
@@ -61,6 +63,9 @@ exact command needed to finish it. Everything after the claim is one function, `
 
 - Key already holds a response → replay it exactly, status code included (previously `200 DUPLICATE_REPLAY:…`).
 - Key already holds an intent → resume the **stored** command; the new request's body is ignored.
+  *Amended (ADR 0016 §4): "ignored" was the defect. A request is now compared with the one the key was created
+  for (a fingerprint stored in the intent and in the response); a different request gets `422
+  IDEMPOTENCY_KEY_REUSED` and resumes or replays nothing. The same request still resumes the stored command.*
 - Risk rejects → store `422`. Publish fails → answer `503 ORDER_LOG_UNAVAILABLE` and leave the intent in place.
 - Reserve reports `ALREADY_PROCESSED` → the order reached the engine and finished; store `202`, do not publish.
 - Cancels take the same path with no reserve step.
@@ -93,11 +98,17 @@ Two things go beyond the minimum, both to make concurrent resumers agree:
   account, asset and amount; anything else under a spent id is a conflict.
 
 Amounts are compared as strings, not as Lua doubles (2^53 and 2^53+1 are the same double). All writes stay
-`HINCRBY` with string amounts. `AtomicInMemoryBalanceHoldStore` mirrors the same table; its tombstones are an
+`HINCRBY` with string amounts.
+*Amended (ADR 0016 §1): this was true only of the equality checks in the table above. "Is there enough?"
+(`available < amount`) and "the smaller of hold and request" in the release, consume and apply-trade scripts
+were still `tonumber()` comparisons, and the amounts in the replies went through a Lua number. Since ADR 0016
+no script compares two amounts as numbers (it does the exact `HINCRBY` and looks at the sign of the result),
+equality is string equality, and replies carry amounts as strings.* `AtomicInMemoryBalanceHoldStore` mirrors the same table; its tombstones are an
 in-memory map that is never pruned (acceptable for the single-node demo store only).
 
 `creditAvailableOnce(eventId, …)` credits `available` at most once per event id (`SET NX EX` marker in Lua, a
 set in memory), for mirroring ledger deposits that may be delivered more than once.
+*Amended (ADR 0016 §2): the marker no longer expires, and the non-idempotent `creditAvailable` is gone.*
 
 - *A reaper that releases holds older than N minutes* — **Rejected**: a hold's age says nothing about its
   order. A resting GTC order legitimately holds funds for days; releasing its hold lets the account spend the
@@ -130,7 +141,7 @@ across gateway instances. `SlidingWindowRateLimiter` remains for the single-node
 - **An order id is consumed per request, even one that turns out to be a duplicate or is rejected.** The id is
   allocated before the claim so that the intent is complete the moment the key exists. Gaps in the sequence are
   normal and mean nothing.
-- **An intent holds funds until it is resumed.** Between a failed publish and the next resume (client retry or
+- **An intent holds funds until it is resumed** (or, unfinished, until it expires: see the next point). Between a failed publish and the next resume (client retry or
   sweeper) the funds are locked with no order in the log. The sweeper bounds this to its stale threshold plus
   its period while the order log is reachable.
 - **The tombstone TTL must exceed the intent TTL** (7 days vs 24 hours by default). Within the tombstone's life
@@ -142,6 +153,9 @@ across gateway instances. `SlidingWindowRateLimiter` remains for the single-node
 - **`vortex:order-seq` must never go backwards.** It needs the same durability as the holds (Redis AOF); losing
   it re-issues ids, which the hold store then refuses as `ORDER_ID_CONFLICT` or reports as `ALREADY_PROCESSED`
   rather than double-reserving, but those orders are rejected or swallowed until the counter passes the old ids.
+  *Amended (ADR 0016 §5): this understated it. The tombstones that produce those answers expire after 7 days;
+  after that a re-issued id is reserved and published, and the engine's replay window drops it as a duplicate
+  without releasing its hold. The sequence now heals itself instead of having to be protected.*
 - **Four more Redis round trips per order** on the distributed path (rate limit, `INCR`, claim and complete,
   on top of the existing reserve). Not yet measured end to end; see open items.
 - API changes for clients: `orderId` and `accountId` in a new-order request are ignored; a replay returns the
@@ -163,7 +177,7 @@ these tests are not benchmarks and none are quoted.
 | An abandoned intent is finished, not leaked (failure mode 3) | `anIntentLeftBehindIsCompletedByTheRecoverySweeper`, `anIntentWhoseGatewayDiedBeforeReservingIsCompletedByTheSweeper`, `theScheduledSweeperFinishesAnAbandonedRequestOnItsOwn`, `HoldAccountingTest.anIntentLeftBehindIsCompletedByTheSweeper…`; live across two Redis clients: `anotherGatewaysSweeperFinishesAnAbandonedRequestWithTheSameOrderId` | Pass. Live: gateway A reserves and fails to publish; gateway B's sweeper logs the order with the id A allocated; funds reserved once; a late retry at B replays it. |
 | Concurrent resumers agree | `racingRequestsWithTheSameKeyAllReturnTheSameOrderId` (8 threads × 100 rounds), `sweeperAndClientRetryResumingTheSameIntentAtOnce…` (both held inside the log write by a barrier), `anInsufficientFundsDecisionIsStickyForThatId`, live `onlyOneOfManyConcurrentClaimsWinsAndAllSeeTheWinnersIntent` (16 threads, 2 clients) | Pass: one order id, byte-identical log records, one hold. |
 | Existing contention guarantee still holds | `concurrentReservesNeverSpendMoreThanTheAccountHas` (live): 16,000 reserves from 32 threads on funds for 1,428 holds | Exactly 1,428 reserved, funds conserved (the 14,572 refusals now each write a tombstone). |
-| String comparison of amounts | `equalityOfAmountsIsExactAboveTwoToThe53` (live): 2^53+1 reserved, 2^53 offered under the same id | `ORDER_ID_CONFLICT`. Found while writing it: amounts the scripts *return* pass through a Lua double and are exact only below 2^53; stored balances are exact. |
+| String comparison of amounts | `equalityOfAmountsIsExactAboveTwoToThe53` (live): 2^53+1 reserved, 2^53 offered under the same id | `ORDER_ID_CONFLICT`. Found while writing it: amounts the scripts *return* pass through a Lua double and are exact only below 2^53; stored balances are exact. *Amended: "stored balances are exact" did not hold either once a magnitude comparison went wrong (ADR 0016 §1 has the failing cases); both are fixed there.* |
 | Token parsing | `JwtVerifierTest` (11 tests): `alg` none / other / missing / non-string / duplicate / nested, nested `sub`, non-digit `sub`, non-integral `exp`, `nbf`, trailing content, wrong segment count, non-base64url, padding, second spelling of a signature, tampered payload, wrong key | Pass. Run against the previous regex verifier, 9 of 11 fail. First failure in each: it authenticated `{"meta":{"sub":"999"},"sub":"7",…}` as account 999; accepted a header with two `alg` keys, `"sub":"+7"`, `"exp":1700000060.0`, a payload followed by `{}`, a token with a leading space, a future `nbf`, and a second spelling of the signature; and rejected a valid token whose header had spaces around the colon. (Each test stops at its first failed assertion, so later cases in those tests were not exercised against the old code.) |
 | HTTP body parsing | `VortexHttpServerTest` (7 tests): unknown enums, floats / strings / 2^63 / zero / negative numbers, duplicate keys, concatenated objects, 16 KiB cap → 413, JSON errors, cancel by returned id | Pass. |
 | Shared rate limit | live `rateLimitIsSharedAcrossGatewayInstances` (N+1 requests alternating over two clients → exactly N), `rateLimitHoldsUnderConcurrencyFromTwoInstances` (400 concurrent → exactly 40) | Pass. |
