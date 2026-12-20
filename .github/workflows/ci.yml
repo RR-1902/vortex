@@ -36,14 +36,17 @@ jobs:
     name: Live tests (Kafka, PostgreSQL, Redis)
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Throwaway credentials for containers that exist only for this job.
-    env:
-      VORTEX_DB_USER: vortex
-      VORTEX_DB_PASSWORD: ci-only-not-a-secret
-      VORTEX_GRAFANA_PASSWORD: ci-only-not-a-secret
-      VORTEX_JWT_SECRET: ci-only-not-a-secret-0123456789abcdef
     steps:
       - uses: actions/checkout@v7
+      # Credentials for containers that exist only for this job: generated per run, never written down.
+      - name: Generate throwaway credentials
+        run: |
+          {
+            echo "VORTEX_DB_USER=vortex"
+            echo "VORTEX_DB_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_GRAFANA_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_JWT_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -84,11 +87,14 @@ jobs:
     name: Container images build
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      VORTEX_DB_PASSWORD: ci-only-not-a-secret
-      VORTEX_GRAFANA_PASSWORD: ci-only-not-a-secret
-      VORTEX_JWT_SECRET: ci-only-not-a-secret-0123456789abcdef
     steps:
       - uses: actions/checkout@v7
+      - name: Generate throwaway credentials
+        run: |
+          {
+            echo "VORTEX_DB_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_GRAFANA_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_JWT_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
       - name: Build every service image
         run: docker compose --profile app build
