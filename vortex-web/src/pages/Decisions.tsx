@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { Navigate, NavLink, useParams } from 'react-router-dom';
 import { Markdown, type LinkResolver } from '../components/Markdown';
+import { useTitle } from '../lib/hooks';
 import { parseMarkdown, sectionUnder, stripInline, titleOf, type Block } from '../lib/md';
 
 // Everything is read from ../docs at build time. A new docs/adr/NNNN-*.md appears here with no code change.
@@ -58,6 +59,7 @@ const resolve: LinkResolver = (href) => {
 export function Decisions() {
   const { slug } = useParams();
   const doc = useMemo(() => DOCS.find((d) => d.slug === slug), [slug]);
+  useTitle(doc ? stripInline(doc.title) : 'Decisions');
   if (DOCS.length === 0) {
     return <div className="stack"><h1>Decisions</h1><p className="lede">No decision records were found in <code>docs/adr</code> when this site was built.</p></div>;
   }
@@ -75,7 +77,7 @@ export function Decisions() {
       <article className="stack" key={doc.slug} style={{ gap: '1.25rem', minWidth: 0 }}>
         <header className="stack" style={{ gap: '0.5rem' }}>
           {doc.num ? <span className="lesson__count">Decision record {doc.num}</span> : null}
-          <h1 style={{ fontSize: 'clamp(1.9rem, 4.2vw, 2.9rem)' }}>{stripInline(doc.title)}</h1>
+          <h1 className="page-title">{stripInline(doc.title)}</h1>
           {isBugs ? (
             <p className="lede">
               Each of these was found by a test or a measurement, not by reading the code. Several tests were then

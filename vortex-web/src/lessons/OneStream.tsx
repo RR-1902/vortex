@@ -110,7 +110,7 @@ export function OneStream() {
 
         <div className="bench bench--2">
           <div className="stack" style={{ gap: '0.5rem' }}>
-            <h4>What the ledger did</h4>
+            <h3 className="h4">What the ledger did</h3>
             {ledger.steps.length === 0 ? <p className="muted">No events read yet.</p> : (
               <ol className="prose" style={{ paddingLeft: '1.2rem', margin: 0, gap: '0.3rem' }} aria-live="polite">
                 {ledger.steps.map((s, i) => <li key={i} className={s.ok ? undefined : 'sell'}>{s.text}</li>)}
@@ -118,7 +118,7 @@ export function OneStream() {
             )}
           </div>
           <div className="stack" style={{ gap: '0.5rem' }}>
-            <h4>Ada's USD in the ledger</h4>
+            <h3 className="h4">Ada's USD in the ledger</h3>
             <table className="t">
               <tbody>
                 <tr><td>available</td><td className="r">{n(ledger.available)}</td></tr>

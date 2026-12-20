@@ -3,16 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#070a14" />
     <meta name="description" content="Vortex: an event-sourced order matching engine. Learn how an exchange backend works with an in-browser simulator." />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232a2f8f'/%3E%3Cpath d='M7 9l9 15 9-15' fill='none' stroke='%23fff' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
-    <title>Vortex — how an exchange backend works</title>
+    <title>Vortex: how an exchange backend works</title>
     <script>
-      try { var t = localStorage.getItem('vortex-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+      try { document.documentElement.dataset.theme = localStorage.getItem('vortex-theme') === 'light' ? 'light' : 'dark'; } catch (e) { document.documentElement.dataset.theme = 'dark'; }
     </script>
   </head>
   <body>
     <div id="root"></div>
+    <noscript><p style="font-family: system-ui, sans-serif; padding: 2rem; color: #eef0fa; background: #070a14">Vortex is an event-sourced order matching engine. This site is an interactive application and needs JavaScript; the source and the written documentation are at https://github.com/RR-1902/vortex.</p></noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Seg, Tag, TraceLog } from '../components/ui';
 import { fundedExchange } from '../lib/accounts';
 import { n } from '../lib/format';
@@ -18,7 +18,20 @@ function BitmapDemo() {
   const { sim: w, touch, reset } = useSim(seededWindow);
   const [last, setLast] = useState<{ id: number; verdict: ReplayVerdict } | null>(null);
   const s = w.state();
-  const deliver = (id: number) => { setLast({ id, verdict: w.check(id) }); touch(); };
+  // How far the window moved on the last delivery, so the strip can slide by that many cells.
+  // The strip slides in from where it used to be (compositor-only, and the buttons keep focus).
+  const strip = useRef<HTMLDivElement>(null);
+  const deliver = (id: number) => {
+    const before = w.state().top;
+    setLast({ id, verdict: w.check(id) });
+    const moved = Math.min(6, Math.max(0, w.state().top - before));
+    touch();
+    const el = strip.current;
+    if (moved > 0 && el && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const cell = el.firstElementChild?.getBoundingClientRect().width ?? 44;
+      el.animate([{ transform: `translateX(${moved * (cell + 3)}px)` }, { transform: 'none' }], { duration: 480, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' });
+    }
+  };
   // three ids below the window, then the window itself, oldest on the left
   const ids = Array.from({ length: WINDOW + 3 }, (_, i) => s.top - WINDOW - 2 + i);
   const text = !last ? 'Select any id to deliver that order again, or use the buttons.'
@@ -28,10 +41,10 @@ function BitmapDemo() {
   return (
     <section className="panel stack">
       <div className="panel__head">
-        <h3>The engine's window of recent order ids</h3>
+        <h2 className="h3">The engine's window of recent order ids</h2>
         <span className="small muted num">remembers ids {w.lowest()} to {s.top}</span>
       </div>
-      <div className="bitmap" role="group" aria-label="Order ids, oldest on the left. Filled means already seen.">
+      <div className="bitmap" ref={strip} role="group" aria-label="Order ids, oldest on the left. Filled means already seen.">
         {ids.map((id) => {
           const back = s.top - id;
           const inside = back < WINDOW;
@@ -122,7 +135,7 @@ export function Retries() {
       </div>
 
       <section className="panel stack">
-        <h3>Ada buys 5 at 100, and the write to the log times out</h3>
+        <h2 className="h3">Ada buys 5 at 100, and the write to the log times out</h2>
         <Seg label="On the first attempt, the write to the log" value={fault} onChange={setFault}
           options={[{ value: 'timeout-landed', label: 'Times out, but did arrive' }, { value: 'timeout-lost', label: 'Times out, never arrived' }, { value: 'none', label: 'Succeeds' }]} />
         <label className="row small">
@@ -139,7 +152,7 @@ export function Retries() {
 
         <div className="bench bench--2">
           <div className="stack" style={{ gap: '0.5rem' }}>
-            <h4>What the client saw</h4>
+            <h3 className="h4">What the client saw</h3>
             {responses.length === 0 ? <p className="muted">Nothing sent yet.</p> : (
               <ol className="prose" style={{ paddingLeft: '1.2rem', margin: 0, gap: '0.3rem' }}>
                 {responses.map((r, i) => <li key={i}><code>POST /api/v1/orders</code>, <code>Idempotency-Key: key-7f3a</code><br />{r}</li>)}
@@ -147,7 +160,7 @@ export function Retries() {
             )}
           </div>
           <div className="stack" style={{ gap: '0.5rem' }}>
-            <h4>What is true</h4>
+            <h3 className="h4">What is true</h3>
             <table className="t">
               <tbody>
                 <tr><td>Copies of the order in the log</td><td className="r">{n(copies.length)}{copies.length ? ` (offset ${copies.map((x) => x.off).join(' and ')})` : ''}</td></tr>
@@ -175,7 +188,7 @@ export function Retries() {
           and about to trade. And the retry does not take a second hold: the risk store accepts a hold for an id it
           already has only if the account, asset and amount are all the same.
         </p>
-        <h3>How the engine recognises a second copy</h3>
+        <h2 className="h3">How the engine recognises a second copy</h2>
         <p>
           Order ids come from one increasing counter at the gateway, so "have I seen this id?" does not need a set of
           every id ever used. The engine keeps a fixed-size bitmap covering the most recent ids. This is the same

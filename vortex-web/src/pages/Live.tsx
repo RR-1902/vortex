@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { Kinetic } from '../components/Kinetic';
 import { OrderForm, type OrderDraft } from '../components/OrderForm';
 import { DepthLadder, Tag, Tape } from '../components/ui';
 import { fixed, toFixedPoint } from '../lib/format';
-import { useInterval } from '../lib/hooks';
+import { useInterval, useTitle } from '../lib/hooks';
 import {
   api, ApiError, MarketDataFeed, newIdempotencyKey, placeOrderWithRetry,
   type BalanceRow, type DemoSession, type FeedStatus, type OrderView, type SymbolInfo, type TradeFrame,
@@ -37,7 +38,21 @@ function explain(e: unknown): string {
   }
 }
 
+/** The desk's shape while the stack or its first data is still on the way. */
+function DeskSkeleton({ label }: { label: string }) {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => <div className="skel skel--row" key={i} style={{ width: `${92 - ((i * 13) % 30)}%` }} />);
+  return (
+    <div className="desk" aria-busy="true">
+      <p className="sr-only" role="status">{label}</p>
+      <div className="panel stack">{rows(5)}</div>
+      <div className="panel stack">{rows(9)}</div>
+      <div className="panel stack">{rows(6)}</div>
+    </div>
+  );
+}
+
 export function Live() {
+  useTitle('Live');
   const [health, setHealth] = useState<Health>('checking');
   const [copied, setCopied] = useState(false);
 
@@ -51,22 +66,23 @@ export function Live() {
   return (
     <div className="stack-lg" style={{ gap: '1.25rem' }}>
       <header className="stack" style={{ gap: '0.5rem' }}>
-        <h1 style={{ fontSize: 'clamp(2rem, 4.6vw, 3.1rem)' }}>Live</h1>
+        <Kinetic as="h1" className="page-title" text="Live" />
         <p className="lede">
           This page talks to a running Vortex stack: the real gateway, Kafka, the matching engine, PostgreSQL, Redis
           and the WebSocket feed. For the same thing without a server, use the <Link to="/playground">playground</Link>.
         </p>
       </header>
 
-      <div className="row" role="status" aria-live="polite">
+      <div className="row">
         <span className={`dot ${health === 'up' ? 'dot--ok' : health === 'down' ? 'dot--bad' : 'dot--warn'}`} aria-hidden="true" />
-        <b>{health === 'up' ? 'Connected to the stack' : health === 'down' ? 'Not connected' : 'Looking for the stack…'}</b>
+        {/* Only the state itself is a live region, so the 5-second poll says nothing unless it changes. */}
+        <b role="status">{health === 'up' ? 'Connected to the stack' : health === 'down' ? 'Not connected' : 'Looking for the stack…'}</b>
         <span className="small muted"><code>GET /api/health</code>, checked every 5 seconds</span>
       </div>
 
       {health === 'down' ? (
         <section className="notice notice--bad" aria-labelledby="lv-down">
-          <h3 id="lv-down">No Vortex stack is answering at this address</h3>
+          <h2 className="h3" id="lv-down">No Vortex stack is answering at this address</h2>
           <p>
             That is expected on the hosted copy of this site, which is static files only. To use this page, clone the
             repository, copy <code>.env.example</code> to <code>.env</code>, and start everything from the repository root:
@@ -88,6 +104,7 @@ export function Live() {
         </section>
       ) : null}
 
+      {health === 'checking' ? <DeskSkeleton label="Looking for the stack" /> : null}
       {health === 'up' ? <Desk /> : null}
     </div>
   );
@@ -214,7 +231,7 @@ function Desk() {
   if (loadError && symbols.length === 0) {
     return <p className="notice notice--bad" role="alert">Could not load the list of markets. {loadError}</p>;
   }
-  if (!sym) return <p className="muted">Loading markets…</p>;
+  if (!sym) return <DeskSkeleton label="Loading markets" />;
 
   const fp = (v: number) => fixed(v, sym.priceScale);
   const fq = (v: number) => fixed(v, sym.qtyScale, 6);
@@ -224,14 +241,14 @@ function Desk() {
 
   return (
     <>
-      <div className="toolbar">
+      <div className="toolbar" role="group" aria-label="Market and session">
         <label className="field" style={{ gridAutoFlow: 'column', alignItems: 'center', gap: '0.5rem' }}>
           <span>Market</span>
           <select value={sym.symbol} onChange={(e) => setSymbolName(e.target.value)}>
             {symbols.map((s) => <option key={s.symbol}>{s.symbol}</option>)}
           </select>
         </label>
-        <span className="row small">
+        <span className="row small" role="status">
           <span className={`dot ${feed === 'open' ? 'dot--ok' : 'dot--warn'}`} aria-hidden="true" />
           {feed === 'open' ? 'Market data streaming' : feed === 'connecting' ? 'Connecting to market data…' : 'Market data disconnected, retrying'}
         </span>
@@ -241,11 +258,13 @@ function Desk() {
           : <button type="button" className="btn btn--primary" onClick={() => { void startSession(); }} disabled={busy}>Create a demo account</button>}
       </div>
 
-      {note ? <p className={`notice notice--${note.tone === 'warn' ? '' : note.tone} small`} role="status">{note.text}</p> : null}
+      <div role="status">
+        {note ? <p className={`notice notice--in${note.tone === 'warn' ? '' : ` notice--${note.tone}`} small`} key={note.text}>{note.text}</p> : null}
+      </div>
 
       <div className="desk">
         <section className="panel" aria-labelledby="lv-form">
-          <h3 id="lv-form">Place an order</h3>
+          <h2 className="h3" id="lv-form">Place an order</h2>
           {session ? (
             <OrderForm quote={sym.quoteAsset} base={sym.baseAsset} busy={busy} onSubmit={(d) => { void place(d); }} />
           ) : (
@@ -257,14 +276,19 @@ function Desk() {
         </section>
 
         <section className="panel" aria-labelledby="lv-book">
-          <div className="panel__head"><h3 id="lv-book">Order book: {sym.symbol}</h3><span className="small muted num">sequence {b && b.ready() ? b.lastSeq : '–'}</span></div>
+          <div className="panel__head"><h2 className="h3" id="lv-book">Order book: {sym.symbol}</h2><span className="small muted num">sequence {b && b.ready() ? b.lastSeq : '–'}</span></div>
           {b && b.ready()
             ? <DepthLadder bids={b.levels('BUY', 12)} asks={b.levels('SELL', 12)} depth={12} fmtPrice={fp} fmtQty={fq} />
-            : <p className="muted">Waiting for the first snapshot…</p>}
+            : (
+              <div className="stack" style={{ gap: '0.4rem' }} aria-busy="true">
+                <p className="sr-only" role="status">Waiting for the first order book snapshot</p>
+                {Array.from({ length: 10 }, (_, i) => <div className="skel skel--row" key={i} />)}
+              </div>
+            )}
         </section>
 
         <section className="panel" aria-labelledby="lv-tape">
-          <h3 id="lv-tape">Trades</h3>
+          <h2 className="h3" id="lv-tape">Trades</h2>
           <Tape trades={trades.map((t) => ({ id: `${t.tradeId}`, price: t.price, qty: t.qty, aggressor: t.aggressor }))} fmtPrice={fp} fmtQty={fq} />
         </section>
       </div>
@@ -272,7 +296,7 @@ function Desk() {
       {session ? (
         <div className="bench bench--2">
           <section className="panel" aria-labelledby="lv-bal">
-            <h3 id="lv-bal">Balances</h3>
+            <h2 className="h3" id="lv-bal">Balances</h2>
             {balances.length === 0 ? <p className="muted">No balances yet.</p> : (
               <table className="t">
                 <thead><tr><th>Asset</th><th className="r">Available</th><th className="r">Locked in open orders</th></tr></thead>
@@ -288,7 +312,7 @@ function Desk() {
             </p>
           </section>
           <section className="panel" aria-labelledby="lv-orders">
-            <h3 id="lv-orders">My recent orders</h3>
+            <h2 className="h3" id="lv-orders">My recent orders</h2>
             {orders.length === 0 ? <p className="muted">No orders yet. Place one and it appears here.</p> : (
               <div className="scroll-x" style={{ maxHeight: '22rem', overflowY: 'auto' }}>
                 <table className="t">

@@ -127,15 +127,15 @@ export function OrderTypes() {
 
       <section className="panel stack" aria-live="polite">
         <div className="spread">
-          <h3>{scenario.say}</h3>
+          <h2 className="h3">{scenario.say}</h2>
           <span className="row">
             <Tag>{scenario.order.orderType}</Tag><Tag>{scenario.order.timeInForce}</Tag>
             {scenario.group.startsWith('Self') ? <Tag>{scenario.order.stpMode}</Tag> : null}
           </span>
         </div>
         <div className="bench bench--2">
-          <div><h4 style={{ marginBottom: '0.5rem' }}>Before</h4><BookQueues asks={result.before.asks} bids={result.before.bids} hit={result.hit} maxLevels={3} /></div>
-          <div><h4 style={{ marginBottom: '0.5rem' }}>After</h4><BookQueues asks={result.after.asks} bids={result.after.bids} fresh={new Set([result.orderId])} maxLevels={3} /></div>
+          <div><h3 className="h4" style={{ marginBottom: '0.5rem' }}>Before</h3><BookQueues asks={result.before.asks} bids={result.before.bids} hit={result.hit} maxLevels={3} /></div>
+          <div><h3 className="h4" style={{ marginBottom: '0.5rem' }}>After</h3><BookQueues asks={result.after.asks} bids={result.after.bids} fresh={new Set([result.orderId])} maxLevels={3} /></div>
         </div>
         <div className="well stack" style={{ gap: '0.5rem' }}>
           <div className="row">

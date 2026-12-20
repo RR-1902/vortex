@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { accountName, ACCOUNTS } from '../lib/accounts';
 import { n } from '../lib/format';
 import type { Exchange, TraceEntry } from '../sim/exchange';
@@ -51,7 +51,10 @@ export function Ticket(props: { o: TicketData; state?: 'hit' | 'new' | 'gone'; o
     <button type="button" className="ticket" data-acct={o.accountId} data-state={props.state} onClick={props.onClick}
       title={props.title} aria-label={`${label}. ${props.title ?? ''}`}>{body}</button>
   ) : (
-    <span className="ticket" data-acct={o.accountId} data-state={props.state} title={props.title} aria-label={label}>{body}</span>
+    <span className="ticket" data-acct={o.accountId} data-state={props.state} title={props.title}>
+      <span className="sr-only">{label}. </span>
+      <span aria-hidden="true" style={{ display: 'contents' }}>{body}</span>
+    </span>
   );
 }
 
@@ -63,8 +66,10 @@ export function BookQueues(props: {
   const max = props.maxLevels ?? 6;
   const asks = props.asks.slice(0, max).reverse();
   const bids = props.bids.slice(0, max);
+  const bestBid = props.bids[0]?.price;
+  const bestAsk = props.asks[0]?.price;
   const row = (l: LevelView, side: Side) => (
-    <div className="book__row" data-side={side} key={`${side}${l.price}`}>
+    <div className="book__row" data-side={side} data-best={l.price === (side === 'BUY' ? bestBid : bestAsk) || undefined} key={`${side}${l.price}`}>
       <span className={`book__price ${side === 'BUY' ? 'buy' : 'sell'}`}>{n(l.price)}</span>
       <span className="book__qty">{n(l.totalQty)}</span>
       <div className="book__queue" role="list" aria-label={`Queue at ${l.price}, oldest first`}>
@@ -81,8 +86,6 @@ export function BookQueues(props: {
       </div>
     </div>
   );
-  const bestBid = props.bids[0]?.price;
-  const bestAsk = props.asks[0]?.price;
   return (
     <div className="book">
       <div className="book__head"><span>Price</span><span>Total</span><span>Queue, oldest first</span></div>
@@ -96,7 +99,12 @@ export function BookQueues(props: {
   );
 }
 
-/** Aggregated depth: price and total size per level, with cumulative-free honest bars (size vs the largest level). */
+/**
+ * Aggregated depth: price and total size per level. Bars are sized against the largest level shown (not
+ * cumulative) and scale with a transform, so a changing book never triggers layout. A level whose size
+ * changed gets a short flash: the flash element is keyed by the size, so React mounts a fresh one and the
+ * CSS animation restarts without any per-frame work.
+ */
 export function DepthLadder(props: {
   bids: ReadonlyArray<readonly [number, number]>; asks: ReadonlyArray<readonly [number, number]>;
   fmtPrice?: (v: number) => string; fmtQty?: (v: number) => string; depth?: number; midLabel?: string;
@@ -107,19 +115,33 @@ export function DepthLadder(props: {
   const asks = props.asks.slice(0, depth);
   const bids = props.bids.slice(0, depth);
   const max = Math.max(1, ...asks.map((r) => r[1]), ...bids.map((r) => r[1]));
+  const prev = useRef<Map<string, number> | null>(null);
+  const before = prev.current;
+  useEffect(() => {
+    const m = new Map<string, number>();
+    for (const r of asks) m.set(`S${r[0]}`, r[1]);
+    for (const r of bids) m.set(`B${r[0]}`, r[1]);
+    prev.current = m;
+  });
+  const changed = (side: Side, r: readonly [number, number]) => before != null && before.get(`${side === 'BUY' ? 'B' : 'S'}${r[0]}`) !== r[1];
   const row = (r: readonly [number, number], side: Side) => (
-    <div className="ladder__row" data-side={side} key={`${side}${r[0]}`}>
-      <i className="ladder__bar" style={{ width: `${(r[1] / max) * 100}%` }} aria-hidden="true" />
-      <span>{fp(r[0])}</span><span>{fq(r[1])}</span>
+    <div className="ladder__row" role="row" data-side={side} key={`${side}${r[0]}`}>
+      <i className="ladder__bar" style={{ transform: `scaleX(${r[1] / max})` }} aria-hidden="true" />
+      {changed(side, r) ? <i className="ladder__flash" key={r[1]} aria-hidden="true" /> : null}
+      <span role="cell"><span className="sr-only">{side === 'BUY' ? 'bid ' : 'ask '}</span>{fp(r[0])}</span><span role="cell">{fq(r[1])}</span>
     </div>
   );
   const spread = asks[0] && bids[0] ? asks[0][0] - bids[0][0] : null;
   return (
-    <div className="ladder" role="table" aria-label="Order book depth">
-      <div className="ladder__head"><span>Price</span><span>Size</span></div>
-      {asks.length === 0 ? <div className="book__empty">No asks</div> : [...asks].reverse().map((r) => row(r, 'SELL'))}
-      <div className="ladder__mid"><span>{props.midLabel ?? 'Spread'}</span><span>{spread != null ? fp(spread) : '–'}</span></div>
-      {bids.length === 0 ? <div className="book__empty">No bids</div> : bids.map((r) => row(r, 'BUY'))}
+    <div className="ladder" role="table" aria-label="Order book depth: asks from highest to lowest, then bids from highest to lowest">
+      <div role="rowgroup">
+        <div className="ladder__head" role="row"><span role="columnheader">Price</span><span role="columnheader">Size</span></div>
+      </div>
+      <div role="rowgroup">
+        {asks.length === 0 ? <div className="book__empty" role="row"><span role="cell">No asks</span></div> : [...asks].reverse().map((r) => row(r, 'SELL'))}
+        <div className="ladder__mid" role="row"><span role="cell">{props.midLabel ?? 'Spread'}</span><span role="cell">{spread != null ? fp(spread) : '–'}</span></div>
+        {bids.length === 0 ? <div className="book__empty" role="row"><span role="cell">No bids</span></div> : bids.map((r) => row(r, 'BUY'))}
+      </div>
     </div>
   );
 }
@@ -131,16 +153,25 @@ export function Tape(props: {
   const fp = props.fmtPrice ?? n;
   const fq = props.fmtQty ?? n;
   const rows = props.trades.slice(-(props.limit ?? 40)).reverse();
+  // Rows that were not there on the previous render are new trades and get the arrival flash.
+  const known = useRef<Set<number | string> | null>(null);
+  const before = known.current;
+  useEffect(() => { known.current = new Set(rows.map((t) => t.id)); });
   if (rows.length === 0) return <div className="book__empty">No trades yet</div>;
   return (
-    <div className="tape" aria-label="Recent trades, newest first">
-      {rows.map((t) => (
-        <div className="tape__row" key={t.id}>
-          <span className={t.aggressor === 'BUY' ? 'buy' : 'sell'}>{fp(t.price)}</span>
-          <span>{fq(t.qty)}</span>
-          <span>{t.aggressor === 'BUY' ? 'buy' : 'sell'}</span>
-        </div>
-      ))}
+    <div className="tape" role="table" aria-label="Recent trades, newest first" tabIndex={0}>
+      <div role="rowgroup" className="sr-only">
+        <div role="row"><span role="columnheader">Price</span><span role="columnheader">Quantity</span><span role="columnheader">Aggressor</span></div>
+      </div>
+      <div role="rowgroup" style={{ display: 'contents' }}>
+        {rows.map((t) => (
+          <div className="tape__row" role="row" key={t.id} data-fresh={before != null && !before.has(t.id) ? t.aggressor : undefined}>
+            <span role="cell" className={t.aggressor === 'BUY' ? 'buy' : 'sell'}>{fp(t.price)}</span>
+            <span role="cell">{fq(t.qty)}</span>
+            <span role="cell">{t.aggressor === 'BUY' ? 'buy' : 'sell'}</span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -230,13 +261,49 @@ export function Owner({ id }: { id: number }) {
 }
 
 export function FundBar(props: { available: number; locked: number; spent?: number; label: string }) {
-  const total = Math.max(1, props.available + props.locked + (props.spent ?? 0));
-  const pct = (v: number) => `${(v / total) * 100}%`;
+  const spent = props.spent ?? 0;
+  const total = Math.max(1, props.available + props.locked + spent);
+  // Each segment fills the track and is placed with a transform, so changing funds animate on the compositor.
+  const seg = (cls: string, from: number, size: number) => (
+    <i className={cls} style={{ transform: `translateX(${(from / total) * 100}%) scaleX(${size / total})` }} />
+  );
   return (
-    <div className="fundbar" role="img" aria-label={`${props.label}: ${n(props.available)} available, ${n(props.locked)} locked${props.spent ? `, ${n(props.spent)} spent` : ''}`}>
-      <i className="avail" style={{ flexBasis: pct(props.available) }} />
-      <i className="lock" style={{ flexBasis: pct(props.locked) }} />
-      {props.spent ? <i className="spent" style={{ flexBasis: pct(props.spent) }} /> : null}
+    <div className="fundbar" role="img" aria-label={`${props.label}: ${n(props.available)} available, ${n(props.locked)} locked${spent ? `, ${n(spent)} spent` : ''}`}>
+      {seg('avail', 0, props.available)}
+      {seg('lock', props.available, props.locked)}
+      {spent ? seg('spent', props.available + props.locked, spent) : null}
     </div>
   );
 }
+
+/**
+ * Tabs, following the ARIA tabs pattern: one tab stop, arrow keys move between tabs and select,
+ * Home and End jump to the ends. The caller renders the panel with `tabPanelProps`.
+ */
+export function Tabs<T extends string>(props: {
+  label: string; value: T; onChange: (v: T) => void; id: string;
+  tabs: ReadonlyArray<{ value: T; label: string }>;
+}) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = props.tabs.findIndex((t) => t.value === props.value);
+    const last = props.tabs.length - 1;
+    const to = e.key === 'ArrowRight' ? (i === last ? 0 : i + 1) : e.key === 'ArrowLeft' ? (i === 0 ? last : i - 1)
+      : e.key === 'Home' ? 0 : e.key === 'End' ? last : -1;
+    if (to < 0) return;
+    e.preventDefault();
+    props.onChange(props.tabs[to].value);
+    refs.current[to]?.focus();
+  };
+  return (
+    <div className="tabs" role="tablist" aria-label={props.label} onKeyDown={onKey}>
+      {props.tabs.map((t, i) => (
+        <button key={t.value} type="button" role="tab" id={`${props.id}-tab-${t.value}`} ref={(el) => { refs.current[i] = el; }}
+          aria-selected={t.value === props.value} aria-controls={`${props.id}-panel`} tabIndex={t.value === props.value ? 0 : -1}
+          onClick={() => props.onChange(t.value)}>{t.label}</button>
+      ))}
+    </div>
+  );
+}
+export const tabPanelProps = (id: string, value: string) =>
+  ({ role: 'tabpanel', id: `${id}-panel`, 'aria-labelledby': `${id}-tab-${value}`, tabIndex: 0 }) as const;

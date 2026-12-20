@@ -103,7 +103,7 @@ export function Recovery() {
 
         <div>
           <div className="spread">
-            <h3>The input log</h3>
+            <h2 className="h3">The input log</h2>
             <span className="row">
               <span className={`dot ${up ? 'dot--ok' : 'dot--bad'}`} aria-hidden="true" />
               <b>{up ? `Engine running, applied up to offset ${engineAt}` : 'Engine is down. Orders are still being accepted and logged.'}</b>
@@ -154,7 +154,7 @@ export function Recovery() {
         <div className="bench bench--2">
           <div className="stack" style={{ gap: '0.5rem' }}>
             <div className="spread">
-              <h4>This engine's book</h4>
+              <h3 className="h4">This engine's book</h3>
               <span aria-live="polite">
                 {!up ? <Tag tone="bad">engine down</Tag>
                   : same ? <Tag tone="ok">identical to the run that never crashed</Tag>
@@ -164,7 +164,7 @@ export function Recovery() {
             <BookQueues asks={main.bookLevels('SELL')} bids={main.bookLevels('BUY')} maxLevels={4} />
           </div>
           <div className="stack" style={{ gap: '0.5rem' }}>
-            <h4>Reference: same orders, never crashed</h4>
+            <h3 className="h4">Reference: same orders, never crashed</h3>
             <BookQueues asks={reference.bookLevels('SELL')} bids={reference.bookLevels('BUY')} maxLevels={4} />
           </div>
         </div>
@@ -176,7 +176,7 @@ export function Recovery() {
       </section>
 
       <div className="prose">
-        <h3>Why not just trust the committed offset?</h3>
+        <h2 className="h3">Why not just trust the committed offset?</h2>
         <p>
           Kafka remembers, per consumer, the last offset it said it had finished: the <b>committed offset</b>. Resuming
           from there looks natural, and it is what Vortex first did. It is wrong, because the engine commits after every
@@ -189,7 +189,7 @@ export function Recovery() {
           emits some trades and order events a second time. They carry the same ids as the first time, and the ledger
           ignores ids it has already applied (lesson 4).
         </p>
-        <h3>The retention guard</h3>
+        <h2 className="h3">The retention guard</h2>
         <p>
           Replay only works if the log still has the records. Kafka deletes old records after a retention period by
           default. If the offset the engine must resume from has been deleted, Kafka would quietly start it at the
