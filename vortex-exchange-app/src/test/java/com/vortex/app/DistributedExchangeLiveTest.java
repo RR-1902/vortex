@@ -105,8 +105,8 @@ class DistributedExchangeLiveTest {
                 final long acct = acctBase + i;
                 ledger.deposit("e2e-dep-u-" + acct, acct, "USD", USD_DEPOSIT);
                 ledger.deposit("e2e-dep-b-" + acct, acct, "BTC", BTC_DEPOSIT);
-                redis.creditAvailable(acct, "USD", USD_DEPOSIT);
-                redis.creditAvailable(acct, "BTC", BTC_DEPOSIT);
+                assertTrue(redis.creditAvailableOnce("e2e-dep-u-" + acct, acct, "USD", USD_DEPOSIT));
+                assertTrue(redis.creditAvailableOnce("e2e-dep-b-" + acct, acct, "BTC", BTC_DEPOSIT));
             }
 
             final KafkaMatchingConsumerLoop engine = new KafkaMatchingConsumerLoop(BOOTSTRAP, "engine-" + suffix,

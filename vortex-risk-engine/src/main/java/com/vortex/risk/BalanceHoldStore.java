@@ -1,7 +1,9 @@
 package com.vortex.risk;
 
 /**
- * Port mirroring the atomic Redis Lua scripts ({@code reserve_balance.lua} / {@code release_balance.lua}).
+ * Port mirroring the atomic Redis Lua scripts ({@code reserve_balance.lua}, {@code release_balance.lua},
+ * {@code apply_trade.lua}, {@code credit_once.lua}). Every amount in a result is exact over the whole
+ * {@code long} range.
  */
 public interface BalanceHoldStore {
     enum ReserveStatus {
@@ -34,19 +36,14 @@ public interface BalanceHoldStore {
     record ReleaseResult(boolean released, long releasedAmount, long available, long locked) {
     }
 
-    /** {@code consumedAmount} below the requested amount means the hold was smaller than the trade needed. */
-    record ConsumeResult(boolean consumed, long consumedAmount, long available, long locked) {
-    }
-
     record Balance(long available, long locked) {
     }
 
-    void creditAvailable(long accountId, String asset, long amount);
-
     /**
-     * Credits {@code available} at most once per {@code eventId}; a repeat with the same id is a no-op.
-     * Returns {@code true} if this call credited. Used to mirror a ledger deposit after the ledger commit,
-     * where the same event can be delivered more than once.
+     * Credits {@code available} at most once per {@code eventId}, for ever: a repeat with the same id is a
+     * no-op however much later it arrives (the marker never expires). Returns {@code true} if this call
+     * credited. Used to mirror a ledger deposit after the ledger commit, where the same event can be delivered
+     * more than once. This is the only way to add funds: there is deliberately no credit without an event id.
      */
     boolean creditAvailableOnce(String eventId, long accountId, String asset, long amount);
 
@@ -59,20 +56,26 @@ public interface BalanceHoldStore {
      */
     ReserveResult reserve(long orderId, long accountId, String asset, long amount);
 
-    /** Releases up to {@code amount} of the order's hold back to available ({@code 0} = whatever remains). */
+    /**
+     * Releases up to {@code amount} of the order's hold back to available ({@code 0} = whatever remains; more
+     * than the hold has = exactly what it has).
+     */
     ReleaseResult release(long orderId, long amount);
 
     /**
-     * A trade spent part of the order's hold: the funds leave the account, so {@code locked} drops
-     * and {@code available} does not change. Leaves only the unspent remainder for a later release.
+     * Applies one executed trade, atomically and at most once: the buy order's hold shrinks by {@code notional}
+     * and the sell order's by {@code qty} (spent funds leave both accounts; a hold smaller than the trade is
+     * spent entirely, an order without a hold spends nothing), the seller is credited {@code notional} quote
+     * and the buyer {@code qty} base.
+     *
+     * <p>"At most once" rests on the engine's trade ids, not on a per-event marker: ids are
+     * {@code (symbolId << 40) | n}, strictly increasing per symbol and the same when the engine replays its
+     * log, and each symbol's trades must be passed in id order (they are, on the ordered event stream). The
+     * store keeps the highest id applied per symbol, permanently, and applies a trade only if its id is above
+     * it. Returns {@code false} for any trade at or below that mark: a redelivery, or a replay of any age.
+     *
+     * @param tradeId positive; {@code notional} and {@code qty} must be positive too
      */
-    ConsumeResult consume(long orderId, long amount);
-
-    /**
-     * Applies one executed trade, atomically and at most once per {@code eventId}: the buy order's hold shrinks
-     * by {@code notional} and the sell order's by {@code qty} (spent funds leave both accounts), the seller is
-     * credited {@code notional} quote and the buyer {@code qty} base. Returns {@code false} for a repeat event.
-     */
-    boolean applyTrade(String eventId, long buyOrderId, long sellOrderId, long buyerAccountId, long sellerAccountId,
-                       String quoteAsset, String baseAsset, long notional, long qty);
+    boolean applyTrade(int symbolId, long tradeId, long buyOrderId, long sellOrderId, long buyerAccountId,
+                       long sellerAccountId, String quoteAsset, String baseAsset, long notional, long qty);
 }

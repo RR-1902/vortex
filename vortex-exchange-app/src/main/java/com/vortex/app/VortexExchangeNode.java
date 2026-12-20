@@ -267,8 +267,8 @@ public final class VortexExchangeNode implements AutoCloseable {
          */
         private void mirrorTradeIntoRiskStore(final TradeEvent trade) {
             final long notional = Math.multiplyExact(trade.price, trade.quantity);
-            riskHoldStore.applyTrade("sym-" + trade.symbolId + "-trade-" + trade.tradeId, trade.buyOrderId,
-                    trade.sellOrderId, trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
+            riskHoldStore.applyTrade(trade.symbolId, trade.tradeId, trade.buyOrderId, trade.sellOrderId,
+                    trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
                     symbol.baseAsset(), notional, trade.quantity);
         }
 

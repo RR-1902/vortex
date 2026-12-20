@@ -24,30 +24,51 @@ class RedisBalanceHoldStoreLiveTest {
             System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379");
     /** Fresh accounts and order ids per run: far above anything the gateway's order sequence hands out. */
     private static final long RUN = 4_000_000_000_000_000L + System.currentTimeMillis() % 100_000_000_000L * 10_000L;
+    /**
+     * Symbol ids for the trades these tests apply: fresh per run, and below 2^23 so that
+     * {@code (symbolId << 40) | n} is a positive trade id, as the engine's are.
+     */
+    private static final int SYMBOL = 2_000_000 + (int) (System.currentTimeMillis() % 2_000_000L);
+    private static TestFunds funds;
+    private static final List<String> creditEvents = new ArrayList<>();
 
     @BeforeAll
     static void connect() {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
         store = new RedisBalanceHoldStore(REDIS_URL);
+        funds = new TestFunds(store, SYMBOL, RUN + 9_999L);
     }
 
     @AfterAll
     static void close() {
         if (store != null) {
             store.close();
+            // The deposit markers and trade high-water marks this run created are permanent by design: remove
+            // exactly those (and nothing else) so repeated test runs do not grow the shared Redis for ever.
+            creditEvents.addAll(funds.creditEvents());
+            final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+            try (var connection = client.connect()) {
+                for (final String event : creditEvents) {
+                    connection.sync().del("credited:" + event);
+                }
+                connection.sync().hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(SYMBOL),
+                        String.valueOf(SYMBOL + 1), String.valueOf(SYMBOL + 2));
+            } finally {
+                client.shutdown();
+            }
         }
     }
 
     @Test
     void holdIsReservedConsumedByTradeAndRemainderReleased() {
         final long acct = RUN + 1, order = RUN + 1;
-        store.creditAvailable(acct, "USD", 1_000L);
+        funds.fund(acct, "USD", 1_000L);
 
         assertEquals(ReserveStatus.RESERVED, store.reserve(order, acct, "USD", 1_000L).status());
         assertEquals(ReserveStatus.DUPLICATE_IDEMPOTENT, store.reserve(order, acct, "USD", 1_000L).status());
         assertEquals(new BalanceHoldStore.Balance(0L, 1_000L), store.getBalance(acct, "USD"));
 
-        assertEquals(400L, store.consume(order, 400L).consumedAmount()); // a trade spent 400
+        funds.spend(order, acct, "USD", 400L); // a trade spent 400
         assertEquals(new BalanceHoldStore.Balance(0L, 600L), store.getBalance(acct, "USD"));
 
         assertEquals(600L, store.release(order, 0L).releasedAmount());    // cancel: rest comes back
@@ -57,27 +78,33 @@ class RedisBalanceHoldStoreLiveTest {
 
     @Test
     void reusingAnIdWithADifferentAmountAccountOrAssetIsAConflict() {
-        ReserveSemanticsChecks.reusingAnIdWithADifferentAmountAccountOrAssetIsAConflict(store, RUN + 1_000L);
+        ReserveSemanticsChecks.reusingAnIdWithADifferentAmountAccountOrAssetIsAConflict(store, funds, RUN + 1_000L);
     }
 
     @Test
     void aPartlySpentHoldIsStillRecognisedByItsOriginalAmount() {
-        ReserveSemanticsChecks.aPartlySpentHoldIsStillRecognisedByItsOriginalAmount(store, RUN + 2_000L);
+        ReserveSemanticsChecks.aPartlySpentHoldIsStillRecognisedByItsOriginalAmount(store, funds, RUN + 2_000L);
     }
 
     @Test
     void aFinishedOrdersIdIsNeverReservedAgain() {
-        ReserveSemanticsChecks.aFinishedOrdersIdIsNeverReservedAgain(store, RUN + 3_000L);
+        ReserveSemanticsChecks.aFinishedOrdersIdIsNeverReservedAgain(store, funds, RUN + 3_000L);
     }
 
     @Test
     void anInsufficientFundsDecisionIsStickyForThatId() {
-        ReserveSemanticsChecks.anInsufficientFundsDecisionIsStickyForThatId(store, RUN + 4_000L);
+        ReserveSemanticsChecks.anInsufficientFundsDecisionIsStickyForThatId(store, funds, RUN + 4_000L);
     }
 
     @Test
     void creditAvailableOnceCreditsOncePerEventId() {
-        ReserveSemanticsChecks.creditAvailableOnceCreditsOncePerEventId(store, RUN + 5_000L);
+        creditEvents.addAll(ReserveSemanticsChecks.creditAvailableOnceCreditsOncePerEventId(store, RUN + 5_000L));
+    }
+
+    @Test
+    void aTradeIsAppliedOncePerSymbolInTradeIdOrder() {
+        ReserveSemanticsChecks.aTradeIsAppliedOncePerSymbolInTradeIdOrder(store, funds, RUN + 8_000L,
+                SYMBOL + 1, SYMBOL + 2);
     }
 
     @Test
@@ -86,14 +113,16 @@ class RedisBalanceHoldStoreLiveTest {
         // harmless duplicate; compared as strings it is the conflict it really is.
         final long acct = RUN + 6_001L, order = RUN + 6_001L;
         final long amount = (1L << 53) + 1L;
-        store.creditAvailable(acct, "USD", amount);
+        funds.fund(acct, "USD", amount);
         assertEquals(ReserveStatus.RESERVED, store.reserve(order, acct, "USD", amount).status());
         assertEquals(ReserveStatus.ORDER_ID_CONFLICT, store.reserve(order, acct, "USD", amount - 1L).status());
         assertEquals(ReserveStatus.DUPLICATE_IDEMPOTENT, store.reserve(order, acct, "USD", amount).status());
-        // Stored money is exact at this size (HINCRBY with string amounts, read back with HGETALL). The amounts
-        // the scripts *return* are not: they pass through a Lua double, so they are only exact below 2^53.
+        // Stored money is exact at this size, and so is every amount a script returns (they are strings).
         assertEquals(new BalanceHoldStore.Balance(0L, amount), store.getBalance(acct, "USD"));
-        assertTrue(store.release(order, 0L).released());
+        final var released = store.release(order, 0L);
+        assertTrue(released.released());
+        assertEquals(amount, released.releasedAmount());
+        assertEquals(amount, released.available());
         assertEquals(new BalanceHoldStore.Balance(amount, 0L), store.getBalance(acct, "USD"));
     }
 
@@ -103,7 +132,7 @@ class RedisBalanceHoldStoreLiveTest {
         // sides of that boundary, which is why the gateway's intent TTL must stay below the tombstone TTL.
         final long acct = RUN + 7_001L, order = RUN + 7_001L;
         try (RedisBalanceHoldStore shortLived = new RedisBalanceHoldStore(REDIS_URL, java.time.Duration.ofSeconds(2))) {
-            shortLived.creditAvailable(acct, "USD", 100L);
+            funds.fund(acct, "USD", 100L);
             assertEquals(ReserveStatus.RESERVED, shortLived.reserve(order, acct, "USD", 100L).status());
             assertEquals(100L, shortLived.release(order, 0L).releasedAmount());
             assertEquals(ReserveStatus.ALREADY_PROCESSED, shortLived.reserve(order, acct, "USD", 100L).status());
@@ -119,22 +148,22 @@ class RedisBalanceHoldStoreLiveTest {
         // 1 BTC at $50,000.00 in cents x satoshis is ~5e14 units: past where Lua's tostring() switches to
         // scientific notation and drops digits.
         final long acct = RUN + 3, order = RUN + 3;
-        final long funds = 987_654_321_987_654L;
+        final long deposit = 987_654_321_987_654L;
         final long hold = 123_456_789_012_345L;
-        store.creditAvailable(acct, "USD", funds);
+        funds.fund(acct, "USD", deposit);
         assertEquals(ReserveStatus.RESERVED, store.reserve(order, acct, "USD", hold).status());
-        assertEquals(new BalanceHoldStore.Balance(funds - hold, hold), store.getBalance(acct, "USD"));
-        assertEquals(1L, store.consume(order, 1L).consumedAmount());
+        assertEquals(new BalanceHoldStore.Balance(deposit - hold, hold), store.getBalance(acct, "USD"));
+        funds.spend(order, acct, "USD", 1L);
         assertEquals(hold - 1L, store.release(order, 0L).releasedAmount());
-        assertEquals(new BalanceHoldStore.Balance(funds - 1L, 0L), store.getBalance(acct, "USD"));
+        assertEquals(new BalanceHoldStore.Balance(deposit - 1L, 0L), store.getBalance(acct, "USD"));
     }
 
     @Test
     void concurrentReservesNeverSpendMoreThanTheAccountHas() throws Exception {
         final long acct = RUN + 2;
         final int threads = 32, attemptsPerThread = 500, holdAmount = 7;
-        final long funds = 10_000L; // enough for 1,428 holds of 7; 16,000 attempts race for them
-        store.creditAvailable(acct, "USD", funds);
+        final long deposit = 10_000L; // enough for 1,428 holds of 7; 16,000 attempts race for them
+        funds.fund(acct, "USD", deposit);
 
         final ExecutorService pool = Executors.newFixedThreadPool(threads);
         final List<Future<Integer>> results = new ArrayList<>();
@@ -163,9 +192,9 @@ class RedisBalanceHoldStoreLiveTest {
                     + "%d reserved, %d rejected%n", total, threads, secs, total / secs, reserved, total - reserved);
 
             final var bal = store.getBalance(acct, "USD");
-            assertEquals(funds / holdAmount, reserved, "exactly floor(funds / hold) reservations may win");
+            assertEquals(deposit / holdAmount, reserved, "exactly floor(funds / hold) reservations may win");
             assertEquals(reserved * (long) holdAmount, bal.locked());
-            assertEquals(funds, bal.available() + bal.locked(), "no money created or destroyed");
+            assertEquals(deposit, bal.available() + bal.locked(), "no money created or destroyed");
             assertTrue(bal.available() >= 0 && bal.available() < holdAmount);
         } finally {
             pool.shutdownNow();

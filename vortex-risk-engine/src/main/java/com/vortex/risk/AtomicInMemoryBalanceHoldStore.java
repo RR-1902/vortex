@@ -4,7 +4,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Thread-safe, exact semantic mirror of the Redis Lua scripts ({@code reserve_balance.lua},
- * {@code release_balance.lua}, {@code consume_balance.lua}, {@code apply_trade.lua}, {@code credit_once.lua}).
+ * {@code release_balance.lua}, {@code apply_trade.lua}, {@code credit_once.lua}).
  * One lock serialises every operation, so concurrent order bursts cannot double-spend.
  */
 public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
@@ -22,7 +22,8 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     private final Object lock = new Object();
     private final ConcurrentHashMap<AccountAsset, Balance> balances = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, HoldRecord> holds = new ConcurrentHashMap<>();
-    private final java.util.Set<String> appliedTrades = ConcurrentHashMap.newKeySet();
+    /** Highest trade id applied per symbol id: the mirror of the Redis {@code risk:last-trade} hash. */
+    private final ConcurrentHashMap<Integer, Long> lastTradeBySymbol = new ConcurrentHashMap<>();
     private final java.util.Set<String> creditedEvents = ConcurrentHashMap.newKeySet();
     /**
      * Mirror of the Redis {@code ordseen:<orderId>} tombstones. Never pruned, so it grows by one entry per order
@@ -31,16 +32,11 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
      */
     private final ConcurrentHashMap<Long, Seen> seenOrders = new ConcurrentHashMap<>();
 
-    @Override
-    public void creditAvailable(final long accountId, final String asset, final long amount) {
-        if (amount <= 0L) {
-            throw new IllegalArgumentException("credit amount must be positive: " + amount);
-        }
-        synchronized (lock) {
-            final AccountAsset key = new AccountAsset(accountId, asset);
-            final Balance cur = balances.getOrDefault(key, new Balance(0L, 0L));
-            balances.put(key, new Balance(Math.addExact(cur.available(), amount), cur.locked()));
-        }
+    /** Caller holds {@link #lock}. */
+    private void credit(final long accountId, final String asset, final long amount) {
+        final AccountAsset key = new AccountAsset(accountId, asset);
+        final Balance cur = balances.getOrDefault(key, new Balance(0L, 0L));
+        balances.put(key, new Balance(Math.addExact(cur.available(), amount), cur.locked()));
     }
 
     @Override
@@ -53,7 +49,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             if (!creditedEvents.add(eventId)) {
                 return false;
             }
-            creditAvailable(accountId, asset, amount);
+            credit(accountId, asset, amount);
             return true;
         }
     }
@@ -101,45 +97,46 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
         }
     }
 
-    @Override
-    public ConsumeResult consume(final long orderId, final long amount) {
-        if (amount <= 0L) {
-            return new ConsumeResult(false, 0L, 0L, 0L);
+    /**
+     * A trade spent part of the order's hold: the funds leave the account, so {@code locked} drops and
+     * {@code available} does not change. Takes at most what the hold has. Caller holds {@link #lock}.
+     */
+    private void spend(final long orderId, final long amount) {
+        final HoldRecord hold = holds.get(orderId);
+        if (hold == null) {
+            return;
         }
-        synchronized (lock) {
-            final HoldRecord hold = holds.get(orderId);
-            if (hold == null) {
-                return new ConsumeResult(false, 0L, 0L, 0L);
-            }
-            final long toConsume = Math.min(amount, hold.amount());
-            final Balance cur = balances.getOrDefault(hold.key(), new Balance(0L, 0L));
-            if (cur.locked() < toConsume) {
-                throw new IllegalStateException("Locked balance invariant violated for " + hold.key());
-            }
-            final Balance updated = new Balance(cur.available(), cur.locked() - toConsume);
-            balances.put(hold.key(), updated);
-            final long rem = hold.amount() - toConsume;
-            if (rem == 0L) {
-                holds.remove(orderId);
-            } else {
-                holds.put(orderId, new HoldRecord(hold.key(), rem, hold.original()));
-            }
-            return new ConsumeResult(true, toConsume, updated.available(), updated.locked());
+        final long toSpend = Math.min(amount, hold.amount());
+        final Balance cur = balances.getOrDefault(hold.key(), new Balance(0L, 0L));
+        if (cur.locked() < toSpend) {
+            throw new IllegalStateException("Locked balance invariant violated for " + hold.key());
+        }
+        balances.put(hold.key(), new Balance(cur.available(), cur.locked() - toSpend));
+        final long rem = hold.amount() - toSpend;
+        if (rem == 0L) {
+            holds.remove(orderId);
+        } else {
+            holds.put(orderId, new HoldRecord(hold.key(), rem, hold.original()));
         }
     }
 
     @Override
-    public boolean applyTrade(final String eventId, final long buyOrderId, final long sellOrderId,
+    public boolean applyTrade(final int symbolId, final long tradeId, final long buyOrderId, final long sellOrderId,
                               final long buyerAccountId, final long sellerAccountId, final String quoteAsset,
                               final String baseAsset, final long notional, final long qty) {
+        if (tradeId <= 0L || notional <= 0L || qty <= 0L) {
+            throw new IllegalArgumentException("trade id, notional and quantity must be positive");
+        }
         synchronized (lock) {
-            if (!appliedTrades.add(eventId)) {
+            final Long last = lastTradeBySymbol.get(symbolId);
+            if (last != null && tradeId <= last) {
                 return false;
             }
-            consume(buyOrderId, notional);
-            consume(sellOrderId, qty);
-            creditAvailable(sellerAccountId, quoteAsset, notional);
-            creditAvailable(buyerAccountId, baseAsset, qty);
+            credit(sellerAccountId, quoteAsset, notional);
+            credit(buyerAccountId, baseAsset, qty);
+            spend(buyOrderId, notional);
+            spend(sellOrderId, qty);
+            lastTradeBySymbol.put(symbolId, tradeId);
             return true;
         }
     }
