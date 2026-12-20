@@ -3,6 +3,7 @@ package com.vortex.matching.book;
 import com.vortex.matching.model.BookDiffEvent;
 import com.vortex.matching.model.CommandType;
 import com.vortex.matching.model.OrderBookSnapshot;
+import com.vortex.matching.model.OrderBookSnapshot.ReplayWindowState;
 import com.vortex.matching.model.OrderBookSnapshot.RestingOrderSnapshot;
 import com.vortex.matching.model.OrderCommand;
 import com.vortex.matching.model.OrderEvent;
@@ -45,6 +46,8 @@ public final class OrderBook {
     private final PrimitivePriceLadder bids;
     private final PrimitivePriceLadder asks;
     private final Long2ObjectHashMap<OrderNode> orderIndex;
+    /** Which order ids were already consumed, including orders that have since filled or been cancelled. */
+    private final OrderIdReplayWindow replayWindow;
 
     private final OrderNodePool orderNodePool;
     private final PriceLevelPool priceLevelPool;
@@ -72,6 +75,19 @@ public final class OrderBook {
             final OrderBookEventListener listener,
             final int orderCapacity,
             final int priceLevelCapacity) {
+        this(symbolId, listener, orderCapacity, priceLevelCapacity, OrderIdReplayWindow.DEFAULT_WINDOW_SIZE);
+    }
+
+    /**
+     * @param replayWindowSize how many of the most recent order ids the book remembers exactly (a power of two);
+     *                         an id that far or further behind the newest is rejected as {@code STALE_ORDER_ID}
+     */
+    public OrderBook(
+            final int symbolId,
+            final OrderBookEventListener listener,
+            final int orderCapacity,
+            final int priceLevelCapacity,
+            final int replayWindowSize) {
         if (listener == null) {
             throw new IllegalArgumentException("listener must not be null");
         }
@@ -86,6 +102,7 @@ public final class OrderBook {
         // Pre-size with load factor headroom so steady-state inserts never trigger a rehash allocation.
         final int indexCapacity = Math.max(16, (int) Math.ceil(orderCapacity / 0.60));
         this.orderIndex = new Long2ObjectHashMap<>(indexCapacity, 0.65f);
+        this.replayWindow = new OrderIdReplayWindow(replayWindowSize);
     }
 
     public void process(final OrderCommand cmd, final long sequence) {
@@ -158,6 +175,21 @@ public final class OrderBook {
                     price, qty, 0L, 0L, ts, sequence);
             return;
         }
+        // The check above only sees orders still resting. The window also remembers ids whose order already
+        // filled or was cancelled, so a re-sent command cannot execute a second time (ADR 0011). Keep the
+        // order of these checks: a copy of a resting order must stay DUPLICATE_ORDER_ID, which does not end
+        // the original's funds hold; STALE_ORDER_ID does end a hold, and is only reached when nothing rests.
+        final OrderIdReplayWindow.Verdict verdict = replayWindow.check(orderId);
+        if (verdict != OrderIdReplayWindow.Verdict.FRESH) {
+            emitOrderEvent(orderId, accountId, side, OrderStatus.REJECTED,
+                    verdict == OrderIdReplayWindow.Verdict.DUPLICATE
+                            ? RejectReason.DUPLICATE_ORDER_ID
+                            : RejectReason.STALE_ORDER_ID,
+                    price, qty, 0L, 0L, ts, sequence);
+            return;
+        }
+        // From here the id is consumed, whatever happens to the order next (FOK reject, no liquidity, fill, rest).
+        replayWindow.record(orderId);
 
         // Pre-check Fill-Or-Kill before mutating the book so failed FOK leaves zero trace.
         if (tif == TimeInForce.FOK && !canFillCompletely(side, orderType, price, qty, accountId, stpMode)) {
@@ -609,7 +641,16 @@ public final class OrderBook {
     public OrderBookSnapshot snapshot() {
         final List<RestingOrderSnapshot> bidSnapshots = collectSideSnapshot(bids);
         final List<RestingOrderSnapshot> askSnapshots = collectSideSnapshot(asks);
-        return new OrderBookSnapshot(symbolId, lastProcessedSequence.getAcquire(), nextTradeId - 1L, bidSnapshots, askSnapshots);
+        final ReplayWindowState window = replayWindow.maxSeen() == 0L
+                ? ReplayWindowState.EMPTY
+                : new ReplayWindowState(replayWindow.maxSeen(), replayWindow.copyWords());
+        return new OrderBookSnapshot(symbolId, lastProcessedSequence.getAcquire(), nextTradeId - 1L,
+                bidSnapshots, askSnapshots, window);
+    }
+
+    /** Highest order id this book has consumed (0 if none); survives snapshot + restore. */
+    public long maxOrderIdSeen() {
+        return replayWindow.maxSeen();
     }
 
     /**
@@ -634,6 +675,22 @@ public final class OrderBook {
                     o.originalQty(), o.remainingQty(), o.timestampNanos(), snapshot.lastSequence())) {
                 throw new IllegalStateException("Pool exhausted restoring ask order " + o.orderId());
             }
+        }
+        final ReplayWindowState window = snapshot.replayWindow();
+        if (!window.isEmpty()) {
+            replayWindow.restore(window.maxSeen(), window.words());
+        } else {
+            // A snapshot written before the window existed (file format 1). The ids of orders that finished
+            // before it are unknown, but the resting ones are known: remember those, so each is still
+            // refused as a duplicate after it later fills or is cancelled.
+            recordRestingIds(snapshot.bids());
+            recordRestingIds(snapshot.asks());
+        }
+    }
+
+    private void recordRestingIds(final List<RestingOrderSnapshot> orders) {
+        for (int i = 0; i < orders.size(); i++) {
+            replayWindow.record(orders.get(i).orderId());
         }
     }
 
@@ -672,6 +729,7 @@ public final class OrderBook {
         bids.clear();
         asks.clear();
         orderIndex.clear();
+        replayWindow.reset();
         nextTradeId = tradeIdBase + 1L;
         lastProcessedSequence.setRelease(-1L);
     }
