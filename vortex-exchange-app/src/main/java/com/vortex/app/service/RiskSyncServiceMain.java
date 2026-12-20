@@ -70,7 +70,7 @@ public final class RiskSyncServiceMain {
                                     consumer.failure() == null ? 0 : 1)
                             .render()).start()) {
                 lifecycle.onShutdown("risk-sync", Duration.ofSeconds(20), consumer::stop);
-                LOG.log(Level.INFO, "risk sync service started: group {0}, ops on port {1}", group, ops.port());
+                LOG.log(Level.INFO, "risk sync service started: group {0}, ops on port {1}", group, String.valueOf(ops.port()));
                 consumer.run();
             } finally {
                 if (consumer.failure() != null) {

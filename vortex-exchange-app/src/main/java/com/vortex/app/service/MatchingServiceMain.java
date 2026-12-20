@@ -138,7 +138,8 @@ public final class MatchingServiceMain {
                     });
                 }
                 LOG.log(Level.INFO, "matching service started: symbols {0}, snapshots in {1} every {2} commands, "
-                        + "ops on port {3}", catalog.asNameMap().keySet(), snapshotDir, snapshotInterval, ops.port());
+                        + "ops on port {3}", catalog.asNameMap().keySet(), snapshotDir, String.valueOf(snapshotInterval),
+                        String.valueOf(ops.port()));
 
                 firstExit.await();
                 // One loop is gone (stop requested, or it failed): stop the rest. A cleanly stopped loop saves a
