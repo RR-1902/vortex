@@ -12,6 +12,7 @@ import com.vortex.gateway.RedisPerimeterClient;
 import com.vortex.gateway.RedisRateLimiter;
 import com.vortex.marketdata.L2OrderBookView;
 import com.vortex.marketdata.MarketDataKafkaConsumer;
+import com.vortex.matching.book.OrderIdReplayWindow;
 import com.vortex.matching.eventsource.KafkaEventPublisher;
 import com.vortex.matching.eventsource.KafkaMatchingConsumerLoop;
 import com.vortex.matching.model.OrderBookSnapshot;
@@ -142,8 +143,13 @@ class DistributedExchangeLiveTest {
                             loggedNewOrders.add(cmd);
                         }
                     }, Duration.ofMinutes(5));
+            // Order ids advance with the clock (8 per millisecond), so the engine's replay window is also a span
+            // of wall time; the sweeper must be able to re-publish an abandoned order well inside it.
+            final Duration staleAfter = Duration.ofSeconds(30), sweepPeriod = Duration.ofSeconds(1);
+            RedisOrderIdAllocator.requireRecoveryWithinReplayWindow(staleAfter, sweepPeriod,
+                    OrderIdReplayWindow.DEFAULT_WINDOW_SIZE);
             final PendingIntentRecovery intentRecovery = new PendingIntentRecovery(gateway, perimeter,
-                    Duration.ofSeconds(30), 100, Duration.ofSeconds(1));
+                    staleAfter, 100, sweepPeriod);
             intentRecovery.start();
             final Map<Long, String> tokens = new HashMap<>();
             for (int i = 0; i < ACCOUNTS; i++) {
@@ -281,6 +287,24 @@ class DistributedExchangeLiveTest {
                     lat[lat.length / 2] / 1e6, lat[(int) (lat.length * 0.99)] / 1e6,
                     settlement.appliedCount(), marketData.diffCount());
             assertTrue(trades > 0, "the flow must produce trades");
+        } finally {
+            removePermanentRedisMarkersOfThisRun(acctBase);
+        }
+    }
+
+    /**
+     * Deposit markers and the per-symbol trade mark are permanent by design. This run's accounts and symbol id
+     * are never used again, so its markers are removed (exactly those) rather than left in the shared Redis.
+     */
+    private static void removePermanentRedisMarkersOfThisRun(final long acctBase) {
+        final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+        try (var connection = client.connect()) {
+            for (int i = 0; i < ACCOUNTS; i++) {
+                connection.sync().del("credited:e2e-dep-u-" + (acctBase + i), "credited:e2e-dep-b-" + (acctBase + i));
+            }
+            connection.sync().hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(BTC_USD.symbolId()));
+        } finally {
+            client.shutdown();
         }
     }
 

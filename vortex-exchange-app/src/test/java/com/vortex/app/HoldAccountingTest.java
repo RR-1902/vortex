@@ -143,8 +143,10 @@ class HoldAccountingTest {
             node.awaitDrained();
             assertBalance(node, BUYER, "USD", 500L, 500L); // the order is in fact resting
 
-            // newOrder() stamps a fresh submit time, as a real client retry would; this one even changes the size.
-            final long id = submit(node, BUYER, "k1", newOrder(BUYER, "BUY", 100L, 9L));
+            // newOrder() stamps a fresh submit time, as a real client retry would. (The same key with a different
+            // order, say another size, would be refused: 422 IDEMPOTENCY_KEY_REUSED.)
+            assertEquals(422, submitRaw(node, BUYER, "k1", newOrder(BUYER, "BUY", 100L, 9L)).statusCode());
+            final long id = submit(node, BUYER, "k1", newOrder(BUYER, "BUY", 100L, 5L));
 
             assertEquals(2, logged.size());
             assertEquals(id, logged.get(0).orderId());
