@@ -2,6 +2,7 @@ package com.vortex.settlement;
 
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
+import com.vortex.settlement.DoubleEntryLedgerService.InsufficientFundsException;
 import com.vortex.settlement.DoubleEntryLedgerService.SettlementResult;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -21,6 +22,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -163,33 +165,163 @@ class PostgresSettlementLiveTest {
         assertBalance(acct, "BTC", 10, 0);
     }
 
+    /** The explicit check must fire before the CHECK constraint does, and leave the event unapplied for a retry. */
+    @Test
+    void tradeWithoutEnoughLockedFundsChangesNothingAndCanBeRetried() throws SQLException {
+        final long buyer = RUN + 11, seller = RUN + 12;
+        final TradeExecutedMessage trade = trade(RUN + 11, buyer, seller, 100L, 5L);
+        repo.deposit("short-dep-u-" + buyer, buyer, "USD", 1_000L);
+        repo.deposit("short-dep-b-" + seller, seller, "BTC", 5L);
+        repo.placeHold("short-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 400L); // 100 short of 500
+        repo.placeHold("short-hold-s-" + seller, trade.sellOrderId(), seller, "BTC", 5L);
+
+        assertThrows(InsufficientFundsException.class, () -> repo.settleTrade(trade, BTC_USD));
+        assertBalance(buyer, "USD", 600, 400);
+        assertBalance(seller, "BTC", 0, 5);
+        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
+        assertEquals(400L, remainingHold(trade.buyOrderId()));
+
+        // the event was not marked processed, so once the funds are there the same event settles
+        repo.lockFunds("short-lock-b-" + buyer, buyer, "USD", 100L);
+        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
+        assertBalance(buyer, "USD", 500, 0);
+        assertBalance(buyer, "BTC", 5, 0);
+        assertBalance(seller, "USD", 500, 0);
+        assertBalance(seller, "BTC", 0, 0);
+        assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
+    }
+
+    /** A second event claiming an already-settled trade id is an upstream bug: it must fail, not settle twice. */
+    @Test
+    void differentEventReusingASettledTradeIdFailsAndChangesNothing() throws SQLException {
+        final long buyer = RUN + 21, seller = RUN + 22;
+        final TradeExecutedMessage trade = trade(RUN + 21, buyer, seller, 100L, 1L);
+        repo.deposit("reuse-dep-u-" + buyer, buyer, "USD", 200L);
+        repo.deposit("reuse-dep-b-" + seller, seller, "BTC", 2L);
+        repo.lockFunds("reuse-lock-u-" + buyer, buyer, "USD", 200L);
+        repo.lockFunds("reuse-lock-b-" + seller, seller, "BTC", 2L);
+        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
+
+        final TradeExecutedMessage sameTradeIdNewEvent = new TradeExecutedMessage("live-trade-reuse-" + trade.tradeId(),
+                trade.tradeId(), trade.symbolId(), trade.buyOrderId(), trade.sellOrderId(), buyer, seller,
+                trade.makerOrderId(), trade.takerOrderId(), 100L, 1L, "BUY", System.nanoTime(), trade.sequence());
+        final SQLException e = assertThrows(SQLException.class, () -> repo.settleTrade(sameTradeIdNewEvent, BTC_USD));
+        assertEquals("23505", e.getSQLState(), "unique violation on trades.trade_id");
+        assertBalance(buyer, "USD", 0, 100);
+        assertBalance(seller, "BTC", 0, 1);
+        assertEquals(4L, tradeLedgerRows(trade.tradeId()));
+        assertEquals(0L, queryLong("SELECT COUNT(*) FROM processed_events WHERE event_id = '"
+                + sameTradeIdNewEvent.eventId() + "'"), "the failed event must not be marked processed");
+    }
+
+    @Test
+    void depositRejectsNonPositiveAmounts() {
+        assertThrows(IllegalArgumentException.class, () -> repo.deposit("neg-" + RUN, RUN + 31, "USD", -5L));
+        assertThrows(IllegalArgumentException.class, () -> repo.deposit("zero-" + RUN, RUN + 31, "USD", 0L));
+    }
+
+    /**
+     * Diagnostic for "should a poll batch share one connection?": the cost of borrowing a pooled connection
+     * and returning it, with no statement in between.
+     */
+    @Test
+    void pooledConnectionBorrowCost() throws SQLException {
+        final int n = 20_000;
+        final long start = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            try (Connection c = ds.getConnection()) {
+                c.setAutoCommit(false);
+            }
+        }
+        System.out.printf("[LIVE postgres, pooled] borrow + return of a pooled connection: %.2f us each (%d cycles)%n",
+                (System.nanoTime() - start) / 1e3 / n, n);
+
+        final int queries = 3_000;
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement("SELECT 1")) {
+            final long t0 = System.nanoTime();
+            for (int i = 0; i < queries; i++) {
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                }
+            }
+            System.out.printf("[LIVE postgres, pooled] one round trip (SELECT 1): %.2f ms each (%d queries)%n",
+                    (System.nanoTime() - t0) / 1e6 / queries, queries);
+        }
+    }
+
     /**
      * What the settlement consumer does for one matched pair of orders, on one thread: two holds, one trade,
      * two releases (the buy was held at 110 and filled at 100, so its release moves funds; the sell's is empty).
+     * Once with a disk flush per event, as every caller got before ADR 0014, and once the way the consumer now
+     * runs: deferred commits and one flush per 500 events (a full poll batch).
      */
     @Test
     void singleThreadedOrderLifecycleThroughput() throws SQLException {
-        final long buyer = RUN + 70_001, seller = RUN + 70_002;
-        final int pairs = 400;
+        runOrderLifecycle(repo, "flush per event", 1, RUN + 70_001, RUN + 400_000L, 400);
+        runOrderLifecycle(repo.deferringDurability(), "flush per 500 events", 500, RUN + 70_011, RUN + 410_000L, 2_000);
+    }
+
+    private void runOrderLifecycle(final PostgresSettlementRepository ledger, final String label, final int flushEvery,
+                                   final long buyer, final long tradeIdBase, final int pairs) throws SQLException {
+        final long seller = buyer + 1;
         repo.deposit("lc-dep-u-" + buyer, buyer, "USD", 1_000_000L);
         repo.deposit("lc-dep-b-" + seller, seller, "BTC", 1_000_000L);
         final long start = System.nanoTime();
         for (int i = 0; i < pairs; i++) {
-            final TradeExecutedMessage t = trade(RUN + 400_000L + i, buyer, seller, 100L, 1L);
-            assertTrue(repo.placeHold("lc-hb-" + t.tradeId(), t.buyOrderId(), buyer, "USD", 110L));
-            assertTrue(repo.placeHold("lc-hs-" + t.tradeId(), t.sellOrderId(), seller, "BTC", 1L));
-            assertEquals(SettlementResult.SETTLED, repo.settleTrade(t, BTC_USD));
-            assertEquals(10L, repo.releaseRemaining("lc-rb-" + t.tradeId(), t.buyOrderId()));
-            assertEquals(0L, repo.releaseRemaining("lc-rs-" + t.tradeId(), t.sellOrderId()));
+            final TradeExecutedMessage t = trade(tradeIdBase + i, buyer, seller, 100L, 1L);
+            assertTrue(ledger.placeHold("lc-hb-" + t.tradeId(), t.buyOrderId(), buyer, "USD", 110L));
+            assertTrue(ledger.placeHold("lc-hs-" + t.tradeId(), t.sellOrderId(), seller, "BTC", 1L));
+            assertEquals(SettlementResult.SETTLED, ledger.settleTrade(t, BTC_USD));
+            assertEquals(10L, ledger.releaseRemaining("lc-rb-" + t.tradeId(), t.buyOrderId()));
+            assertEquals(0L, ledger.releaseRemaining("lc-rs-" + t.tradeId(), t.sellOrderId()));
+            if ((i + 1) * 5 % flushEvery == 0) {
+                ledger.flush();
+            }
         }
+        ledger.flush();
         final double secs = (System.nanoTime() - start) / 1e9;
-        System.out.printf("[LIVE postgres, pooled] order lifecycle, 1 thread: %d order pairs (%d ledger events) in "
-                        + "%.2fs = %.0f events/s, %.0f orders/s%n",
-                pairs, pairs * 5, secs, pairs * 5 / secs, pairs * 2 / secs);
+        System.out.printf("[LIVE postgres, pooled] order lifecycle, 1 thread, %s: %d order pairs (%d ledger events) "
+                        + "in %.2fs = %.0f events/s, %.0f orders/s%n",
+                label, pairs, pairs * 5, secs, pairs * 5 / secs, pairs * 2 / secs);
         assertBalance(buyer, "USD", 1_000_000L - 100L * pairs, 0);
         assertBalance(buyer, "BTC", pairs, 0);
         assertBalance(seller, "USD", 100L * pairs, 0);
         assertBalance(seller, "BTC", 1_000_000L - pairs, 0);
+        assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
+    }
+
+    /**
+     * Deferred commits behave like normal ones (idempotent, visible at once), and {@code flush()} puts them on
+     * disk: afterwards PostgreSQL's flushed WAL position is at or past where the WAL ended after the last one.
+     */
+    @Test
+    void deferredCommitsAreIdempotentVisibleAndOnDiskAfterFlush() throws SQLException {
+        final PostgresSettlementRepository deferred = repo.deferringDurability();
+        final long buyer = RUN + 41, seller = RUN + 42;
+        final TradeExecutedMessage trade = trade(RUN + 41, buyer, seller, 100L, 2L);
+        repo.deposit("def-dep-u-" + buyer, buyer, "USD", 500L);
+        repo.deposit("def-dep-b-" + seller, seller, "BTC", 2L);
+
+        assertTrue(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L));
+        assertFalse(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L), "redelivery");
+        assertTrue(deferred.placeHold("def-hold-s-" + seller, trade.sellOrderId(), seller, "BTC", 2L));
+        assertEquals(SettlementResult.SETTLED, deferred.settleTrade(trade, BTC_USD));
+        assertEquals(SettlementResult.DUPLICATE_IGNORED, deferred.settleTrade(trade, BTC_USD), "redelivery");
+        assertEquals(20L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()));
+        assertEquals(0L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()), "redelivery");
+        assertEquals(0L, deferred.releaseRemaining("def-rel-s-" + seller, trade.sellOrderId()));
+        final String walEndAfterLastCommit = queryString("SELECT pg_current_wal_insert_lsn()::text");
+
+        // visible to other connections before the flush
+        assertBalance(buyer, "USD", 300, 0);
+        assertBalance(buyer, "BTC", 2, 0);
+        assertBalance(seller, "USD", 200, 0);
+        assertBalance(seller, "BTC", 0, 0);
+
+        deferred.flush();
+        assertEquals("true", queryString("SELECT (pg_current_wal_flush_lsn() >= '" + walEndAfterLastCommit
+                + "'::pg_lsn)::text"), "WAL must be flushed past the deferred commits");
+        assertEquals("on", queryString("SHOW synchronous_commit"), "SET LOCAL must not leak into the pool");
         assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
     }
 
@@ -277,6 +409,15 @@ class PostgresSettlementLiveTest {
 
     private static long tradeLedgerRows(final long tradeId) throws SQLException {
         return queryLong("SELECT COUNT(*) FROM ledger_entries WHERE trade_id = " + tradeId);
+    }
+
+    private static String queryString(final String sql) throws SQLException {
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            assertTrue(rs.next(), "no row for: " + sql);
+            return rs.getString(1);
+        }
     }
 
     private static long queryLong(final String sql) throws SQLException {
