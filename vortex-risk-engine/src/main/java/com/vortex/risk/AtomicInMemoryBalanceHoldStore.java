@@ -32,6 +32,14 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
      */
     private final ConcurrentHashMap<Long, Seen> seenOrders = new ConcurrentHashMap<>();
 
+    /** Mirror of the scripts' limit check: would {@code amount} take available + locked above the limit? */
+    private boolean exceedsLimit(final long accountId, final String asset, final long amount) {
+        final Balance cur = balances.getOrDefault(new AccountAsset(accountId, asset), new Balance(0L, 0L));
+        return java.math.BigInteger.valueOf(cur.available()).add(java.math.BigInteger.valueOf(cur.locked()))
+                .add(java.math.BigInteger.valueOf(amount))
+                .compareTo(java.math.BigInteger.valueOf(com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE)) > 0;
+    }
+
     /** Caller holds {@link #lock}. */
     private void credit(final long accountId, final String asset, final long amount) {
         final AccountAsset key = new AccountAsset(accountId, asset);
@@ -46,9 +54,15 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             throw new IllegalArgumentException("credit amount must be positive: " + amount);
         }
         synchronized (lock) {
-            if (!creditedEvents.add(eventId)) {
+            if (creditedEvents.contains(eventId)) {
                 return false;
             }
+            if (exceedsLimit(accountId, asset, amount)) {
+                throw new BalanceLimitExceededException("crediting " + amount + " " + asset + " to account "
+                        + accountId + " (event " + eventId + ") would take its balance above "
+                        + com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE + ". Nothing was credited.");
+            }
+            creditedEvents.add(eventId);
             credit(accountId, asset, amount);
             return true;
         }
@@ -121,7 +135,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     }
 
     @Override
-    public boolean applyTrade(final int symbolId, final long tradeId, final long buyOrderId, final long sellOrderId,
+    public TradeResult applyTrade(final int symbolId, final long tradeId, final long buyOrderId, final long sellOrderId,
                               final long buyerAccountId, final long sellerAccountId, final String quoteAsset,
                               final String baseAsset, final long notional, final long qty) {
         if (tradeId <= 0L || notional <= 0L || qty <= 0L) {
@@ -129,15 +143,22 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
         }
         synchronized (lock) {
             final Long last = lastTradeBySymbol.get(symbolId);
+            final long mark = last == null ? 0L : last;
             if (last != null && tradeId <= last) {
-                return false;
+                return new TradeResult(TradeStatus.ALREADY_APPLIED, mark);
+            }
+            if (last != null && tradeId != last + 1L) {
+                return new TradeResult(TradeStatus.GAP, mark);
+            }
+            if (exceedsLimit(sellerAccountId, quoteAsset, notional) || exceedsLimit(buyerAccountId, baseAsset, qty)) {
+                return new TradeResult(TradeStatus.BALANCE_LIMIT_EXCEEDED, mark);
             }
             credit(sellerAccountId, quoteAsset, notional);
             credit(buyerAccountId, baseAsset, qty);
             spend(buyOrderId, notional);
             spend(sellOrderId, qty);
             lastTradeBySymbol.put(symbolId, tradeId);
-            return true;
+            return new TradeResult(TradeStatus.APPLIED, tradeId);
         }
     }
 
@@ -154,7 +175,9 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             final long toRelease = amount == 0L ? hold.amount() : Math.min(amount, hold.amount());
             final Balance cur = balances.getOrDefault(hold.key(), new Balance(0L, 0L));
             if (cur.locked() < toRelease) {
-                throw new IllegalStateException("Locked balance invariant violated for " + hold.key());
+                throw new RiskStoreInconsistentException("RISK STORE INCONSISTENT: the hold of order " + orderId
+                        + " holds " + hold.amount() + " but " + hold.key() + " has only " + cur.locked()
+                        + " locked. Nothing was released.");
             }
             final Balance updated = new Balance(Math.addExact(cur.available(), toRelease), cur.locked() - toRelease);
             balances.put(hold.key(), updated);

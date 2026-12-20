@@ -39,11 +39,42 @@ public interface BalanceHoldStore {
     record Balance(long available, long locked) {
     }
 
+    enum TradeStatus {
+        /** Holds spent, both sides credited, the symbol's mark moved to this trade. */
+        APPLIED,
+        /** At or below the symbol's mark: a redelivery or a replay. Nothing changed; safe to ignore. */
+        ALREADY_APPLIED,
+        /**
+         * More than one above the symbol's mark: the trades in between never arrived. <b>Not applied.</b> The
+         * caller must stop, not skip: see {@link TradeGapException}.
+         */
+        GAP,
+        /**
+         * A credit would take an account above {@link com.vortex.contracts.AmountLimits#MAX_ACCOUNT_BALANCE}.
+         * <b>Not applied.</b> The caller must stop.
+         */
+        BALANCE_LIMIT_EXCEEDED
+    }
+
+    /**
+     * @param lastAppliedTradeId the symbol's mark after the call ({@code 0} if it has none): for
+     *                           {@link TradeStatus#GAP} the id the missing trades come after
+     */
+    record TradeResult(TradeStatus status, long lastAppliedTradeId) {
+        public boolean applied() {
+            return status == TradeStatus.APPLIED;
+        }
+    }
+
     /**
      * Credits {@code available} at most once per {@code eventId}, for ever: a repeat with the same id is a
      * no-op however much later it arrives (the marker never expires). Returns {@code true} if this call
      * credited. Used to mirror a ledger deposit after the ledger commit, where the same event can be delivered
      * more than once. This is the only way to add funds: there is deliberately no credit without an event id.
+     *
+     * @throws BalanceLimitExceededException if the credit would take the account's {@code available + locked}
+     *                                       above {@link com.vortex.contracts.AmountLimits#MAX_ACCOUNT_BALANCE};
+     *                                       nothing is written and the event is not marked as applied
      */
     boolean creditAvailableOnce(String eventId, long accountId, String asset, long amount);
 
@@ -59,6 +90,9 @@ public interface BalanceHoldStore {
     /**
      * Releases up to {@code amount} of the order's hold back to available ({@code 0} = whatever remains; more
      * than the hold has = exactly what it has).
+     *
+     * @throws RiskStoreInconsistentException if the hold exists but its account has less locked than the hold
+     *                                        says; nothing is changed
      */
     ReleaseResult release(long orderId, long amount);
 
@@ -72,10 +106,19 @@ public interface BalanceHoldStore {
      * {@code (symbolId << 40) | n}, strictly increasing per symbol and the same when the engine replays its
      * log, and each symbol's trades must be passed in id order (they are, on the ordered event stream). The
      * store keeps the highest id applied per symbol, permanently, and applies a trade only if its id is above
-     * it. Returns {@code false} for any trade at or below that mark: a redelivery, or a replay of any age.
+     * it: anything at or below that mark is {@link TradeStatus#ALREADY_APPLIED}, a redelivery or a replay of
+     * any age.
+     *
+     * <p>The engine numbers a symbol's trades consecutively, so the next trade is exactly {@code mark + 1}. An
+     * id further ahead is a {@link TradeStatus#GAP}: it is <em>not</em> applied and the mark does not move,
+     * because moving it would make the missing trades look "already applied" when they arrive. A symbol with
+     * no mark yet accepts any id as its first.
+     *
+     * <p>The result must not be discarded: {@code GAP} and {@code BALANCE_LIMIT_EXCEEDED} mean the store did
+     * not take the trade and the caller has to stop.
      *
      * @param tradeId positive; {@code notional} and {@code qty} must be positive too
      */
-    boolean applyTrade(int symbolId, long tradeId, long buyOrderId, long sellOrderId, long buyerAccountId,
+    TradeResult applyTrade(int symbolId, long tradeId, long buyOrderId, long sellOrderId, long buyerAccountId,
                        long sellerAccountId, String quoteAsset, String baseAsset, long notional, long qty);
 }

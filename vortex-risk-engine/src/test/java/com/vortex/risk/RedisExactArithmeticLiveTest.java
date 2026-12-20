@@ -1,5 +1,6 @@
 package com.vortex.risk;
 
+import com.vortex.contracts.AmountLimits;
 import com.vortex.risk.BalanceHoldStore.Balance;
 import com.vortex.risk.BalanceHoldStore.ReserveStatus;
 import io.lettuce.core.RedisClient;
@@ -22,7 +23,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The Lua scripts at and beyond the point where a Lua number (a double) stops being exact: 2^53, just above
- * it, and near {@code Long.MAX_VALUE / 2}. Every one of the amount checks here failed against the scripts that
+ * it, and at the largest balance an account may hold ({@code Long.MAX_VALUE / 4}). Every one of the amount checks here failed against the scripts that
  * compared amounts with {@code tonumber()} (docs/adr/0016). Skipped unless {@code VORTEX_LIVE=1}.
  */
 class RedisExactArithmeticLiveTest {
@@ -33,7 +34,8 @@ class RedisExactArithmeticLiveTest {
     private static final long TWO_53 = 1L << 53;
     /** Balances whose "+ 1" is the same double as the balance itself, plus two below 2^53 as controls. */
     private static final long[] BALANCES = {1_000L, TWO_53 - 1, TWO_53, TWO_53 + 4, 1L << 60,
-            Long.MAX_VALUE / 2, (Long.MAX_VALUE / 2) + 1};
+            AmountLimits.MAX_ACCOUNT_BALANCE - 2, AmountLimits.MAX_ACCOUNT_BALANCE - 1};
+    private static final String LIMIT = String.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
     private static RedisBalanceHoldStore store;
     private static TestFunds funds;
     private static RedisClient rawClient;
@@ -133,7 +135,7 @@ class RedisExactArithmeticLiveTest {
         assertEquals(ReserveStatus.RESERVED, store.reserve(sellOrder, seller, "BTC", TWO_53 + 2).status());
 
         assertTrue(store.applyTrade(SYMBOL + 1, 1L, buyOrder, sellOrder, buyer, seller,
-                "USD", "BTC", TWO_53 + 1, TWO_53 + 3));
+                "USD", "BTC", TWO_53 + 1, TWO_53 + 3).applied());
         assertEquals(new Balance(0L, 0L), store.getBalance(buyer, "USD"), "the buy hold was 2^53, the trade 2^53 + 1");
         assertEquals(new Balance(0L, 0L), store.getBalance(seller, "BTC"));
         assertEquals(new Balance(TWO_53 + 1, 0L), store.getBalance(seller, "USD"));
@@ -183,10 +185,10 @@ class RedisExactArithmeticLiveTest {
             final List<Object> r = redis.eval(reserve, ScriptOutputType.MULTI, new String[]{bal, hold, seen},
                     bad, "USD", "1", "0", "60");
             assertEquals(-1L, r.get(0), "reserve of '" + bad + "'");
-            final List<Object> c = redis.eval(credit, ScriptOutputType.MULTI, new String[]{marker, bal}, bad);
+            final List<Object> c = redis.eval(credit, ScriptOutputType.MULTI, new String[]{marker, bal}, bad, LIMIT);
             assertEquals(-1L, c.get(0), "credit of '" + bad + "'");
             assertThrows(RedisCommandExecutionException.class, () -> redis.eval(trade, ScriptOutputType.MULTI,
-                    new String[]{marks, hold, hold + "-s", bal, bal, bal, bal}, bad, "1", "1", "0000000000000000001"));
+                    new String[]{marks, hold, hold + "-s", bal, bal, bal, bal}, bad, "1", "1", "0000000000000000001", "0000000000000000000", LIMIT));
         }
         assertEquals(0L, redis.exists(hold, seen, marker, marks), "a refused call writes nothing");
 
@@ -196,10 +198,18 @@ class RedisExactArithmeticLiveTest {
             final List<Object> r = redis.eval(release, ScriptOutputType.MULTI, new String[]{bal, hold}, bad);
             assertEquals(-1L, r.get(0), "release of '" + bad + "'");
         }
+        // the limit itself must be canonical too, in both scripts
+        for (final String badLimit : new String[]{"0", "-1", "1.0", "", "12345678901234567890"}) {
+            assertEquals(-1L, redis.<List<Object>>eval(credit, ScriptOutputType.MULTI, new String[]{marker, bal},
+                    "5", badLimit).get(0), "credit with limit '" + badLimit + "'");
+            assertThrows(RedisCommandExecutionException.class, () -> redis.eval(trade, ScriptOutputType.MULTI,
+                    new String[]{marks, hold, hold + "-s", bal, bal, bal, bal}, "1", "1", "1",
+                    "0000000000000000001", "0000000000000000000", badLimit));
+        }
         // a trade id that is not 19 digits, or zero, is an error, not "already applied"
         for (final String badId : new String[]{"1", "00000000000000000001", "0000000000000000000", "000000000000000000x"}) {
             assertThrows(RedisCommandExecutionException.class, () -> redis.eval(trade, ScriptOutputType.MULTI,
-                    new String[]{marks, hold, hold + "-s", bal, bal, bal, bal}, "1", "1", "1", badId));
+                    new String[]{marks, hold, hold + "-s", bal, bal, bal, bal}, "1", "1", "1", badId, "0000000000000000000", LIMIT));
         }
         assertEquals("600", redis.hget(bal, "available"));
         assertEquals("400", redis.hget(bal, "locked"));
@@ -227,5 +237,60 @@ class RedisExactArithmeticLiveTest {
         assertEquals("0000000000000000001", RedisBalanceHoldStore.paddedTradeId(1L));
         assertEquals("0000001099511627777", RedisBalanceHoldStore.paddedTradeId((1L << 40) | 1L));
         assertEquals("9223372036854775807", RedisBalanceHoldStore.paddedTradeId(Long.MAX_VALUE));
+    }
+
+    /**
+     * A credit that would take an account above the limit is refused BEFORE anything is written, with its own
+     * status: no marker (so the deposit is not lost), no scratch field left behind, no balance key created.
+     */
+    @Test
+    void aDepositBeyondTheAccountLimitIsRefusedWithItsOwnStatusAndWritesNothing() {
+        final long max = AmountLimits.MAX_ACCOUNT_BALANCE;
+        final long acct = RUN + 8_001L, order = RUN + 8_001L;
+        final String bal = "bal:" + acct + ":USD";
+        scratchKeys.addAll(List.of(bal, "hold:" + order, "ordseen:" + order));
+
+        // An account that does not exist: one unit above the limit is refused and no key appears.
+        final String tooBig = "exact-limit-big-" + RUN;
+        scratchKeys.add("credited:" + tooBig);
+        assertThrows(BalanceLimitExceededException.class, () -> store.creditAvailableOnce(tooBig, acct, "USD", max + 1));
+        assertEquals(0L, raw.sync().exists(bal, "credited:" + tooBig));
+
+        // Exactly the limit is fine; one more unit is not, whether the funds are available or locked.
+        funds.fund(acct, "USD", max - 10);
+        assertEquals(BalanceHoldStore.ReserveStatus.RESERVED, store.reserve(order, acct, "USD", max - 20).status());
+        funds.fund(acct, "USD", 10L);
+        assertEquals(new Balance(20L, max - 20), store.getBalance(acct, "USD"));
+        final String oneMore = "exact-limit-one-" + RUN;
+        scratchKeys.add("credited:" + oneMore);
+        final BalanceLimitExceededException e = assertThrows(BalanceLimitExceededException.class,
+                () -> store.creditAvailableOnce(oneMore, acct, "USD", 1L));
+        assertTrue(e.getMessage().contains(String.valueOf(acct)), e.getMessage());
+        assertEquals(new Balance(20L, max - 20), store.getBalance(acct, "USD"));
+        assertEquals(0L, raw.sync().exists("credited:" + oneMore), "a refused deposit must stay deliverable");
+        assertEquals(java.util.Set.of("available", "locked"), raw.sync().hkeys(bal).stream()
+                .collect(java.util.stream.Collectors.toSet()), "no scratch field is left in the balance");
+
+        // The same deposit succeeds once there is room: the refusal did not consume its event id.
+        assertEquals(max - 20, store.release(order, 0L).releasedAmount());
+        funds.spend(TestFunds.NO_ORDER, acct, "USD", 1L); // does nothing to acct: no hold. Keeps ids consecutive.
+        raw.sync().hset(bal, "available", String.valueOf(max - 1));
+        assertTrue(store.creditAvailableOnce(oneMore, acct, "USD", 1L));
+        assertEquals(new Balance(max, 0L), store.getBalance(acct, "USD"));
+    }
+
+    /** Before this check the same case ended in "ERR increment or decrement would overflow" from Redis. */
+    @Test
+    void aBalanceAlreadyNearSixtyFourBitsGivesTheLimitStatusNotARedisError() {
+        final long acct = RUN + 8_101L;
+        final String bal = "bal:" + acct + ":USD";
+        scratchKeys.add(bal);
+        raw.sync().hset(bal, "available", String.valueOf(Long.MAX_VALUE - 5));
+        raw.sync().hset(bal, "locked", "100"); // available + locked alone already leaves the 64-bit range
+        final String event = "exact-limit-64-" + RUN;
+        scratchKeys.add("credited:" + event);
+        assertThrows(BalanceLimitExceededException.class, () -> store.creditAvailableOnce(event, acct, "USD", 10L));
+        assertEquals(new Balance(Long.MAX_VALUE - 5, 100L), store.getBalance(acct, "USD"));
+        assertEquals(2L, raw.sync().hlen(bal));
     }
 }
