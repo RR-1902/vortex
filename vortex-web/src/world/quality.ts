@@ -22,10 +22,16 @@ export interface GovernorOptions {
   start?: number;
   /** Average frame time above this steps quality down. */
   slowMs?: number;
-  /** Average frame time below this, for long enough, steps quality back up. */
+  /**
+   * Average frame time below this, for long enough, tries one level up. The default sits just above one
+   * 60 Hz refresh: under vsync a frame can never read faster than that, so "no dropped frames" is the
+   * only evidence of headroom there is. If the higher level then proves slow it is ruled out for good.
+   */
   fastMs?: number;
   /** Frames averaged before a decision. */
   window?: number;
+  /** A window also closes once it has covered this much time, so slow devices are not kept waiting. */
+  windowMs?: number;
   /** Consecutive fast windows needed before stepping up. */
   upWindows?: number;
   /** After this many step-ups the governor stops trying, so it cannot oscillate forever. */
@@ -42,17 +48,21 @@ export class QualityGovernor {
   private readonly slowMs: number;
   private readonly fastMs: number;
   private readonly window: number;
+  private readonly windowMs: number;
   private readonly upWindows: number;
   private readonly maxUps: number;
   /** Mean frame time of the last completed window, for reporting. */
   lastAverage = 0;
+  /** Completed windows so far. */
+  windows = 0;
 
   constructor(o: GovernorOptions = {}) {
     this.level = o.start ?? 0;
     this.slowMs = o.slowMs ?? 21;
-    this.fastMs = o.fastMs ?? 12.5;
+    this.fastMs = o.fastMs ?? 17.6;
     this.window = o.window ?? 45;
-    this.upWindows = o.upWindows ?? 8;
+    this.windowMs = o.windowMs ?? 1200;
+    this.upWindows = o.upWindows ?? 4;
     this.maxUps = o.maxUps ?? 2;
   }
 
@@ -63,9 +73,11 @@ export class QualityGovernor {
   sample(ms: number): number | null {
     if (!(ms > 0) || ms > 250) return null;
     this.sum += ms;
-    if (++this.frames < this.window) return null;
+    this.frames += 1;
+    if (this.frames < this.window && !(this.sum >= this.windowMs && this.frames >= 6)) return null;
     const avg = this.sum / this.frames;
     this.lastAverage = avg;
+    this.windows += 1;
     this.sum = 0;
     this.frames = 0;
     if (avg > this.slowMs && this.level < LEVELS.length - 1) {

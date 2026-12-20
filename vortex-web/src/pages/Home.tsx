@@ -55,7 +55,10 @@ export function Home() {
     if (failed) return;
     let dead = false;
     let handle: WorldHandle | undefined;
-    const timer = window.setTimeout(() => {
+    let timer = 0;
+    // First let the page itself load and paint; the scene is an enhancement and its chunk is large.
+    const start = () => { timer = window.setTimeout(load, 350); };
+    const load = () => {
       import('../world/World')
         .then((m) => m.createWorld({
           canvas: canvas.current!, stage: stage.current!,
@@ -70,9 +73,12 @@ export function Home() {
           setReady(true);
         })
         .catch(() => { if (!dead) setFailed(true); });
-    }, 80);
+    };
+    if (document.readyState === 'complete') start();
+    else window.addEventListener('load', start, { once: true });
     return () => {
       dead = true;
+      window.removeEventListener('load', start);
       window.clearTimeout(timer);
       handle?.dispose();
       world.current = null;

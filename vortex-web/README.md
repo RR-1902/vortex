@@ -7,8 +7,12 @@ The web front end for Vortex. It has two jobs:
    (it is what GitHub Pages serves).
 2. **Access** a running Vortex stack: live order book and trade tape, a demo account, order entry, balances.
 
-Vite + React + TypeScript. Runtime dependencies are `react`, `react-dom`, `react-router-dom` and three
-self-hosted font packages. Charts, diagrams and the Markdown renderer are written here, not imported.
+Vite + React + TypeScript. Runtime dependencies are `react`, `react-dom`, `react-router-dom`, `three` (the
+3D views; loaded only when one is shown) and three self-hosted font packages. Charts, diagrams and the
+Markdown renderer are written here, not imported. Nothing is fetched from a third party at run time.
+
+The design (art direction, tokens, every significant decision and how it was verified) is in
+[`DESIGN.md`](DESIGN.md).
 
 ## Commands
 
@@ -29,9 +33,9 @@ npm run preview   # serve dist/ locally
 
 | Route | What it is |
 | :--- | :--- |
-| `#/` | What Vortex is, the pipeline diagram driven by a running simulator, headline measured results |
+| `#/` | A scroll-led walk through one order's journey: a real-time 3D scene of the pipeline (three.js) with the story in ordinary HTML over it, then headline measured results and the lesson list. Without WebGL the same story is told over the SVG pipeline diagram; with reduced motion the scene is one still per chapter |
 | `#/learn/<lesson>` | Eight interactive lessons (list in `src/lessons/index.ts`) |
-| `#/playground` | The whole exchange in the browser: order entry, book with FIFO queues, depth, tape, balances in the risk store and the ledger, per-order pipeline trace, random flow, pause / step, kill and restart the engine |
+| `#/playground` | The whole exchange in the browser: order entry, book with FIFO queues (or the same book in 3D), depth, tape, balances in the risk store and the ledger, per-order pipeline trace, random flow, pause / step, kill and restart the engine |
 | `#/live` | Talks to a real stack. Shows "Not connected" and the start command when `GET /api/health` fails |
 | `#/benchmarks` | Renders `../docs/benchmarks/results.json` |
 | `#/decisions/<doc>` | Renders every `../docs/adr/*.md`, `../docs/ENGINEERING_LOG.md` if present, and the "bugs found and fixed" section of `../README.md` |
@@ -46,9 +50,17 @@ src/
     exchange.ts      gateway -> risk hold -> log -> engine -> settlement stream -> ledger / risk sync / market data
     flow.ts, rng.ts  seeded random order flow
     *.test.ts
-  lessons/      one file per lesson
-  pages/        Home, Learn, Playground, Live, Benchmarks, Decisions
-  components/   ui.tsx (ticket, book, ladder, tape, trace, balances), OrderForm, Pipeline, Markdown
+  world/        the 3D side, in its own chunks
+    conductor.ts     native scroll -> chapter progress (pure, tested)
+    quality.ts       adaptive quality governor: frame times -> quality level (pure, tested)
+    bookLayout.ts    where each resting order sits in the 3D book (pure, tested)
+    chapters.ts      the scene ledger: copy, camera and light for each chapter of the Home story
+    book3d.ts        the instanced 3D order book, shared by Home and the Playground
+    World.ts         the Home scene, camera path, post-processing and render loop
+  lessons/      one file per lesson (each its own chunk); list.ts holds titles and blurbs only
+  pages/        Home, Learn, Playground, Live, Benchmarks, Decisions (all but Home are lazy chunks)
+  components/   ui.tsx (ticket, book, ladder, tape, trace, balances, tabs), OrderForm, Pipeline, Markdown,
+                Kinetic (headings), Book3DView (the Playground's 3D tab)
   live/         api.ts (the only file that knows the HTTP/WebSocket contract), book.ts (snapshot + diffs)
   lib/          formatting, hooks, markdown parser, benchmark loader, account presets
   styles.css    design tokens and all styling; light and dark; honours prefers-reduced-motion
@@ -154,13 +166,7 @@ container starts even when the backends are not up yet.
 
 ## Design notes
 
-- Palette: cool paper and navy ink; teal for bids, raspberry for asks, amber for locked funds, indigo for
-  the system. Dark mode is a separate set of values on deep navy, chosen by the OS setting and overridable
-  with the header button (stored in `localStorage`).
-- Type: Bricolage Grotesque for headings, IBM Plex Sans for text with tabular figures for every number,
-  IBM Plex Mono for code only. Fonts are bundled, so nothing is fetched from a third party.
-- The recurring object is the order ticket (owner on the stub, size and id on the body). The same ticket
-  appears in every book and queue.
-- Motion is limited to things that show a change the reader caused, plus the packets on the home diagram.
-  With `prefers-reduced-motion`, the packets and everything that would start moving by itself are off and every
-  demo is driven by buttons.
+See [`DESIGN.md`](DESIGN.md). In short: a machine room at night, where colour is only ever signal (teal for
+bids, raspberry for asks, amber for locked funds, violet for the system). Dark is the default theme and light
+is a stored choice. Motion shows a change the reader caused or a change in the simulator; with
+`prefers-reduced-motion` nothing travels, slides or loops, and every demo is driven by buttons.

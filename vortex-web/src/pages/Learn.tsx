@@ -35,7 +35,7 @@ export function Learn() {
           <Kinetic as="h1" className="page-title" text={lesson.title} />
           <p className="lede">{lesson.blurb}</p>
         </header>
-        <Suspense fallback={<div className="stack" aria-busy="true"><p className="sr-only" role="status">Loading the lesson…</p><div className="skel skel--line" /><div className="skel skel--line" style={{ width: '80%' }} /><div className="skel skel--block" /></div>}>
+        <Suspense fallback={<div className="stack skel-page" aria-busy="true"><p className="sr-only" role="status">Loading the lesson…</p><div className="skel skel--line" /><div className="skel skel--line" style={{ width: '80%' }} /><div className="skel skel--block" /></div>}>
           <Body />
         </Suspense>
         <footer className="lesson__nav">
