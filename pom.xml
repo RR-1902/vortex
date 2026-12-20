@@ -90,6 +90,16 @@
                 <artifactId>jackson-databind</artifactId>
                 <version>${jackson.version}</version>
             </dependency>
+            <!-- One Netty version for every module. Lettuce brings its own (older) Netty transitively; without this
+                 import the service image ended up with two versions of netty-common/-buffer/-handler on one
+                 classpath and the market-data HTTP server failed with NoSuchMethodError at the first request. -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>${netty.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>io.netty</groupId>
                 <artifactId>netty-codec-http</artifactId>
