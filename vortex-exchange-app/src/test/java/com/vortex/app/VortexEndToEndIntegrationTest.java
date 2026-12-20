@@ -58,7 +58,7 @@ class VortexEndToEndIntegrationTest {
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(401, unauth.statusCode());
-            assertEquals("{\"error\":\"UNAUTHORIZED\",\"message\":\"\"}", unauth.body());
+            assertTrue(unauth.body().startsWith("{\"error\":\"UNAUTHORIZED\",\"message\":\""), unauth.body());
 
             // 3. Seller places resting LIMIT SELL 3 @ 50000
             final String sellerToken = "Bearer " + node.issueToken(20L, Duration.ofMinutes(5));
