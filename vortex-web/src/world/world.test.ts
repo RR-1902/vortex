@@ -168,3 +168,13 @@ describe('3D book layout', () => {
     expect(layoutBook(levels, []).lanes).toHaveLength(6);
   });
 });
+
+describe('quality governor on a very slow device', () => {
+  it('decides after about a second instead of waiting for a full frame window', () => {
+    const g = new QualityGovernor({ start: 1 });
+    // 100 ms frames: 45 of them would take 4.5 s; the time limit closes the window after 12
+    for (let i = 0; i < 12; i++) g.sample(100);
+    expect(g.level).toBe(2);
+    expect(g.windows).toBe(1);
+  });
+});

@@ -142,7 +142,8 @@ main:focus { outline: none; }
 .theme-btn:hover { border-color: var(--ink-2); }
 .theme-btn:active { transform: scale(0.94); }
 .theme-btn svg { width: 1.05rem; height: 1.05rem; }
-main { max-width: var(--page); margin: 0 auto; padding: 2.25rem var(--gutter) 5rem; }
+/* At least one screen tall, so the footer never sits in view while a page's chunk is still loading. */
+main { max-width: var(--page); margin: 0 auto; padding: 2.25rem var(--gutter) 5rem; min-height: 100vh; min-height: 100svh; }
 main.main--bleed { max-width: none; padding: 0; }
 .main--bleed .wrap { max-width: var(--page); margin: 0 auto; padding: 0 var(--gutter); }
 .site-foot { border-top: 1px solid var(--line-soft); color: var(--ink-2); font-size: 0.9rem; }
@@ -251,6 +252,7 @@ table.t tfoot td { border-top: 1px solid var(--line); font-weight: 600; }
 .skel--line { height: 1.1rem; }
 .skel--block { height: 18rem; border-radius: var(--r-lg); }
 .skel--row { height: 1.6rem; }
+.skel-page { min-height: 100vh; }
 @keyframes shimmer { to { transform: translateX(100%); } }
 
 /* ---- kinetic headings ---- */

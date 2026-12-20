@@ -49,6 +49,8 @@ export interface WorldOptions {
 
 export interface WorldDebug {
   level: number; avgMs: number; calls: number; triangles: number; dpr: number; frames: number;
+  /** True once the scene fell back to drawing only on change. */
+  eco: boolean;
   /** Mean main-thread time spent inside one frame callback, ms. */
   cpuMs: number;
   /** Frame intervals (ms) recorded since the last call. */
@@ -108,6 +110,8 @@ class Path {
 }
 
 const v = (x: number, y: number, z: number) => new Vector3(x, y, z);
+/** Give the main thread back for a moment. */
+const breathe = () => new Promise<void>((r) => setTimeout(r, 0));
 
 function counts(ex: Exchange): PipelineCounts {
   return {
@@ -222,6 +226,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   box(logEnd - logStart + 1.4, 0.08, 1.3, mStruct, (logStart + logEnd) / 2, 0.05, 0);
   const HERO_CELL = LOG_CELLS - 6;
 
+  await breathe();
   // ---- matching engine ----
   box(16.5, 0.16, 18, mStruct, X.engine + 0.4, 0.02, 0);
   box(14, 0.03, 0.1, lit(PALETTE.ink, 0.45), X.engine + 0.4, 0.13, 0);
@@ -273,6 +278,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   });
   subDots.count = SUBSCRIBERS;
 
+  await breathe();
   // ---- station names, drawn with the page's own fonts ----
   const labels: Mesh[] = [];
   const label = (title: string, sub: string, x: number, y: number, z: number, w = 5.2) => {
@@ -353,6 +359,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   sinkLight.position.set(X.sinks - 2, 6, 0);
   scene.add(sinkLight);
 
+  await breathe();
   // ---- post-processing ----
   // No MSAA on the composer's buffers: measured on an Intel UHD iGPU, 4x MSAA on a half-float target took
   // the engine chapter from 16.7 ms to 49.5 ms a frame. Edges are smoothed by FXAA after the output pass.
@@ -369,9 +376,17 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   const fxaa = new FXAAPass();
   composer.addPass(fxaa);
 
-  const governor = new QualityGovernor({ start: coarse ? 1 : 0 });
+  // Start one step below the best and earn the way up: the first seconds (shader compile, first paint) are
+  // the worst time to be expensive, and a weak GPU then never pays for a level it cannot hold.
+  const governor = new QualityGovernor({ start: coarse ? 2 : 1 });
+  // Last resort, when even the cheapest level cannot hold 20 fps: stop drawing every frame and draw only
+  // when something changed (scroll, a simulator step, a resize). Events in flight then stand still.
+  let eco = false;
+  let seenWindows = 0;
+  let crawl = 0;
   let dpr = 1;
 
+  await breathe();
   // ---- simulator: the same Exchange the playground uses ----
   const seed = mulberry32(7);
   const rng = mulberry32(19);
@@ -529,6 +544,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
     anchors = anchorsFor(boxes, window.innerHeight, max);
   };
   let exact = 0;
+  let lastExact = -1;
   let smooth = 0;
   let chapter = -1;
   let dirty = true;
@@ -707,6 +723,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
     exact = progressAt(window.scrollY, anchors);
     const active = activeChapter(exact, CHAPTERS.length);
     if (active !== chapter) { chapter = active; o.onChapter(active); dirty = true; }
+    if (exact !== lastExact) { lastExact = exact; dirty = true; }
     if (reduced) {
       // No travel and nothing ambient: one composed still per chapter.
       if (!dirty) return;
@@ -717,15 +734,28 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
       render();
       return;
     }
+    if (ambient) simClock += dt;
+    if (simClock > 1.15) { simClock = 0; simStep(); dirty = true; }
+    if (eco) {
+      if (!dirty && smooth === exact && !book.moving) return;
+      dirty = false;
+    } else if (ambient) time += dt;
     smooth = damp(smooth, exact, 5.2, dt);
     if (Math.abs(smooth - exact) < 0.0002) smooth = exact;
-    if (ambient) { time += dt; simClock += dt; }
-    if (simClock > 1.15) { simClock = 0; simStep(); }
     update(dt);
     render();
     frames += 1;
     if (frameLog.length < 6000) frameLog.push(interval);
-    if (!pinned && governor.sample(interval) != null) applyQuality();
+    if (!pinned && !eco) {
+      // Frames this slow never reach the governor's average (it ignores stalls), so count them here.
+      crawl = interval > 110 ? crawl + 1 : Math.max(0, crawl - 1);
+      if (crawl >= 10) { eco = true; governor.level = LEVELS.length - 1; applyQuality(); }
+      if (governor.sample(interval) != null) applyQuality();
+      if (governor.windows !== seenWindows) {
+        seenWindows = governor.windows;
+        if (governor.level === LEVELS.length - 1 && governor.lastAverage > 50) eco = true;
+      }
+    }
     cpuSum += performance.now() - t0;
     cpuN += 1;
   };
@@ -736,10 +766,40 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   smooth = exact = progressAt(window.scrollY, anchors);
   update(0);
   book.tick(1);
+  // Build every shader program before the first frame, off the main thread where the browser allows it.
+  // A program's identity includes where it draws to (the composer's linear buffer or the screen), so the
+  // scene is compiled for both, and the post-processing materials are compiled too. Measured: without
+  // this the first composer frame was a single 2.5 s task.
+  const warm = new Scene();
+  const seen = new Set<Material>();
+  const collect = (x: unknown): void => {
+    if (Array.isArray(x)) x.forEach(collect);
+    else if (x && (x as Material).isMaterial && !seen.has(x as Material)) {
+      seen.add(x as Material);
+      const m = new Mesh(unit, x as Material);
+      m.frustumCulled = false;
+      warm.add(m);
+    }
+  };
+  for (const pass of composer.passes) for (const value of Object.values(pass as unknown as Record<string, unknown>)) collect(value);
+  // One object at a time with a yield in between, so the main thread is never held for long.
+  const compileSliced = async (root: Scene, buffer: WebGLRenderTarget | null) => {
+    for (const child of [...root.children]) {
+      renderer.setRenderTarget(buffer);
+      renderer.compile(child, camera, root);
+      renderer.setRenderTarget(null);
+      await breathe();
+    }
+    renderer.setRenderTarget(buffer);
+    await renderer.compileAsync(root, camera);
+    renderer.setRenderTarget(null);
+  };
   try {
-    await renderer.compileAsync(scene, camera);
+    await compileSliced(scene, composer.renderTarget1);
+    await compileSliced(warm, composer.renderTarget1);
+    await compileSliced(scene, null);
   } catch {
-    renderer.compile(scene, camera);
+    renderer.setRenderTarget(null);
   }
   render();
 
@@ -763,12 +823,13 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   return {
     debug: () => ({
       level: governor.level, avgMs: governor.lastAverage, calls: renderer.info.render.calls,
-      triangles: renderer.info.render.triangles, dpr, frames, cpuMs: cpuN ? cpuSum / cpuN : 0,
+      triangles: renderer.info.render.triangles, dpr, frames, eco, cpuMs: cpuN ? cpuSum / cpuN : 0,
       takeFrames: () => frameLog.splice(0, frameLog.length),
     }),
     setAmbient: (on) => { ambient = on; },
     force: (level) => {
       pinned = level != null;
+      eco = false;
       if (level != null) { governor.level = Math.max(0, Math.min(LEVELS.length - 1, level)); applyQuality(); }
       cpuSum = 0; cpuN = 0;
     },
