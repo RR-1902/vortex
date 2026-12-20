@@ -37,6 +37,7 @@ import java.util.Optional;
  *       at-least-once replay never produces duplicate settlement entries downstream.</li>
  *   <li>Idempotent offset skip: records with {@code offset <= snapshot.lastSequence()} are skipped.</li>
  *   <li>Corrupted snapshots fall back cleanly to full replay from offset 0.</li>
+ *   <li>A snapshot is written only after every event produced so far has been flushed successfully.</li>
  *   <li>Poison-pill payloads are routed to DLQ without stalling subsequent valid orders.</li>
  * </ul>
  */
@@ -165,10 +166,6 @@ public final class EventSourcedMatchingRunner {
     }
 
     /**
-     * Flushes outbound events first: a snapshot claims "everything up to offset N is done", so the events
-     * produced by those N records must already be durable, or a crash would lose them for good.
-     */
-    /**
      * Tells settlement how much this order holds before any of its trades exist, so the ledger always locks
      * before it settles. Same amount the pre-trade risk check reserved. The id is deterministic per order,
      * so a replayed or duplicate command cannot lock twice.
@@ -193,6 +190,12 @@ public final class EventSourcedMatchingRunner {
                 msg.orderId(), msg.accountId(), symbolId, msg.side(), amount, offset));
     }
 
+    /**
+     * Flushes outbound events first: a snapshot claims "everything up to offset N is done", so the events
+     * produced by those N records must already be durable, or a crash would lose them for good.
+     * If the flush fails ({@link PublishFailedException}) nothing is written and the exception propagates:
+     * the previous snapshot stays the recovery point.
+     */
     public void saveSnapshot() throws IOException {
         publisher.flush();
         snapshotStore.save(orderBook.snapshot());
