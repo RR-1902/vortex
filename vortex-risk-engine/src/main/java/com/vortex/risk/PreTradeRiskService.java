@@ -6,6 +6,7 @@ import com.vortex.risk.BalanceHoldStore.ReserveResult;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Validates pre-trade solvency and atomically reserves funds before orders enter Kafka {@code orders.inbound}.
@@ -83,8 +84,9 @@ public final class PreTradeRiskService {
                 result.available(), result.locked());
     }
 
-    public void releaseHold(final long orderId, final long amount) {
-        holdStore.release(orderId, amount);
+    /** The server's configuration for a symbol name, if this exchange trades it. */
+    public Optional<SymbolConfig> symbolConfig(final String symbol) {
+        return symbol == null ? Optional.empty() : Optional.ofNullable(symbols.get(symbol));
     }
 
     private static RiskDecision reject(final String reason) {

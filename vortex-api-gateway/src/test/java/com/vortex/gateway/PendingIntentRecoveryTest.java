@@ -28,7 +28,7 @@ class PendingIntentRecoveryTest {
     void theScheduledSweeperFinishesAnAbandonedRequestOnItsOwn() throws Exception {
         final JwtVerifier jwt = new JwtVerifier(SECRET);
         final AtomicInMemoryBalanceHoldStore holds = new AtomicInMemoryBalanceHoldStore();
-        holds.creditAvailable(7L, "USD", 100_000L);
+        holds.creditAvailableOnce("test-dep-1", 7L, "USD", 100_000L);
         final InMemoryIdempotencyStore idem = new InMemoryIdempotencyStore();
         final AtomicBoolean logDown = new AtomicBoolean(true);
         final List<OrderCommandMessage> published = new CopyOnWriteArrayList<>();

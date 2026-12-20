@@ -51,7 +51,7 @@ class ApiGatewayPipelineTest {
         }
 
         Fixture(final RateLimiter limiter) {
-            holds.creditAvailable(ACCT, "USD", 100_000L);
+            holds.creditAvailableOnce("test-dep-1", ACCT, "USD", 100_000L);
             gateway = new ApiGatewayPipeline(jwt, limiter, idem, new InMemoryOrderIdAllocator(),
                     new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD)), cmd -> log.accept(cmd),
                     Duration.ofMinutes(5));
@@ -188,7 +188,7 @@ class ApiGatewayPipelineTest {
         assertEquals(503, f.submit("k-1", buy(0L)).statusCode());
         final long id = f.published.get(0).orderId();
         // Meanwhile the engine matched the order completely: the risk sync spent the whole hold.
-        assertEquals(20_000L, f.holds.consume(id, 20_000L).consumedAmount());
+        assertTrue(f.holds.applyTrade(BTC_USD.symbolId(), 1L, id, 0L, ACCT, ACCT + 1, "USD", "BTC", 20_000L, 2L));
 
         f.log = f.published::add;
         assertEquals(id, orderId(f.submit("k-1", buy(0L))));
@@ -252,7 +252,7 @@ class ApiGatewayPipelineTest {
         assertEquals(422, rejected.statusCode());
         assertEquals("RISK_REJECTED:INSUFFICIENT_FUNDS", rejected.body());
 
-        f.holds.creditAvailable(ACCT, "USD", 1_000_000L);
+        f.holds.creditAvailableOnce("test-dep-2", ACCT, "USD", 1_000_000L);
         assertEquals(rejected, f.submit("k-1", buy(0L, 60_000L, 2L)), "the client was told 'rejected': that is final");
         assertTrue(f.published.isEmpty());
         assertEquals(202, f.submit("k-2", buy(0L, 60_000L, 2L)).statusCode(), "a new request is evaluated afresh");
@@ -358,7 +358,7 @@ class ApiGatewayPipelineTest {
     void theOutcomeIsRealEvenIfRecordingItFailsAndTheSweeperRecordsItLater() {
         final JwtVerifier jwt = new JwtVerifier(SECRET);
         final AtomicInMemoryBalanceHoldStore holds = new AtomicInMemoryBalanceHoldStore();
-        holds.creditAvailable(ACCT, "USD", 100_000L);
+        holds.creditAvailableOnce("test-dep-3", ACCT, "USD", 100_000L);
         final InMemoryIdempotencyStore real = new InMemoryIdempotencyStore();
         final boolean[] storeDown = {true};
         final IdempotencyStore flaky = new IdempotencyStore() {

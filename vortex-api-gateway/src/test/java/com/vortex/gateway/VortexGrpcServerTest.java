@@ -38,7 +38,7 @@ class VortexGrpcServerTest {
 
         final JwtVerifier jwt = new JwtVerifier(SECRET);
         final AtomicInMemoryBalanceHoldStore holdStore = new AtomicInMemoryBalanceHoldStore();
-        holdStore.creditAvailable(42L, "USD", 100_000L);
+        holdStore.creditAvailableOnce("test-dep-1", 42L, "USD", 100_000L);
         final List<OrderCommandMessage> published = new ArrayList<>();
 
         final ApiGatewayPipeline pipeline = new ApiGatewayPipeline(

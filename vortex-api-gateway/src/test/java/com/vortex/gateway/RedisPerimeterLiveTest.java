@@ -69,10 +69,11 @@ class RedisPerimeterLiveTest {
             gatewayB.close();
         }
         if (gatewayA != null) {
-            // The idempotency and rate-limit keys expire by themselves; these three would not.
+            // The idempotency and rate-limit keys expire by themselves; these would not.
             final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
             try (var connection = client.connect()) {
-                connection.sync().del(RUN + ":pending", RUN + ":pending-claims", RUN + ":order-seq");
+                connection.sync().del(RUN + ":pending", RUN + ":pending-claims", RUN + ":order-seq",
+                        "credited:" + RUN + "-fund");
             } finally {
                 client.shutdown();
             }
@@ -255,7 +256,7 @@ class RedisPerimeterLiveTest {
                      RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY);
              RedisPerimeterClient gatewayB = new RedisPerimeterClient(REDIS_URL, RUN + ":pending",
                      RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY)) {
-            holds.creditAvailable(acct, "USD", 100_000L);
+            assertTrue(holds.creditAvailableOnce(RUN + "-fund", acct, "USD", 100_000L));
             final PreTradeRiskService risk = new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD));
             final ApiGatewayPipeline a = new ApiGatewayPipeline(jwt, new RedisRateLimiter(gatewayA, 1_000, 1_000L),
                     gatewayA, new RedisOrderIdAllocator(gatewayA), risk, cmd -> {

@@ -26,7 +26,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * engine actually did, from the same ordered {@code settlement.events} stream the ledger consumes:
  * <ul>
  *   <li>{@code TRADE_EXECUTED} → spend both orders' holds and credit both sides ({@link BalanceHoldStore#applyTrade},
- *       at most once per event id).</li>
+ *       at most once: the store keeps a permanent per-symbol high-water mark of trade ids, so a replay of any
+ *       age is skipped). This relies on each symbol's trades arriving in trade-id order, which one ordered
+ *       stream gives.</li>
  *   <li>terminal {@code ORDER_LIFECYCLE} → release the order's unspent hold (naturally idempotent: a second
  *       release finds no hold). Events about other commands are skipped: see {@link HoldReleaseRule}.</li>
  * </ul>
@@ -89,7 +91,7 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
                 if (sym == null) {
                     throw new IllegalStateException("no SymbolConfig for symbolId " + t.symbolId());
                 }
-                store.applyTrade(t.eventId(), t.buyOrderId(), t.sellOrderId(), t.buyerAccountId(),
+                store.applyTrade(t.symbolId(), t.tradeId(), t.buyOrderId(), t.sellOrderId(), t.buyerAccountId(),
                         t.sellerAccountId(), sym.quoteAsset(), sym.baseAsset(),
                         Math.multiplyExact(t.price(), t.quantity()), t.quantity());
             }
