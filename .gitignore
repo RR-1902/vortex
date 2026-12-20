@@ -28,3 +28,10 @@ snapshots/
 # Env / secrets
 .env
 *.local
+
+# Local agent tooling
+.claude/
+
+# Frontend
+vortex-web/node_modules/
+vortex-web/dist/
