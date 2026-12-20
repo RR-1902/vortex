@@ -39,7 +39,7 @@ const EDGES: Array<{ from: string; to: string; cls?: string; dur: number; delay:
 ];
 
 /** The Vortex pipeline. Every box links to the lesson about it. Packets only move when motion is allowed. */
-export function Pipeline(props: { vertical: boolean; animate: boolean; counts: PipelineCounts }) {
+export function Pipeline(props: { vertical: boolean; animate: boolean; counts?: PipelineCounts | null; active?: readonly string[] }) {
   const { vertical } = props;
   const pos = (nd: Node) => (vertical ? nd.v : nd.h);
   const byId = new Map(NODES.map((x) => [x.id, x]));
@@ -56,8 +56,9 @@ export function Pipeline(props: { vertical: boolean; animate: boolean; counts: P
     return y1 === y2 ? `M${x1} ${y1}H${x2}` : `M${x1} ${y1}H${mid}V${y2}H${x2}`;
   };
   const view = vertical ? '-2 -2 348 682' : '-2 0 1284 282';
+  const active = props.active ?? [];
   return (
-    <svg className="pipe" viewBox={view} role="group" aria-label="The Vortex pipeline: client, gateway, risk hold, order log, matching engine, then the settlement stream to the ledger and risk sync, and market-data topics to the WebSocket feed">
+    <svg className="pipe" viewBox={view} data-focus={active.length > 0 || undefined} role="group" aria-label="The Vortex pipeline: client, gateway, risk hold, order log, matching engine, then the settlement stream to the ledger and risk sync, and market-data topics to the WebSocket feed">
       <defs>
         <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
           <path d="M0 0L8 4L0 8z" fill="var(--line)" />
@@ -87,11 +88,12 @@ export function Pipeline(props: { vertical: boolean; animate: boolean; counts: P
       {NODES.map((nd) => {
         const [x, y, w] = pos(nd);
         return (
-          <Link key={nd.id} to={nd.to} aria-label={`${nd.title}: ${nd.sub}. Open the lesson.`}>
+          <Link key={nd.id} to={nd.to} className={active.includes(nd.id) ? 'is-active' : undefined}
+            aria-label={`${nd.title}: ${nd.sub}. Open the lesson.`}>
             <rect className={`n-box${nd.store ? ' n-box--store' : ''}`} x={x} y={y} width={w} height={H} rx={nd.store ? 3 : 10} />
             <text className="n-title" x={x + 12} y={y + 22}>{nd.title}</text>
             <text className="n-sub" x={x + 12} y={y + 38}>{vertical && nd.vsub ? nd.vsub : nd.sub}</text>
-            {nd.count ? <text className="n-count" x={x + 12} y={y + 54}>{nd.count(props.counts)}</text> : null}
+            {nd.count && props.counts ? <text className="n-count" x={x + 12} y={y + 54}>{nd.count(props.counts)}</text> : null}
           </Link>
         );
       })}
