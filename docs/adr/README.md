@@ -21,3 +21,12 @@ Every architectural, data-structure, protocol, concurrency, and operational deci
 | [0008](0008-zero-allocation-ladder-and-hardening.md) | Phase 7: Zero-Allocation `PrimitivePriceLadder`, Retry Hardening & Real Multi-Socket WebSocket Proof | Accepted | 2026-12-19 |
 | [0009](0009-live-infra-verification.md) | Live Infrastructure Verification: Hold Accounting, Crash Recovery & Pessimistic Ledger Locking | Accepted | 2026-12-19 |
 | [0010](0010-distributed-wiring-and-hardening.md) | Distributed Wiring, Settlement Stream Ordering & Hardening | Accepted | 2026-12-19 |
+| [0011](0011-order-id-replay-window.md) | Order-Id Anti-Replay Window: A Re-Sent Order Never Executes Twice | Accepted | 2026-12-20 |
+| [0012](0012-engine-fail-stop-and-log-truncation-guard.md) | Engine Fail-Stop on Lost Output & Refusing a Truncated Input Log | Accepted | 2026-12-20 |
+| [0013](0013-gateway-assigned-order-ids-and-write-ahead-intents.md) | Gateway-Assigned Order Ids, Write-Ahead Intents & a Reserve That Cannot Be Fooled | Amended by 0016 | 2026-12-20 |
+| [0014](0014-ledger-self-trades-deposits-and-outbox-removal.md) | Ledger Self-Trades, Deposits as Events, Outbox Removal & Batched Durability | Amended by 0016 | 2026-12-21 |
+| [0015](0015-running-as-services.md) | Running as Services: One Image, Fail-Stop Processes, Topic Provisioning | Accepted | 2026-12-21 |
+| [0016](0016-review-fixes.md) | Fixes From the Independent Review | Accepted | 2026-12-21 |
+
+The narrative that connects these decisions (what was found, in what order, how each change was verified) is in
+[docs/ENGINEERING_LOG.md](../ENGINEERING_LOG.md).
