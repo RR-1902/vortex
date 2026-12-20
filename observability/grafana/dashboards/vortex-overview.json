@@ -2,43 +2,198 @@
   "title": "Vortex Exchange Overview",
   "uid": "vortex-overview",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "panels": [
     {
       "id": 1,
-      "title": "Matching Engine Orders / sec",
+      "title": "Matching: commands applied / sec",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "targets": [{ "expr": "rate(vortex_matching_orders_processed_total[1m])" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "sum by (symbol) (rate(vortex_matching_commands_processed_total[1m]))",
+          "legendFormat": "{{symbol}}"
+        }
+      ]
     },
     {
       "id": 2,
-      "title": "Active WebSocket Subscribers",
+      "title": "Ledger drift accounts (target: 0)",
       "type": "stat",
-      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
-      "targets": [{ "expr": "vortex_market_data_active_subscribers" }]
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "vortex_ledger_drift_accounts"
+        }
+      ]
     },
     {
       "id": 3,
-      "title": "Settlement Drift Findings (Target: 0)",
+      "title": "Risk/ledger mismatch accounts (target: 0)",
       "type": "stat",
-      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
-      "targets": [{ "expr": "vortex_settlement_drift_findings" }]
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "targets": [
+        {
+          "expr": "vortex_risk_ledger_mismatch_accounts"
+        }
+      ]
     },
     {
       "id": 4,
-      "title": "Slow Consumers Dropped / sec",
+      "title": "Lag behind the log (records)",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
-      "targets": [{ "expr": "rate(vortex_market_data_slow_consumers_dropped_total[1m])" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "targets": [
+        {
+          "expr": "vortex_matching_input_lag",
+          "legendFormat": "engine {{symbol}}"
+        },
+        {
+          "expr": "vortex_settlement_consumer_lag",
+          "legendFormat": "settlement"
+        },
+        {
+          "expr": "vortex_risk_sync_consumer_lag",
+          "legendFormat": "risk sync"
+        }
+      ]
     },
     {
       "id": 5,
-      "title": "Market Data Broadcast Rate",
+      "title": "Gateway: HTTP requests / sec by route and status",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
-      "targets": [{ "expr": "rate(vortex_market_data_broadcast_messages_total[1m])" }]
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "targets": [
+        {
+          "expr": "sum by (route, status) (rate(vortex_gateway_http_requests_total[1m]))",
+          "legendFormat": "{{route}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Settlement: events applied / sec",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "expr": "rate(vortex_settlement_events_applied_total[1m])",
+          "legendFormat": "settlement"
+        },
+        {
+          "expr": "rate(vortex_risk_sync_events_applied_total[1m])",
+          "legendFormat": "risk sync"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Gateway: pending intents",
+      "type": "stat",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 16
+      },
+      "targets": [
+        {
+          "expr": "vortex_gateway_pending_intents"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "WebSocket clients",
+      "type": "stat",
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 16
+      },
+      "targets": [
+        {
+          "expr": "vortex_market_data_connected_clients"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Market data: broadcast messages / sec",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "expr": "rate(vortex_market_data_broadcast_messages_total[1m])",
+          "legendFormat": "broadcast"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Service failures (any non-zero means a restart)",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "expr": "vortex_matching_failures_total",
+          "legendFormat": "matching"
+        },
+        {
+          "expr": "vortex_settlement_failures_total",
+          "legendFormat": "settlement"
+        },
+        {
+          "expr": "vortex_risk_sync_failures_total",
+          "legendFormat": "risk sync"
+        },
+        {
+          "expr": "vortex_gateway_failures_total",
+          "legendFormat": "gateway"
+        }
+      ]
     }
   ]
 }
