@@ -1,0 +1,90 @@
+// Adaptive quality: watch real frame times and step the renderer down (or carefully back up).
+// Pure logic so it can be tested without a GPU.
+
+export interface QualityLevel {
+  /** Upper bound for the canvas pixel ratio. */
+  dpr: number;
+  bloom: boolean;
+  dof: boolean;
+  /** Share of the flow particles that are drawn. */
+  particles: number;
+}
+
+export const LEVELS: readonly QualityLevel[] = [
+  { dpr: 1.75, bloom: true, dof: true, particles: 1 },
+  { dpr: 1.5, bloom: true, dof: false, particles: 1 },
+  { dpr: 1.25, bloom: true, dof: false, particles: 0.6 },
+  { dpr: 1, bloom: false, dof: false, particles: 0.35 },
+];
+
+export interface GovernorOptions {
+  /** Start level (0 = best). */
+  start?: number;
+  /** Average frame time above this steps quality down. */
+  slowMs?: number;
+  /** Average frame time below this, for long enough, steps quality back up. */
+  fastMs?: number;
+  /** Frames averaged before a decision. */
+  window?: number;
+  /** Consecutive fast windows needed before stepping up. */
+  upWindows?: number;
+  /** After this many step-ups the governor stops trying, so it cannot oscillate forever. */
+  maxUps?: number;
+}
+
+export class QualityGovernor {
+  level: number;
+  private sum = 0;
+  private frames = 0;
+  private fastRuns = 0;
+  private ups = 0;
+  private floor = 0;
+  private readonly slowMs: number;
+  private readonly fastMs: number;
+  private readonly window: number;
+  private readonly upWindows: number;
+  private readonly maxUps: number;
+  /** Mean frame time of the last completed window, for reporting. */
+  lastAverage = 0;
+
+  constructor(o: GovernorOptions = {}) {
+    this.level = o.start ?? 0;
+    this.slowMs = o.slowMs ?? 21;
+    this.fastMs = o.fastMs ?? 12.5;
+    this.window = o.window ?? 45;
+    this.upWindows = o.upWindows ?? 8;
+    this.maxUps = o.maxUps ?? 2;
+  }
+
+  /**
+   * Feed one frame's duration in milliseconds. Returns the new level when it changed, otherwise null.
+   * Frames longer than 250 ms are tab switches or stalls, not rendering cost, and are ignored.
+   */
+  sample(ms: number): number | null {
+    if (!(ms > 0) || ms > 250) return null;
+    this.sum += ms;
+    if (++this.frames < this.window) return null;
+    const avg = this.sum / this.frames;
+    this.lastAverage = avg;
+    this.sum = 0;
+    this.frames = 0;
+    if (avg > this.slowMs && this.level < LEVELS.length - 1) {
+      // A level that proved too slow is never tried again.
+      this.floor = this.level + 1;
+      this.level += 1;
+      this.fastRuns = 0;
+      return this.level;
+    }
+    if (avg < this.fastMs && this.level > this.floor && this.ups < this.maxUps) {
+      if (++this.fastRuns >= this.upWindows) {
+        this.level -= 1;
+        this.ups += 1;
+        this.fastRuns = 0;
+        return this.level;
+      }
+    } else {
+      this.fastRuns = 0;
+    }
+    return null;
+  }
+}
