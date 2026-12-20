@@ -67,6 +67,11 @@ class CrashRecoveryReplayTest {
 
         assertEquals(liveFinalState, recovered.orderBook().snapshot(),
                 "Recovered order book state must match pre-crash state 100%");
+        assertFalse(liveFinalState.replayWindow().isEmpty());
+        assertEquals(liveFinalState.replayWindow(), recovered.orderBook().snapshot().replayWindow(),
+                "Recovered order-id replay window must match pre-crash state");
+        assertEquals(maxNewOrderId(log.subList(0, 5_000)), store.load(SYM_ID).orElseThrow().replayWindow().maxSeen(),
+                "the snapshot on disk carries the window as of offset 4,999");
         assertEquals(expectedDeltaTrades, recoveredPub.trades,
                 "Delta replay must emit the exact same trades with identical deterministic eventIds");
     }
@@ -103,7 +108,52 @@ class CrashRecoveryReplayTest {
         assertEquals(0L, report.skippedRecords());
         assertEquals(500L, report.replayedRecords());
         assertEquals(expected, recovered.orderBook().snapshot());
+        assertEquals(expected.replayWindow(), recovered.orderBook().snapshot().replayWindow());
         assertEquals(livePub.trades, recoveredPub.trades);
+    }
+
+    @Test
+    void duplicateOfAnOrderFilledBeforeTheSnapshotIsStillRejectedAfterRecovery() throws Exception {
+        final FileSnapshotStore store = new FileSnapshotStore(tempDir);
+        final List<InboundRecord> log = new ArrayList<>();
+        log.add(new InboundRecord(0, SYMBOL, newOrder(1L, "SELL", 5L)));
+        log.add(new InboundRecord(1, SYMBOL, newOrder(2L, "BUY", 5L)));   // fills 1 and 2: the book is empty again
+        log.add(new InboundRecord(2, SYMBOL, newOrder(3L, "SELL", 5L)));  // liquidity a replayed buy could hit
+
+        final InMemoryPublisher livePub = new InMemoryPublisher();
+        final EventSourcedMatchingRunner live = new EventSourcedMatchingRunner(SYM_ID, SYMBOL, store, livePub, 1024, 256);
+        for (final InboundRecord r : log) {
+            live.applyRecord(r);
+        }
+        live.saveSnapshot();
+        assertEquals(1, livePub.trades.size());
+
+        // Crash, restart from the snapshot; then the gateway's retry of order 2 arrives.
+        final InMemoryPublisher recoveredPub = new InMemoryPublisher();
+        final EventSourcedMatchingRunner recovered = new EventSourcedMatchingRunner(
+                SYM_ID, SYMBOL, store, recoveredPub, 1024, 256);
+        assertEquals(3L, recovered.recover(log).skippedRecords());
+        recovered.applyRecord(new InboundRecord(3, SYMBOL, newOrder(2L, "BUY", 5L)));
+
+        assertEquals(0, recoveredPub.trades.size(), "a command consumed before the snapshot must not execute again");
+        assertEquals("DUPLICATE_ORDER_ID", recoveredPub.events.getLast().rejectReason());
+        assertEquals(5L, recovered.orderBook().bestAskQty());
+    }
+
+    private static byte[] newOrder(final long id, final String side, final long qty) {
+        return VortexWireCodec.encodeOrderCommand(new OrderCommandMessage("evt-" + id, "NEW_ORDER", SYM_ID, SYMBOL,
+                id, "SELL".equals(side) ? 10L : 20L, side, "LIMIT", "GTC", "CANCEL_RESTING", 100_00L, qty, id, id));
+    }
+
+    private static long maxNewOrderId(final List<InboundRecord> records) {
+        long max = 0L;
+        for (final InboundRecord r : records) {
+            final OrderCommandMessage msg = VortexWireCodec.decodeOrderCommand(r.payload());
+            if ("NEW_ORDER".equals(msg.commandType())) {
+                max = Math.max(max, msg.orderId());
+            }
+        }
+        return max;
     }
 
     @Test

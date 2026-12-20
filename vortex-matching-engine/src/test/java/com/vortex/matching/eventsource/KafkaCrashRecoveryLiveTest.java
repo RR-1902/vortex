@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -42,7 +43,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Runs against Kafka from docker-compose; skipped unless {@code VORTEX_LIVE=1}.
  */
 class KafkaCrashRecoveryLiveTest {
-    private static final String BOOTSTRAP = "localhost:9092";
+    /** In the build container Kafka is reached by service name; the spawned engine process gets the same address. */
+    private static final String BOOTSTRAP = System.getenv().getOrDefault("VORTEX_KAFKA_BOOTSTRAP", "localhost:9092");
     private static final int SYMBOL_ID = 1;
     private static final String SYMBOL = "BTC-USD";
     private static final int ORDERS = 300_000;
@@ -113,6 +115,8 @@ class KafkaCrashRecoveryLiveTest {
         assertEquals(expected.lastTradeId(), actual.lastTradeId(), "trade count / trade ids diverged");
         assertEquals(expected.bids(), actual.bids(), "bids diverged (price, FIFO order, quantities)");
         assertEquals(expected.asks(), actual.asks(), "asks diverged (price, FIFO order, quantities)");
+        assertFalse(expected.replayWindow().isEmpty());
+        assertEquals(expected.replayWindow(), actual.replayWindow(), "order-id replay window diverged");
         System.out.printf("[LIVE kafka] book identical: %,d resting bids, %,d resting asks, %,d trades%n",
                 actual.bids().size(), actual.asks().size(), restarted.orderBook().tradeCount());
     }

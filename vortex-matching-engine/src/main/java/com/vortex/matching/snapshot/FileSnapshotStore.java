@@ -1,6 +1,7 @@
 package com.vortex.matching.snapshot;
 
 import com.vortex.matching.model.OrderBookSnapshot;
+import com.vortex.matching.model.OrderBookSnapshot.ReplayWindowState;
 import com.vortex.matching.model.OrderBookSnapshot.RestingOrderSnapshot;
 import com.vortex.matching.model.Side;
 
@@ -22,11 +23,23 @@ import java.util.Optional;
 /**
  * Crash-safe, SHA-256 checksummed binary snapshot store for {@link OrderBookSnapshot}.
  * Writes to a temporary file, calls {@code fsync} ({@link FileChannel#force(boolean)}),
- * and atomically renames over the target snapshot file so mid-write crashes never corrupt recovery state.
+ * atomically renames over the target snapshot file and then fsyncs the directory, so a crash at any point
+ * leaves either the previous snapshot or the new one, never a torn or missing file.
+ *
+ * <p>Format version 2 appends the order-id replay window (ADR 0011) inside the checksummed payload:
+ * <pre>
+ *   magic "VXSN" | version | symbolId | lastSequence | lastTradeId | bidCount | askCount
+ *   | (bidCount + askCount) x 49-byte order | windowMaxSeen (8) | windowWordCount (4) | words (8 each)
+ *   | SHA-256 of everything before it
+ * </pre>
+ * Version 1 files (no window section) are still read; their window comes back empty.
  */
 public final class FileSnapshotStore {
     private static final byte[] MAGIC = {'V', 'X', 'S', 'N'};
-    private static final int VERSION = 1;
+    private static final int VERSION_1 = 1;
+    private static final int VERSION = 2;
+    private static final int HEADER_BYTES = 4 + 4 + 4 + 8 + 8 + 4 + 4; // magic .. askCount
+    private static final int WINDOW_HEADER_BYTES = 8 + 4; // maxSeen + word count
     private static final int CHECKSUM_BYTES = 32; // SHA-256
     private static final int ENTRY_BYTES = 8 + 8 + 1 + 8 + 8 + 8 + 8; // 49 bytes per resting order
 
@@ -62,7 +75,26 @@ public final class FileSnapshotStore {
         } catch (final AtomicMoveNotSupportedException e) {
             Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
         }
+        syncDirectory();
     }
+
+    /**
+     * The rename is only durable once the directory entry is on disk; without this a power failure can bring
+     * back the previous snapshot (or none) although {@code save} returned. Windows cannot open a directory as
+     * a channel (and NTFS journals the rename itself), so the failure is ignored there and nowhere else.
+     */
+    private void syncDirectory() throws IOException {
+        try (FileChannel dir = FileChannel.open(directory, StandardOpenOption.READ)) {
+            dir.force(true);
+        } catch (final IOException e) {
+            if (!IS_WINDOWS) {
+                throw e;
+            }
+        }
+    }
+
+    private static final boolean IS_WINDOWS =
+            System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).startsWith("windows");
 
     public Optional<OrderBookSnapshot> load(final int symbolId) throws IOException {
         final Path target = snapshotPath(symbolId);
@@ -70,7 +102,7 @@ public final class FileSnapshotStore {
             return Optional.empty();
         }
         final byte[] all = Files.readAllBytes(target);
-        if (all.length < MAGIC.length + 4 + 4 + 8 + 8 + 4 + 4 + CHECKSUM_BYTES) {
+        if (all.length < HEADER_BYTES + CHECKSUM_BYTES) {
             throw new SnapshotCorruptedException("Snapshot file truncated: " + target);
         }
         final int payloadLen = all.length - CHECKSUM_BYTES;
@@ -84,9 +116,11 @@ public final class FileSnapshotStore {
     }
 
     private static byte[] encode(final OrderBookSnapshot s) {
-        final int headerBytes = MAGIC.length + 4 + 4 + 8 + 8 + 4 + 4;
         final int totalOrders = s.bids().size() + s.asks().size();
-        final ByteBuffer buf = ByteBuffer.allocate(headerBytes + totalOrders * ENTRY_BYTES);
+        final ReplayWindowState window = s.replayWindow();
+        final ByteBuffer buf = ByteBuffer.allocate(Math.addExact(
+                Math.addExact(HEADER_BYTES, Math.multiplyExact(totalOrders, ENTRY_BYTES)),
+                Math.addExact(WINDOW_HEADER_BYTES, Math.multiplyExact(window.wordCount(), Long.BYTES))));
         buf.put(MAGIC);
         buf.putInt(VERSION);
         buf.putInt(s.symbolId());
@@ -100,6 +134,11 @@ public final class FileSnapshotStore {
         for (final RestingOrderSnapshot o : s.asks()) {
             writeOrder(buf, o);
         }
+        buf.putLong(window.maxSeen());
+        buf.putInt(window.wordCount());
+        for (int i = 0; i < window.wordCount(); i++) {
+            buf.putLong(window.word(i));
+        }
         return buf.array();
     }
 
@@ -111,7 +150,7 @@ public final class FileSnapshotStore {
             throw new SnapshotCorruptedException("Invalid snapshot magic header");
         }
         final int version = buf.getInt();
-        if (version != VERSION) {
+        if (version != VERSION && version != VERSION_1) {
             throw new SnapshotCorruptedException("Unsupported snapshot version: " + version);
         }
         final int symbolId = buf.getInt();
@@ -125,13 +164,29 @@ public final class FileSnapshotStore {
         if (bidCount < 0 || askCount < 0) {
             throw new SnapshotCorruptedException("Negative order count in snapshot");
         }
-        final long expectedRemaining = (long) (bidCount + askCount) * ENTRY_BYTES;
-        if (buf.remaining() != expectedRemaining) {
+        final long orderBytes = ((long) bidCount + askCount) * ENTRY_BYTES;
+        if (version == VERSION_1) {
+            if (buf.remaining() != orderBytes) {
+                throw new SnapshotCorruptedException("Snapshot body length mismatch");
+            }
+            final List<RestingOrderSnapshot> bids = readOrders(buf, bidCount);
+            final List<RestingOrderSnapshot> asks = readOrders(buf, askCount);
+            return new OrderBookSnapshot(symbolId, lastSequence, lastTradeId, bids, asks, ReplayWindowState.EMPTY);
+        }
+        if (buf.remaining() < orderBytes + WINDOW_HEADER_BYTES) {
             throw new SnapshotCorruptedException("Snapshot body length mismatch");
         }
         final List<RestingOrderSnapshot> bids = readOrders(buf, bidCount);
         final List<RestingOrderSnapshot> asks = readOrders(buf, askCount);
-        return new OrderBookSnapshot(symbolId, lastSequence, lastTradeId, bids, asks);
+        final long windowMaxSeen = buf.getLong();
+        final int wordCount = buf.getInt();
+        if (windowMaxSeen < 0L || wordCount < 0 || buf.remaining() != (long) wordCount * Long.BYTES) {
+            throw new SnapshotCorruptedException("Snapshot replay-window section malformed");
+        }
+        final long[] words = new long[wordCount];
+        buf.asLongBuffer().get(words);
+        return new OrderBookSnapshot(symbolId, lastSequence, lastTradeId, bids, asks,
+                new ReplayWindowState(windowMaxSeen, words));
     }
 
     private static void writeOrder(final ByteBuffer buf, final RestingOrderSnapshot o) {
