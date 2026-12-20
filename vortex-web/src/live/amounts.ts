@@ -83,15 +83,27 @@ export function formatScaled(value: Amount | null | undefined, scale: Amount, ma
 }
 
 /**
+ * Plain digits ("1234", "1234.5", ".5"), or digits grouped by commas in the one unambiguous way: a first group
+ * of one to three digits that does not start with 0, then groups of exactly three ("1,234,567.89").
+ */
+const DECIMAL_TEXT = /^(?:(\d*)|([1-9]\d{0,2}(?:,\d{3})+))(?:\.(\d*))?$/;
+
+/**
  * Decimal text to a fixed-point integer, exactly (no floating point): parseScaled("0.1", 100000000) = 10000000n.
  * Null unless the text is a positive decimal number that the scale can express without losing digits.
+ *
+ * A comma is accepted only as a thousands separator in the pattern above. Anything else with a comma is
+ * refused rather than guessed at: "0,5" is a half to much of the world, and stripping the comma would turn it
+ * into 5 (ten times the order the person typed). The same goes for "1,00", "1,2345", "01,234" and ",5".
  */
 export function parseScaled(text: string, scale: Amount): bigint | null {
   const s = toBig(scale);
-  const m = /^(\d*)(?:\.(\d*))?$/.exec(text.replace(/,/g, '').trim());
-  if (s == null || s <= 0n || !m || (m[1] === '' && (m[2] ?? '') === '')) return null;
-  const fracDigits = m[2] ?? '';
-  const numerator = BigInt((m[1] || '0') + fracDigits) * s;
+  const m = DECIMAL_TEXT.exec(text.trim());
+  if (s == null || s <= 0n || !m) return null;
+  const whole = m[2] != null ? m[2].replace(/,/g, '') : (m[1] ?? '');
+  const fracDigits = m[3] ?? '';
+  if (whole === '' && fracDigits === '') return null;
+  const numerator = BigInt((whole || '0') + fracDigits) * s;
   const denominator = 10n ** BigInt(fracDigits.length);
   if (numerator % denominator !== 0n) return null; // more decimals than the market supports
   const out = numerator / denominator;

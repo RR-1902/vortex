@@ -110,4 +110,20 @@ describe('parseScaled', () => {
     expect(parseScaled('0.5', 1)).toBeNull();
     expect(parseScaled('1', 0)).toBeNull();
   });
+  it('accepts commas only as thousands separators in the one unambiguous pattern', () => {
+    expect(parseScaled('1,234', 100)).toBe(123_400n);
+    expect(parseScaled('1,234,567.89', 100)).toBe(123_456_789n);
+    expect(parseScaled('12,345.6', 100)).toBe(1_234_560n);
+    expect(parseScaled('999,999', 1)).toBe(999_999n);
+    expect(parseScaled(' 1,000 ', 1)).toBe(1_000n);
+  });
+  it('refuses a comma it would have to guess about instead of dropping it', () => {
+    // "0,5" is one half in most of Europe. Dropping the comma made it 5: ten times the order.
+    expect(parseScaled('0,5', 100)).toBeNull();
+    for (const ambiguous of ['0,5', '1,5', '0,500', '01,234', '1,00', '1,2345', '12,34', '1234,567', ',5', '5,',
+      '1,,000', '1,000,00', '1.000,50', '1,000.5,0', '1.5,000', ',', '1, 000']) {
+      expect(parseScaled(ambiguous, 100), ambiguous).toBeNull();
+      expect(parseScaledSafe(ambiguous, 100), ambiguous).toBeNull();
+    }
+  });
 });

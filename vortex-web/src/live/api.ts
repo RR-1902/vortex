@@ -9,17 +9,70 @@ import type { OrderStatus, OrderType, Side, StpMode, TimeInForce } from '../sim/
 export interface SymbolInfo {
   symbolId: number; symbol: string; baseAsset: string; quoteAsset: string; priceScale: number; qtyScale: number;
 }
+/** Integers with at least this many digits are delivered as strings (2^53 has 16 digits). */
+const BIG_INTEGER_DIGITS = 16;
+
+/**
+ * Puts quotes around every integer literal of 16 or more digits that stands where a JSON value stands, and
+ * leaves everything else byte for byte as it was. It walks the text once and knows when it is inside a string
+ * (including escaped quotes and backslashes), so digits inside a string value or a key are never touched.
+ * Numbers with a fraction or an exponent are left alone: they are not amounts.
+ * Returns the same string object when there was nothing to quote.
+ */
+export function quoteBigIntegers(text: string): string {
+  let out = '';
+  let copied = 0; // text[0..copied) is already in `out`
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22 /* " */) {
+      i++;
+      while (i < n) {
+        const s = text.charCodeAt(i);
+        if (s === 0x5c /* \ */) i += 2;
+        else if (s === 0x22) break;
+        else i++;
+      }
+      i++; // past the closing quote (or the end of a broken document, which JSON.parse will reject)
+      continue;
+    }
+    const isDigit = c >= 0x30 && c <= 0x39;
+    if (isDigit || c === 0x2d /* - */) {
+      const start = i;
+      if (c === 0x2d) i++;
+      const digitsFrom = i;
+      while (i < n && text.charCodeAt(i) >= 0x30 && text.charCodeAt(i) <= 0x39) i++;
+      const digits = i - digitsFrom;
+      const next = i < n ? text.charCodeAt(i) : 0;
+      const integer = next !== 0x2e /* . */ && next !== 0x65 /* e */ && next !== 0x45 /* E */;
+      if (!integer) {
+        // skip the rest of the number: fraction and exponent characters are never the start of a string
+        while (i < n && /[0-9.eE+-]/.test(text[i])) i++;
+      } else if (digits >= BIG_INTEGER_DIGITS) {
+        out += text.slice(copied, start) + '"' + text.slice(start, i) + '"';
+        copied = i;
+      }
+      if (i === start) i++; // a lone "-": not ours to judge
+      continue;
+    }
+    i++;
+  }
+  return copied === 0 ? text : out + text.slice(copied);
+}
+
 /**
  * JSON.parse that does not round large integers: any integer of 16 or more digits is delivered as a string.
- * If quoting them would break the document (such a digit run inside a string value), it falls back to the
- * plain parse rather than fail.
+ *
+ * The text is first parsed as it is, so a document that is not valid JSON fails exactly as JSON.parse fails
+ * (quoting can never turn an invalid document into a valid one). Only then, and only if it contains such an
+ * integer, is it parsed again with those literals quoted by {@link quoteBigIntegers}; that pass cannot break
+ * a valid document, so there is no fallback to a parse that rounds.
  */
 export function parseJson(text: string): unknown {
-  const quoted = text.replace(/([:\[,]\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
-  if (quoted !== text) {
-    try { return JSON.parse(quoted); } catch { /* fall through to the plain parse */ }
-  }
-  return JSON.parse(text);
+  const plain: unknown = JSON.parse(text);
+  const quoted = quoteBigIntegers(text);
+  return quoted === text ? plain : JSON.parse(quoted);
 }
 
 /**
