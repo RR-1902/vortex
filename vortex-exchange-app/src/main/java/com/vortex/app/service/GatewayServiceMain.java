@@ -145,6 +145,10 @@ public final class GatewayServiceMain {
                         new RedisRateLimiter(perimeter, ordersPerSecond, 1_000L), perimeter,
                         new RedisOrderIdAllocator(perimeter), new PreTradeRiskService(holds, catalog.asNameMap()),
                         orderLog, responseTtl);
+                // An intent the sweeper re-publishes must still be inside the engine's replay window, or the
+                // engine rejects it as stale. Refuse to start with settings that guarantee that outcome.
+                RedisOrderIdAllocator.requireRecoveryWithinReplayWindow(intentStale, Duration.ofSeconds(1),
+                        com.vortex.matching.book.OrderIdReplayWindow.DEFAULT_WINDOW_SIZE);
                 final PendingIntentRecovery recovery = new PendingIntentRecovery(pipeline, perimeter, intentStale,
                         100, Duration.ofSeconds(1));
 

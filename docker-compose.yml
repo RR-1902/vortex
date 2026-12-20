@@ -39,6 +39,11 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 3
+      # The input log is the system of record: the matching engine rebuilds its book from it. Without a
+      # volume, recreating this container deletes every order ever accepted.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
     healthcheck:
       # A TCP probe, not kafka-topics.sh: starting a JVM for every check takes longer than the timeout on a
       # busy host and reports a healthy broker as unhealthy. Clients retry until the broker is actually ready.
@@ -275,6 +280,7 @@ services:
     mem_limit: 512m
 
 volumes:
+  kafka_data:
   postgres_data:
   redis_data:
   matching_snapshots:

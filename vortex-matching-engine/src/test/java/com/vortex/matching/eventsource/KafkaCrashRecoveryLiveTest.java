@@ -54,19 +54,29 @@ class KafkaCrashRecoveryLiveTest {
     void killedEngineRecoversToTheExactSameOrderBook(@TempDir final Path snapshotDir) throws Exception {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
         final String suffix = "crashtest-" + System.currentTimeMillis();
-        final String topic = TopicNames.withSuffix(suffix).ordersInbound();
+        final TopicNames names = TopicNames.withSuffix(suffix);
+        final String topic = names.ordersInbound();
         createTopic(topic);
+        // The engine's output topics exist before it starts. Left to auto-creation, its first flush waits for
+        // the broker to create six topics, which on a busy machine can outlast the kill window below; the engine
+        // was then killed at offset 511 (one poll batch) and the test reported a snapshot problem that was not one.
+        for (final String out : List.of(names.tradesExecuted(), names.ordersEvents(), names.orderbookDiffs(),
+                names.ordersDlq(), names.settlementEvents())) {
+            createTopic(out);
+        }
         final List<byte[]> log = generateOrders(ORDERS, 42L);
         produce(topic, log);
 
         // 1. Run the engine as its own OS process and kill it hard halfway through.
         final AtomicLong progress = new AtomicLong(-1L);
         final Process engine = startEngine(suffix, snapshotDir, progress);
-        final long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
+        final long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
         while (progress.get() < ORDERS / 2 && System.nanoTime() < killDeadline && engine.isAlive()) {
             Thread.sleep(2L);
         }
         assertTrue(engine.isAlive(), "engine died on its own before the kill");
+        assertTrue(progress.get() >= ORDERS / 2, "engine only reached offset " + progress.get()
+                + " in 300 s; the machine is too slow for this test to mean anything, so it stops here");
         engine.destroyForcibly(); // TerminateProcess / SIGKILL: no hooks, no final snapshot, no flush
         engine.waitFor(30, TimeUnit.SECONDS);
         final long killedAt = progress.get();
