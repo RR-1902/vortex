@@ -1,0 +1,741 @@
+package com.vortex.app.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.vortex.contracts.config.Env;
+import com.vortex.gateway.JwtVerifier;
+import org.HdrHistogram.Histogram;
+
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
+
+/**
+ * End-to-end load generator: drives the running stack only through its public surfaces (the gateway's HTTP
+ * API and the services' {@code /metrics}), then checks that the money still adds up.
+ *
+ * <ol>
+ *   <li><b>Accounts.</b> Creates {@code VORTEX_LOAD_ACCOUNTS} funded accounts: through
+ *       {@code POST /v1/demo/session}, or, when {@code VORTEX_ADMIN_TOKEN} and {@code VORTEX_JWT_SECRET} are
+ *       set, through {@code POST /v1/admin/deposits} with tokens it signs itself.</li>
+ *   <li><b>Load.</b> {@code VORTEX_LOAD_CONNECTIONS} workers (one HTTP/1.1 connection each) send a mix of
+ *       limit orders around {@code VORTEX_LOAD_MID_PRICE}: passive ones that rest, crossing ones that trade,
+ *       and cancels. With {@code VORTEX_LOAD_RATE} &gt; 0 the workers pace themselves to that total rate;
+ *       with 0 each sends its next request as soon as the last one is answered. Each account keeps at most
+ *       {@code VORTEX_LOAD_MAX_OPEN_ORDERS} orders open (the oldest is cancelled first), so the book and the
+ *       funds on hold stay bounded however long the run is. Measurements start after the warm-up.</li>
+ *   <li><b>Drain.</b> Reads how far the engine, settlement and risk sync are behind the log when the load
+ *       stops, cancels every order it still has open, and times how long the three lags take to reach zero.</li>
+ *   <li><b>Invariants.</b> For every account: nothing is left locked; the Redis balance (through the gateway)
+ *       equals the PostgreSQL ledger (read directly, when {@code VORTEX_DB_URL} / {@code VORTEX_DB_PASSWORD}
+ *       are set); no account is listed by the settlement service's reconciliation; and the accounts together
+ *       hold exactly what was deposited.</li>
+ * </ol>
+ * Prints one JSON object on stdout (logs go to stderr) and exits 0 only if every invariant held.
+ *
+ * <p>Latency is reported twice: {@code latencyMs} from the moment a request was sent, and, at a fixed rate,
+ * {@code latencyFromScheduleMs} from the moment it was <em>due</em>, which includes time spent queued behind a
+ * slow request (the figure that does not hide coordinated omission).
+ *
+ * <p>The conservation check assumes nobody else trades the symbol during the run and that the book was empty
+ * of other accounts' orders; set {@code VORTEX_LOAD_ASSERT_CONSERVATION=false} when that is not true.
+ */
+public final class LoadGeneratorMain {
+    private static final Logger LOG = System.getLogger(LoadGeneratorMain.class.getName());
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(15);
+
+    private final Config cfg;
+    private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(5)).build();
+    private final List<Account> accounts = new ArrayList<>();
+    private final Map<String, LongAdder> errors = new ConcurrentHashMap<>();
+    private final LongAdder accepted = new LongAdder();
+    private final LongAdder cancelsAccepted = new LongAdder();
+    private final LongAdder requests = new LongAdder();
+    private final AtomicLong keySequence = new AtomicLong();
+    private final String runId = Long.toString(System.currentTimeMillis(), 36);
+    private volatile boolean measuring;
+    private String symbol;
+    private String baseAsset;
+    private String quoteAsset;
+
+    record Config(String gateway, String matchingMetrics, String settlement, String riskSyncMetrics, int accounts,
+                  int connections, int rate, int warmupSeconds, int durationSeconds, String symbol, long midPrice,
+                  int spreadTicks, int maxQty, int cancelPercent, int crossPercent, int maxOpenOrders,
+                  int drainTimeoutSeconds, boolean assertConservation, String adminToken, byte[] jwtSecret,
+                  Map<String, Long> adminFunds, String dbUrl, String dbUser, String dbPassword) {
+        static Config from(final Env env) {
+            final String adminToken = env.get("VORTEX_ADMIN_TOKEN", null);
+            final String secret = env.get("VORTEX_JWT_SECRET", null);
+            final int cancel = percent(env, "VORTEX_LOAD_CANCEL_PERCENT", 15);
+            final int cross = percent(env, "VORTEX_LOAD_CROSS_PERCENT", 30);
+            if (cancel + cross > 100) {
+                throw new IllegalStateException("VORTEX_LOAD_CANCEL_PERCENT + VORTEX_LOAD_CROSS_PERCENT must be <= 100");
+            }
+            final int rate = env.getInt("VORTEX_LOAD_RATE", 200);
+            if (rate < 0) {
+                throw new IllegalStateException("VORTEX_LOAD_RATE must be >= 0 (0 = closed loop), got: " + rate);
+            }
+            final int warmup = env.getInt("VORTEX_LOAD_WARMUP_SECONDS", 5);
+            if (warmup < 0) {
+                throw new IllegalStateException("VORTEX_LOAD_WARMUP_SECONDS must be >= 0, got: " + warmup);
+            }
+            final Map<String, Long> funds = new LinkedHashMap<>();
+            for (final String entry : env.get("VORTEX_LOAD_FUNDS", "").split(",")) {
+                if (!entry.isBlank()) {
+                    final String[] kv = entry.trim().split(":");
+                    try {
+                        funds.put(kv[0], Long.parseLong(kv[1]));
+                    } catch (final RuntimeException e) {
+                        throw new IllegalStateException("VORTEX_LOAD_FUNDS entries must be ASSET:amount, got: " + entry);
+                    }
+                }
+            }
+            return new Config(
+                    trimSlash(env.get("VORTEX_LOAD_GATEWAY_URL", "http://localhost:8080")),
+                    env.get("VORTEX_LOAD_MATCHING_METRICS_URL", null),
+                    trimSlash(env.get("VORTEX_LOAD_SETTLEMENT_URL", null)),
+                    env.get("VORTEX_LOAD_RISK_SYNC_METRICS_URL", null),
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_ACCOUNTS", 20),
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_CONNECTIONS", 8),
+                    rate, warmup,
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_DURATION_SECONDS", 30),
+                    env.get("VORTEX_LOAD_SYMBOL", null),
+                    ServiceConfig.positiveLong(env, "VORTEX_LOAD_MID_PRICE", 10_000L),
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_SPREAD_TICKS", 50),
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_MAX_QTY", 5),
+                    cancel, cross,
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_MAX_OPEN_ORDERS", 40),
+                    ServiceConfig.positiveInt(env, "VORTEX_LOAD_DRAIN_TIMEOUT_SECONDS", 120),
+                    env.getBoolean("VORTEX_LOAD_ASSERT_CONSERVATION", true),
+                    adminToken,
+                    adminToken != null && secret != null ? secret.getBytes(StandardCharsets.UTF_8) : null,
+                    funds,
+                    env.get("VORTEX_DB_URL", null), env.get("VORTEX_DB_USER", "vortex"),
+                    env.get("VORTEX_DB_PASSWORD", null));
+        }
+
+        private static int percent(final Env env, final String name, final int fallback) {
+            final int v = env.getInt(name, fallback);
+            if (v < 0 || v > 100) {
+                throw new IllegalStateException(name + " must be between 0 and 100, got: " + v);
+            }
+            return v;
+        }
+
+        private static String trimSlash(final String url) {
+            return url != null && url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+        }
+
+        boolean adminMode() {
+            return adminToken != null && jwtSecret != null;
+        }
+
+        boolean ledgerCheck() {
+            return dbUrl != null && dbPassword != null;
+        }
+    }
+
+    /** One funded account and the orders it still has open (oldest first). */
+    private static final class Account {
+        final long id;
+        final String bearer;
+        final Map<String, Long> deposited;
+        final ConcurrentLinkedDeque<Long> open = new ConcurrentLinkedDeque<>();
+        final AtomicLong openCount = new AtomicLong();
+
+        Account(final long id, final String token, final Map<String, Long> deposited) {
+            this.id = id;
+            this.bearer = "Bearer " + token;
+            this.deposited = deposited;
+        }
+    }
+
+    private record Response(int status, JsonNode body) {
+        String errorCode() {
+            return body != null && body.hasNonNull("error") ? body.get("error").asText() : "HTTP_" + status;
+        }
+    }
+
+    private LoadGeneratorMain(final Config cfg) {
+        this.cfg = cfg;
+    }
+
+    public static void main(final String[] args) {
+        int status;
+        try {
+            status = new LoadGeneratorMain(Config.from(Env.system())).run();
+        } catch (final Throwable t) {
+            LOG.log(Level.ERROR, "load generator failed", t);
+            status = 2;
+        }
+        System.exit(status);
+    }
+
+    private int run() throws Exception {
+        resolveSymbol();
+        createAccounts();
+        LOG.log(Level.INFO, "{0} accounts ready on {1}; {2} connections, target rate {3}/s, warm-up {4} s, "
+                        + "measuring {5} s", accounts.size(), symbol, cfg.connections(),
+                cfg.rate() == 0 ? "closed loop" : String.valueOf(cfg.rate()), cfg.warmupSeconds(),
+                cfg.durationSeconds());
+
+        final List<Histogram> sent = new ArrayList<>();
+        final List<Histogram> scheduled = new ArrayList<>();
+        final AtomicBoolean stop = new AtomicBoolean();
+        final List<Thread> workers = new ArrayList<>();
+        for (int i = 0; i < cfg.connections(); i++) {
+            final Histogram a = new Histogram(TimeUnit.SECONDS.toNanos(60), 3);
+            final Histogram b = new Histogram(TimeUnit.SECONDS.toNanos(60), 3);
+            sent.add(a);
+            scheduled.add(b);
+            workers.add(Thread.ofPlatform().name("load-" + i).start(() -> work(stop, a, b)));
+        }
+        Thread.sleep(cfg.warmupSeconds() * 1_000L);
+        final long acceptedBefore = accepted.sum();
+        final long cancelsBefore = cancelsAccepted.sum();
+        final long requestsBefore = requests.sum();
+        errors.clear();
+        measuring = true;
+        final long t0 = System.nanoTime();
+        Thread.sleep(cfg.durationSeconds() * 1_000L);
+        measuring = false;
+        final double seconds = (System.nanoTime() - t0) / 1e9;
+        final long acceptedOrders = accepted.sum() - acceptedBefore;
+        final long acceptedCancels = cancelsAccepted.sum() - cancelsBefore;
+        final long sentRequests = requests.sum() - requestsBefore;
+        final Map<String, Long> errorCounts = new TreeMap<>();
+        errors.forEach((k, v) -> errorCounts.put(k, v.sum()));
+        stop.set(true);
+        for (final Thread w : workers) {
+            w.join(30_000L);
+        }
+        final long loadEnd = System.nanoTime();
+
+        // How far behind is everything at the moment the load stops?
+        final ObjectNode lagAtEnd = lags();
+        cancelEverythingOpen();
+        final long cancelsDone = System.nanoTime();
+        final ObjectNode drain = drain(loadEnd);
+        drain.put("finalCancelsMillis", (cancelsDone - loadEnd) / 1_000_000L);
+
+        final ObjectNode out = JSON.createObjectNode();
+        out.put("symbol", symbol);
+        out.put("accounts", accounts.size());
+        out.put("accountMode", cfg.adminMode() ? "admin deposits" : "demo sessions");
+        out.put("connections", cfg.connections());
+        out.put("targetRatePerSecond", cfg.rate());
+        out.put("warmupSeconds", cfg.warmupSeconds());
+        out.put("measuredSeconds", round(seconds));
+        out.put("requests", sentRequests);
+        out.put("acceptedOrders", acceptedOrders);
+        out.put("acceptedCancels", acceptedCancels);
+        out.put("acceptedOrdersPerSecond", round(acceptedOrders / seconds));
+        out.put("requestsPerSecond", round(sentRequests / seconds));
+        out.set("latencyMs", latency(sent));
+        if (cfg.rate() > 0) {
+            out.set("latencyFromScheduleMs", latency(scheduled));
+        }
+        final ObjectNode errs = out.putObject("errors");
+        errorCounts.forEach(errs::put);
+        out.set("lagAtLoadEnd", lagAtEnd);
+        out.set("drain", drain);
+        final ObjectNode invariants = invariants(drain.path("drained").asBoolean(false));
+        out.set("invariants", invariants);
+        final boolean ok = invariants.path("allHeld").asBoolean(false);
+        out.put("result", ok ? "PASS" : "FAIL");
+        System.out.println(JSON.writeValueAsString(out));
+        System.out.flush();
+        return ok ? 0 : 1;
+    }
+
+    // ---- setup -------------------------------------------------------------------------------------------
+
+    private void resolveSymbol() throws Exception {
+        final Response r = awaitGateway();
+        JsonNode chosen = null;
+        for (final JsonNode s : r.body()) {
+            if (cfg.symbol() == null || cfg.symbol().equals(s.path("symbol").asText())) {
+                chosen = s;
+                break;
+            }
+        }
+        if (chosen == null) {
+            throw new IllegalStateException("VORTEX_LOAD_SYMBOL " + cfg.symbol() + " is not served by the gateway");
+        }
+        symbol = chosen.path("symbol").asText();
+        baseAsset = chosen.path("baseAsset").asText();
+        quoteAsset = chosen.path("quoteAsset").asText();
+    }
+
+    /** The gateway may still be starting: ask for the symbols until it answers (up to a minute). */
+    private Response awaitGateway() throws Exception {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (true) {
+            try {
+                final Response r = call("GET", "/v1/symbols", null);
+                if (r.status() == 200 && r.body() != null && r.body().isArray() && !r.body().isEmpty()) {
+                    return r;
+                }
+            } catch (final Exception e) {
+                // not up yet
+            }
+            if (System.nanoTime() > deadline) {
+                throw new IllegalStateException("the gateway at " + cfg.gateway() + " did not answer GET /v1/symbols");
+            }
+            Thread.sleep(1_000L);
+        }
+    }
+
+    private void createAccounts() throws Exception {
+        if (cfg.adminMode()) {
+            createAccountsThroughAdminDeposits();
+            return;
+        }
+        while (accounts.size() < cfg.accounts()) {
+            final Response r = call("POST", "/v1/demo/session", "");
+            if (r.status() == 429) {
+                LOG.log(Level.INFO, "demo session rate limit reached after {0} accounts; waiting", accounts.size());
+                Thread.sleep(5_000L);
+                continue;
+            }
+            if (r.status() != 200) {
+                throw new IllegalStateException("POST /v1/demo/session answered " + r.status() + " " + r.errorCode()
+                        + " (is VORTEX_DEMO_MODE on? otherwise set VORTEX_ADMIN_TOKEN and VORTEX_JWT_SECRET)");
+            }
+            final Map<String, Long> deposited = new LinkedHashMap<>();
+            for (final JsonNode b : r.body().path("balances")) {
+                deposited.put(b.path("asset").asText(), b.path("available").asLong());
+            }
+            accounts.add(new Account(r.body().path("accountId").asLong(), r.body().path("token").asText(), deposited));
+        }
+    }
+
+    private void createAccountsThroughAdminDeposits() throws Exception {
+        if (cfg.adminFunds().isEmpty()) {
+            throw new IllegalStateException("VORTEX_LOAD_FUNDS (e.g. USD:100000000,BTC:1000) is required with "
+                    + "VORTEX_ADMIN_TOKEN");
+        }
+        final JwtVerifier jwt = new JwtVerifier(cfg.jwtSecret());
+        final long base = 6_000_000_000L + (System.currentTimeMillis() / 1000L % 1_000_000L) * 1_000L;
+        final Instant expires = Instant.now().plusSeconds(cfg.warmupSeconds() + cfg.durationSeconds() + 3_600L);
+        for (int i = 0; i < cfg.accounts(); i++) {
+            final long id = base + i;
+            for (final Map.Entry<String, Long> f : cfg.adminFunds().entrySet()) {
+                final String body = "{\"eventId\":\"load-" + id + "-" + f.getKey() + "\",\"accountId\":" + id
+                        + ",\"asset\":\"" + f.getKey() + "\",\"amount\":" + f.getValue() + "}";
+                final HttpResponse<String> resp = http.send(HttpRequest.newBuilder(
+                                URI.create(cfg.gateway() + "/v1/admin/deposits")).timeout(HTTP_TIMEOUT)
+                        .header("X-Admin-Token", cfg.adminToken()).header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() != 202) {
+                    throw new IllegalStateException("admin deposit answered " + resp.statusCode());
+                }
+            }
+            accounts.add(new Account(id, jwt.issueToken(id, expires), new LinkedHashMap<>(cfg.adminFunds())));
+        }
+        // Deposits become spendable when the settlement service has committed them and credited the risk store.
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        for (final Account a : accounts) {
+            while (true) {
+                final Map<String, long[]> b = balances(a);
+                if (a.deposited.entrySet().stream().allMatch(e -> b.containsKey(e.getKey())
+                        && b.get(e.getKey())[0] >= e.getValue())) {
+                    break;
+                }
+                if (System.nanoTime() > deadline) {
+                    throw new IllegalStateException("deposits for account " + a.id + " did not arrive within 60 s");
+                }
+                Thread.sleep(100L);
+            }
+        }
+    }
+
+    // ---- load --------------------------------------------------------------------------------------------
+
+    private void work(final AtomicBoolean stop, final Histogram fromSend, final Histogram fromSchedule) {
+        final ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        final long intervalNanos = cfg.rate() == 0 ? 0L
+                : (long) (1e9 * cfg.connections() / cfg.rate());
+        long due = System.nanoTime();
+        while (!stop.get()) {
+            if (intervalNanos > 0L) {
+                final long wait = due - System.nanoTime();
+                if (wait > 0L) {
+                    try {
+                        TimeUnit.NANOSECONDS.sleep(wait);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            } else {
+                due = System.nanoTime();
+            }
+            final Account account = accounts.get(rnd.nextInt(accounts.size()));
+            final int kind = rnd.nextInt(100);
+            final boolean cancel = account.openCount.get() >= cfg.maxOpenOrders()
+                    || (kind < cfg.cancelPercent() && !account.open.isEmpty());
+            final long sentAt = System.nanoTime();
+            final boolean record = measuring;
+            String outcome;
+            try {
+                outcome = cancel ? cancelOldest(account) : placeOrder(account, rnd, kind);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (final Exception e) {
+                outcome = "NETWORK";
+            }
+            final long done = System.nanoTime();
+            if (record && outcome != null) {
+                requests.increment();
+                fromSend.recordValue(Math.min(fromSend.getHighestTrackableValue(), done - sentAt));
+                fromSchedule.recordValue(Math.min(fromSchedule.getHighestTrackableValue(), Math.max(0L, done - due)));
+                if (!outcome.isEmpty()) {
+                    errors.computeIfAbsent(outcome, k -> new LongAdder()).increment();
+                }
+            }
+            due += intervalNanos;
+        }
+    }
+
+    /** Returns "" when accepted, otherwise the error code. */
+    private String placeOrder(final Account account, final ThreadLocalRandom rnd, final int kind) throws Exception {
+        final boolean buy = rnd.nextBoolean();
+        final boolean crossing = kind >= cfg.cancelPercent() && kind < cfg.cancelPercent() + cfg.crossPercent();
+        final long offset = rnd.nextInt(cfg.spreadTicks()) + 1L;
+        // Passive: buy below the mid, sell above it. Crossing: the other way round, so it meets resting orders.
+        final long price = Math.max(1L, cfg.midPrice() + ((buy == crossing) ? offset : -offset));
+        final String body = "{\"symbol\":\"" + symbol + "\",\"side\":\"" + (buy ? "BUY" : "SELL")
+                + "\",\"orderType\":\"LIMIT\",\"timeInForce\":\"GTC\",\"stpMode\":\"CANCEL_RESTING\",\"price\":" + price
+                + ",\"quantity\":" + (rnd.nextInt(cfg.maxQty()) + 1) + "}";
+        final Response r = call("POST", "/v1/orders", body, "Authorization", account.bearer,
+                "Idempotency-Key", nextKey());
+        if (r.status() == 202) {
+            accepted.increment();
+            account.open.addLast(r.body().path("orderId").asLong());
+            account.openCount.incrementAndGet();
+            return "";
+        }
+        return r.errorCode();
+    }
+
+    /** Cancels the account's oldest open order; {@code null} if another worker took it first. */
+    private String cancelOldest(final Account account) throws Exception {
+        final Long orderId = account.open.pollFirst();
+        if (orderId == null) {
+            return null;
+        }
+        account.openCount.decrementAndGet();
+        final Response r = call("DELETE", "/v1/orders/" + orderId + "?symbol=" + symbol, null,
+                "Authorization", account.bearer, "Idempotency-Key", nextKey());
+        if (r.status() == 202) {
+            cancelsAccepted.increment();
+            return "";
+        }
+        account.open.addFirst(orderId); // not cancelled: keep it for the final sweep
+        account.openCount.incrementAndGet();
+        return r.errorCode();
+    }
+
+    private void cancelEverythingOpen() throws Exception {
+        for (final Account account : accounts) {
+            int failures = 0;
+            while (!account.open.isEmpty()) {
+                final String outcome = cancelOldest(account);
+                if (outcome != null && !outcome.isEmpty()) {
+                    if (++failures > 50) {
+                        throw new IllegalStateException("could not cancel the open orders of account " + account.id
+                                + ": " + outcome);
+                    }
+                    Thread.sleep("RATE_LIMIT_EXCEEDED".equals(outcome) ? 250L : 50L);
+                }
+            }
+        }
+    }
+
+    private String nextKey() {
+        return "load-" + runId + "-" + keySequence.incrementAndGet();
+    }
+
+    // ---- drain and invariants ----------------------------------------------------------------------------
+
+    private ObjectNode lags() {
+        final ObjectNode n = JSON.createObjectNode();
+        n.put("engineInputLag", metric(cfg.matchingMetrics(), "vortex_matching_input_lag"));
+        n.put("settlementLag", metric(cfg.settlement() == null ? null : cfg.settlement() + "/metrics",
+                "vortex_settlement_consumer_lag"));
+        n.put("riskSyncLag", metric(cfg.riskSyncMetrics(), "vortex_risk_sync_consumer_lag"));
+        return n;
+    }
+
+    /** Polls the three lags until all are zero on two consecutive reads, or the timeout. */
+    private ObjectNode drain(final long loadEndNanos) throws InterruptedException {
+        final ObjectNode n = JSON.createObjectNode();
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(cfg.drainTimeoutSeconds());
+        int zeroReads = 0;
+        ObjectNode last = lags();
+        while (System.nanoTime() < deadline) {
+            last = lags();
+            boolean zero = true;
+            boolean any = false;
+            for (final JsonNode v : last) {
+                if (!v.isNull()) {
+                    any = true;
+                    zero &= v.asDouble() == 0d;
+                }
+            }
+            if (!any) {
+                n.put("drained", false);
+                n.put("note", "no service metrics URL is configured or reachable, so drain could not be observed");
+                return n;
+            }
+            zeroReads = zero ? zeroReads + 1 : 0;
+            if (zeroReads >= 2) {
+                n.put("drained", true);
+                n.put("millisFromLoadEndToZeroLag", (System.nanoTime() - loadEndNanos) / 1_000_000L);
+                return n;
+            }
+            Thread.sleep(250L);
+        }
+        n.put("drained", false);
+        n.set("lagAtTimeout", last);
+        return n;
+    }
+
+    private ObjectNode invariants(final boolean drained) throws Exception {
+        final ObjectNode n = JSON.createObjectNode();
+        final ArrayNode violations = JSON.createArrayNode();
+        if (!drained) {
+            violations.add("the services did not drain to zero lag within " + cfg.drainTimeoutSeconds() + " s");
+        }
+
+        // The last events may still be between "offset committed" and "visible": give the stores a moment.
+        List<String> balanceProblems = List.of();
+        final Map<String, Long> totals = new TreeMap<>();
+        for (int attempt = 0; attempt < 40; attempt++) {
+            balanceProblems = balanceProblems(totals);
+            if (balanceProblems.isEmpty()) {
+                break;
+            }
+            Thread.sleep(500L);
+        }
+        balanceProblems.stream().limit(20).forEach(violations::add);
+        n.put("accountsChecked", accounts.size());
+        n.put("nothingLeftLocked", balanceProblems.stream().noneMatch(p -> p.contains("locked")));
+        if (cfg.ledgerCheck()) {
+            n.put("riskStoreEqualsLedger", balanceProblems.stream().noneMatch(p -> p.contains("ledger")));
+        } else {
+            n.put("riskStoreEqualsLedger", "skipped: VORTEX_DB_URL / VORTEX_DB_PASSWORD not set");
+        }
+
+        final Map<String, Long> deposited = new TreeMap<>();
+        accounts.forEach(a -> a.deposited.forEach((asset, amount) -> deposited.merge(asset, amount, Long::sum)));
+        final boolean conserved = deposited.equals(totals);
+        final ObjectNode funds = n.putObject("funds");
+        funds.set("deposited", JSON.valueToTree(deposited));
+        funds.set("heldNow", JSON.valueToTree(totals));
+        funds.put("conserved", conserved);
+        if (!conserved && cfg.assertConservation()) {
+            violations.add("funds not conserved across the load accounts: deposited " + deposited + ", now " + totals);
+        }
+
+        if (cfg.settlement() != null) {
+            try {
+                final JsonNode rec = JSON.readTree(get(cfg.settlement() + "/reconciliation"));
+                int ours = 0;
+                for (final JsonNode m : rec.path("riskLedgerMismatch")) {
+                    final long id = m.path("accountId").asLong();
+                    if (accounts.stream().anyMatch(a -> a.id == id)) {
+                        ours++;
+                        violations.add("reconciliation reports a risk/ledger mismatch: " + m);
+                    }
+                }
+                for (final JsonNode d : rec.path("ledgerDrift")) {
+                    final String text = d.path("account").asText();
+                    if (accounts.stream().anyMatch(a -> text.startsWith("Account " + a.id + " "))) {
+                        ours++;
+                        violations.add("reconciliation reports ledger drift: " + d);
+                    }
+                }
+                final ObjectNode r = n.putObject("reconciliation");
+                r.put("passes", rec.path("passes").asLong());
+                r.put("findingsForLoadAccounts", ours);
+                r.put("ledgerDriftAccountsOverall", rec.path("ledgerDrift").size());
+                r.put("riskLedgerMismatchAccountsOverall", rec.path("riskLedgerMismatch").size());
+            } catch (final Exception e) {
+                violations.add("could not read the settlement service's /reconciliation: " + e);
+            }
+        } else {
+            n.put("reconciliation", "skipped: VORTEX_LOAD_SETTLEMENT_URL not set");
+        }
+        n.set("violations", violations);
+        n.put("allHeld", violations.isEmpty());
+        return n;
+    }
+
+    /** One pass over every account; fills {@code totals} with the sum of available + locked per asset. */
+    private List<String> balanceProblems(final Map<String, Long> totals) throws Exception {
+        totals.clear();
+        final List<String> problems = new ArrayList<>();
+        try (Connection db = cfg.ledgerCheck()
+                ? DriverManager.getConnection(cfg.dbUrl(), cfg.dbUser(), cfg.dbPassword()) : null) {
+            for (final Account a : accounts) {
+                final Map<String, long[]> risk = balances(a);
+                for (final Map.Entry<String, long[]> e : risk.entrySet()) {
+                    final long available = e.getValue()[0];
+                    final long locked = e.getValue()[1];
+                    totals.merge(e.getKey(), available + locked, Long::sum);
+                    if (locked != 0L) {
+                        problems.add("account " + a.id + " " + e.getKey() + ": " + locked + " still locked");
+                    }
+                    if (db != null) {
+                        final long[] ledger = ledgerBalance(db, a.id, e.getKey());
+                        if (ledger[0] != available || ledger[1] != locked) {
+                            problems.add("account " + a.id + " " + e.getKey() + ": risk store " + available + "/"
+                                    + locked + " differs from ledger " + ledger[0] + "/" + ledger[1]);
+                        }
+                    }
+                }
+            }
+        }
+        return problems;
+    }
+
+    private Map<String, long[]> balances(final Account a) throws Exception {
+        for (int attempt = 0; ; attempt++) {
+            final Response r = call("GET", "/v1/balances", null, "Authorization", a.bearer);
+            if (r.status() == 200) {
+                final Map<String, long[]> out = new LinkedHashMap<>();
+                for (final JsonNode b : r.body()) {
+                    out.put(b.path("asset").asText(),
+                            new long[]{b.path("available").asLong(), b.path("locked").asLong()});
+                }
+                return out;
+            }
+            if (attempt >= 20) {
+                throw new IllegalStateException("GET /v1/balances answered " + r.status() + " " + r.errorCode());
+            }
+            Thread.sleep(200L);
+        }
+    }
+
+    private static long[] ledgerBalance(final Connection db, final long accountId, final String asset)
+            throws Exception {
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT available, locked FROM accounts WHERE account_id = ? AND asset = ?")) {
+            ps.setLong(1, accountId);
+            ps.setString(2, asset);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? new long[]{rs.getLong(1), rs.getLong(2)} : new long[]{0L, 0L};
+            }
+        }
+    }
+
+    // ---- http --------------------------------------------------------------------------------------------
+
+    private Response call(final String method, final String path, final String body, final String... headers)
+            throws Exception {
+        final HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(cfg.gateway() + path)).timeout(HTTP_TIMEOUT)
+                .method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofString(body));
+        if (body != null) {
+            b.header("Content-Type", "application/json");
+        }
+        for (int i = 0; i < headers.length; i += 2) {
+            b.header(headers[i], headers[i + 1]);
+        }
+        final HttpResponse<String> resp = http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        JsonNode json = null;
+        try {
+            json = resp.body() == null || resp.body().isEmpty() ? null : JSON.readTree(resp.body());
+        } catch (final Exception e) {
+            // not JSON: the status code is all we have
+        }
+        return new Response(resp.statusCode(), json);
+    }
+
+    private String get(final String url) throws Exception {
+        final HttpResponse<String> resp = http.send(HttpRequest.newBuilder(URI.create(url)).timeout(HTTP_TIMEOUT)
+                .build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() != 200) {
+            throw new IllegalStateException(url + " answered " + resp.statusCode());
+        }
+        return resp.body();
+    }
+
+    /** Sum of every sample of {@code name} at {@code url}; {@code null} if it cannot be read. */
+    private Double metric(final String url, final String name) {
+        if (url == null) {
+            return null;
+        }
+        try {
+            return sumMetric(get(url), name);
+        } catch (final Exception e) {
+            return null;
+        }
+    }
+
+    /** Sums the samples of one metric in a Prometheus text body; {@code null} if absent or not a number. */
+    static Double sumMetric(final String text, final String name) {
+        Double sum = null;
+        for (final String line : text.split("\n")) {
+            if (line.startsWith(name) && line.length() > name.length()
+                    && (line.charAt(name.length()) == ' ' || line.charAt(name.length()) == '{')) {
+                final double v;
+                try {
+                    v = Double.parseDouble(line.substring(line.lastIndexOf(' ') + 1));
+                } catch (final NumberFormatException e) {
+                    return null;
+                }
+                if (Double.isNaN(v)) {
+                    return null;
+                }
+                sum = (sum == null ? 0d : sum) + v;
+            }
+        }
+        return sum;
+    }
+
+    private static ObjectNode latency(final List<Histogram> parts) {
+        final Histogram all = new Histogram(TimeUnit.SECONDS.toNanos(60), 3);
+        parts.forEach(all::add);
+        final ObjectNode n = JSON.createObjectNode();
+        n.put("count", all.getTotalCount());
+        n.put("p50", round(all.getValueAtPercentile(50) / 1e6));
+        n.put("p95", round(all.getValueAtPercentile(95) / 1e6));
+        n.put("p99", round(all.getValueAtPercentile(99) / 1e6));
+        n.put("max", round(all.getMaxValue() / 1e6));
+        return n;
+    }
+
+    private static double round(final double v) {
+        return Math.round(v * 100d) / 100d;
+    }
+}

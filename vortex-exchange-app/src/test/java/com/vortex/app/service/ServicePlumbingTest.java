@@ -142,6 +142,17 @@ class ServicePlumbingTest {
     }
 
     @Test
+    void loadGeneratorReadsMetricsFromPrometheusText() {
+        final String text = "# HELP vortex_matching_input_lag Lag.\n# TYPE vortex_matching_input_lag gauge\n"
+                + "vortex_matching_input_lag{symbol=\"BTC-USD\"} 3\nvortex_matching_input_lag{symbol=\"ETH-USD\"} 4\n"
+                + "vortex_matching_input_lag_other 100\nvortex_settlement_consumer_lag 0\nvortex_broken NaN\n";
+        assertEquals(7d, LoadGeneratorMain.sumMetric(text, "vortex_matching_input_lag"));
+        assertEquals(0d, LoadGeneratorMain.sumMetric(text, "vortex_settlement_consumer_lag"));
+        assertEquals(null, LoadGeneratorMain.sumMetric(text, "vortex_missing"), "absent is unknown, not zero");
+        assertEquals(null, LoadGeneratorMain.sumMetric(text, "vortex_broken"), "NaN is unknown, not zero");
+    }
+
+    @Test
     void schemaScriptIsSplitIntoStatementsWithCommentsRemoved() {
         final List<String> statements = LedgerSchema.statements(
                 "-- header; with a semicolon\nCREATE TABLE a (x INT);\n\n-- note\nCREATE INDEX i ON a (x); -- trailing; note\n");
