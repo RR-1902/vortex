@@ -44,6 +44,8 @@ public final class OrderHttp {
             "INVALID_PRICE", "price must be greater than zero",
             "MISSING_MARKET_BUY_CAP", "a MARKET BUY needs a positive price: the most quote currency it may spend",
             "NOTIONAL_OVERFLOW", "price x quantity does not fit in 64 bits",
+            "AMOUNT_TOO_LARGE", "price, quantity and price x quantity (or a market buy's cap) must each be at most "
+                    + com.vortex.contracts.AmountLimits.MAX_ORDER_AMOUNT,
             "ORDER_ID_CONFLICT", "the order id is already bound to a different order",
             "INVALID_AMOUNT", "the amount to hold is not valid");
 

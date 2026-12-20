@@ -160,4 +160,57 @@ class OrderProjectionTest {
         assertEquals("ETH-USD", view.recent(ALICE, 1).get(0).symbol());
         assertEquals("NONE", view.recent(ALICE, 1).get(0).rejectReason());
     }
+
+    /**
+     * The order filled. Minutes later a second copy of its command reaches the engine (a resumed intent, a
+     * late retry) and is refused: DUPLICATE_ORDER_ID while the engine still remembers the id, STALE_ORDER_ID
+     * once the id has left its replay window. Both are newer events with the order's own id and account, and
+     * neither says anything about the order that already ran.
+     */
+    @Test
+    void aLateDuplicateOfAFinishedOrderNeverOverwritesItsFinalState() {
+        view.apply(event(1001, ALICE, "BUY", "ACCEPTED", "NONE", 5_000, 10, 0, 7));
+        view.apply(event(1001, ALICE, "BUY", "FILLED", "NONE", 5_000, 10, 10, 9));
+        view.apply(event(1002, ALICE, "SELL", "ACCEPTED", "NONE", 5_100, 4, 0, 10));
+        view.apply(event(1002, ALICE, "SELL", "CANCELLED", "NONE", 5_100, 4, 1, 11));
+        final List<OrderView> before = view.recent(ALICE, 50);
+
+        assertFalse(view.apply(event(1001, ALICE, "BUY", "REJECTED", "STALE_ORDER_ID", 5_000, 10, 0, 900_000)));
+        assertFalse(view.apply(event(1001, ALICE, "BUY", "REJECTED", "DUPLICATE_ORDER_ID", 5_000, 10, 0, 900_001)));
+        assertFalse(view.apply(event(1002, ALICE, "SELL", "REJECTED", "STALE_ORDER_ID", 5_100, 4, 0, 900_002)));
+
+        assertEquals(before, view.recent(ALICE, 50));
+        assertEquals("FILLED", view.ordersOf(ALICE).get(1001L).status());
+        assertEquals(10, view.ordersOf(ALICE).get(1001L).filledQty());
+        assertEquals("CANCELLED", view.ordersOf(ALICE).get(1002L).status());
+        // A real rejection that was the order's own outcome is not overwritten by a later stale copy either.
+        view.apply(event(1003, ALICE, "BUY", "REJECTED", "FOK_NOT_FILLABLE", 5_000, 10, 0, 12));
+        assertFalse(view.apply(event(1003, ALICE, "BUY", "REJECTED", "STALE_ORDER_ID", 5_000, 10, 0, 900_003)));
+        assertEquals("FOK_NOT_FILLABLE", view.ordersOf(ALICE).get(1003L).rejectReason());
+    }
+
+    /**
+     * The gateway answered 202 (a resumed intent published the order), but the command reached the log after
+     * its id had left the engine's replay window, and the engine refused it. For this id that rejection is the
+     * outcome: the client must be able to see that its accepted order never executed, and why.
+     */
+    @Test
+    void anAcceptedOrderThatTheEngineTurnedAwayAsStaleIsShownRejectedWithThatReason() {
+        assertTrue(view.apply(event(2001, ALICE, "BUY", "REJECTED", "STALE_ORDER_ID", 5_000, 10, 0, 50)));
+        assertEquals(new OrderView(2001, "BTC-USD", "BUY", "REJECTED", "STALE_ORDER_ID", 5_000, 10, 0, 10, 50),
+                view.recent(ALICE, 50).get(0));
+        // Shown to the account named in the event only, like every order.
+        assertEquals(List.of(), view.recent(MALLORY, 50));
+    }
+
+    /** The defaults are sized for the gateway's heap: see the class comment for the arithmetic. */
+    @Test
+    void theDefaultBoundsKeepTheWorstCaseWellInsideTheGatewayHeap() {
+        final long worstCaseOrders =
+                (long) OrderProjection.DEFAULT_ORDERS_PER_ACCOUNT * OrderProjection.DEFAULT_MAX_ACCOUNTS;
+        assertEquals(200_000L, worstCaseOrders);
+        final long bytes = worstCaseOrders * 200L;           // about 200 bytes an order
+        final long gatewayHeap = 768L * 1024 * 1024 * 70 / 100; // 70% of the 768 MB container
+        assertTrue(bytes * 10 <= gatewayHeap, bytes + " bytes is more than a tenth of " + gatewayHeap);
+    }
 }

@@ -18,6 +18,11 @@ import java.util.List;
  *
  * <p>Fail-stop like the settlement service: on any error the consumer stops without committing, the process
  * exits 1 and the event is applied again after the restart (every operation is idempotent on its event id).
+ * That includes the store's own refusals, each logged at ERROR with what it means: a trade more than one id
+ * ahead of the last one applied (a gap: {@code TradeGapException}), a credit beyond the balance limit, and a
+ * hold that contradicts its account.
+ *
+ * <p>{@code /ready} is 200 only while the consumer holds its partition and has polled since it got it.
  *
  * <p>Environment: {@code VORTEX_KAFKA_BOOTSTRAP}, {@code VORTEX_SYMBOLS}, {@code VORTEX_TOPIC_SUFFIX},
  * {@code VORTEX_REDIS_URL}, {@code VORTEX_OPS_HOST} / {@code VORTEX_OPS_PORT}.
@@ -57,7 +62,7 @@ public final class RiskSyncServiceMain {
             final RiskHoldSyncConsumer consumer = new RiskHoldSyncConsumer(bootstrap, group, topics, risk,
                     catalog.asIdMap());
             final KafkaLag lag = new KafkaLag(admin);
-            try (OpsServer ops = new OpsServer(opsHost, opsPort, () -> consumer.failure() == null, () -> true,
+            try (OpsServer ops = new OpsServer(opsHost, opsPort, () -> consumer.failure() == null, consumer::ready,
                     () -> new PrometheusText()
                             .counter("vortex_risk_sync_events_applied_total",
                                     "Events read from settlement.events since start (trades and releases are applied, "
@@ -65,6 +70,9 @@ public final class RiskSyncServiceMain {
                             .gauge("vortex_risk_sync_consumer_lag",
                                     "Records in settlement.events not yet committed by the risk sync group.",
                                     lag.groupLag(group, List.of(topics.settlementEvents())))
+                            .counter("vortex_risk_sync_trades_already_applied_total",
+                                    "Trades the risk store had applied before (redeliveries and engine replays); "
+                                            + "they are skipped.", consumer.tradesAlreadyAppliedCount())
                             .counter("vortex_risk_sync_failures_total",
                                     "1 once the consumer has stopped on an error (the process then exits).",
                                     consumer.failure() == null ? 0 : 1)

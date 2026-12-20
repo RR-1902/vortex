@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -43,6 +44,43 @@ public final class OpsServer implements AutoCloseable {
         if (System.getProperty("sun.net.httpserver.nodelay") == null) {
             System.setProperty("sun.net.httpserver.nodelay", "true");
         }
+        applyConnectionLimits();
+    }
+
+    /**
+     * Limits for every JDK {@code HttpServer} in this process (the ops servers and the gateway's API). The JDK
+     * server has none by default: a client may take for ever to send its request, and any number of
+     * connections may be open. It reads these system properties once, when the first server is created, so
+     * they are set here, from the static initialiser of every class that creates one. A value given on the
+     * command line ({@code -D...}, or {@code JAVA_OPTS} in the image) wins.
+     * <ul>
+     *   <li>{@code sun.net.httpserver.maxReqTime} = 30: seconds a client has to send its whole request
+     *       (headers and body) before the connection is closed.</li>
+     *   <li>{@code sun.net.httpserver.maxRspTime} = 120: seconds a handler has to finish its response.</li>
+     *   <li>{@code sun.net.httpserver.idleInterval} = 30: seconds a kept-alive connection may sit idle.</li>
+     *   <li>{@code sun.net.httpserver.maxIdleConnections} = 200: idle kept-alive connections kept open.</li>
+     *   <li>{@code jdk.httpserver.maxConnections} = 4096: open connections per server; more are refused.</li>
+     * </ul>
+     * What remains: the limits are per server, not per client address, so one address can still take all 4,096
+     * connections; there is no TLS; and the timers are checked on the server's own schedule (about once a
+     * second), so they are accurate to seconds, not milliseconds.
+     */
+    static Map<String, String> jdkHttpServerLimits() {
+        // A method, not a constant: it is used from static initialisers, which run before later constants exist.
+        return Map.of(
+                "sun.net.httpserver.maxReqTime", "30",
+                "sun.net.httpserver.maxRspTime", "120",
+                "sun.net.httpserver.idleInterval", "30",
+                "sun.net.httpserver.maxIdleConnections", "200",
+                "jdk.httpserver.maxConnections", "4096");
+    }
+
+    static void applyConnectionLimits() {
+        jdkHttpServerLimits().forEach((name, value) -> {
+            if (System.getProperty(name) == null) {
+                System.setProperty(name, value);
+            }
+        });
     }
 
     public OpsServer(final String host, final int port, final BooleanSupplier healthy, final BooleanSupplier ready,

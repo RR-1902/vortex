@@ -186,7 +186,13 @@ public final class VortexExchangeNode implements AutoCloseable {
         return reconciliationWorker.reconcile();
     }
 
+    /**
+     * The book as of the last command the engine has finished. Callers wait for their command first
+     * ({@link #awaitDrained}); the view is told here that nothing more is coming for it, because in one
+     * process there is no "next diff" to prove a command complete (see {@link L2OrderBookView}).
+     */
     public L2OrderBookView.DepthSnapshot depthSnapshot(final int maxDepth) {
+        l2View.settle();
         return l2View.snapshot(maxDepth);
     }
 
@@ -267,9 +273,15 @@ public final class VortexExchangeNode implements AutoCloseable {
          */
         private void mirrorTradeIntoRiskStore(final TradeEvent trade) {
             final long notional = Math.multiplyExact(trade.price, trade.quantity);
-            riskHoldStore.applyTrade(trade.symbolId, trade.tradeId, trade.buyOrderId, trade.sellOrderId,
-                    trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
+            final var result = riskHoldStore.applyTrade(trade.symbolId, trade.tradeId, trade.buyOrderId,
+                    trade.sellOrderId, trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
                     symbol.baseAsset(), notional, trade.quantity);
+            if (!result.applied()) {
+                // In one process every trade is new and the next in line; anything else means the two books
+                // have already diverged, and carrying on would only hide where.
+                throw new IllegalStateException("trade " + trade.tradeId + " was not applied to the risk store: "
+                        + result);
+            }
         }
 
         /**

@@ -35,6 +35,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * so the service refuses to start if that topic can delete records (finite {@code retention.ms} or
  * {@code retention.bytes}, or compaction). {@code VORTEX_ALLOW_FINITE_RETENTION=true} overrides the refusal.
  *
+ * <p><b>One partition per symbol.</b> Each engine reads the whole partition its symbol hashes to and
+ * dead-letters commands for any other symbol, so the service refuses to start when two configured symbols
+ * hash to the same partition of {@code orders.inbound} ({@link TopicProvisioner#requireOnePartitionPerSymbol}).
+ *
+ * <p><b>A failed publisher is aborted, not flushed.</b> When a loop stops because an event could not be
+ * written, closing its {@link KafkaEventPublisher} discards what is still buffered
+ * ({@link KafkaEventPublisher#close()}): sending it would put records into the log that come after the one
+ * that was lost.
+ *
  * <p>Environment: {@code VORTEX_KAFKA_BOOTSTRAP}, {@code VORTEX_SYMBOLS}, {@code VORTEX_TOPIC_SUFFIX},
  * {@code VORTEX_SNAPSHOT_DIR} (default {@code /var/lib/vortex/snapshots}), {@code VORTEX_SNAPSHOT_INTERVAL}
  * (commands between snapshots, default 10000), {@code VORTEX_ENGINE_ORDER_CAPACITY} (default 1048576),
@@ -100,6 +109,10 @@ public final class MatchingServiceMain {
             TopicProvisionerMain.awaitTopics(admin, List.of(topics.ordersInbound(), topics.settlementEvents(),
                     topics.tradesExecuted(), topics.ordersEvents(), topics.orderbookDiffs(), topics.ordersDlq()));
             requireReplayableLog(admin, topics.ordersInbound(), allowFiniteRetention);
+            // Two symbols on one partition: each engine would dead-letter the other's orders. Refuse to start.
+            TopicProvisioner.requireOnePartitionPerSymbol(catalog, topics.ordersInbound(),
+                    Startup.connect("partitions of " + topics.ordersInbound(),
+                            () -> TopicProvisioner.partitionCount(admin, topics.ordersInbound())));
 
             final FileSnapshotStore snapshots = new FileSnapshotStore(snapshotDir);
             for (final SymbolConfig symbol : catalog.all()) {

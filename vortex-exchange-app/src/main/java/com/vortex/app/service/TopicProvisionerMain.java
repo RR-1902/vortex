@@ -16,7 +16,10 @@ import java.util.Map;
  *
  * <p>Environment: {@code VORTEX_KAFKA_BOOTSTRAP}, {@code VORTEX_TOPIC_SUFFIX} (optional),
  * {@code VORTEX_TOPIC_PARTITIONS} (default 3), {@code VORTEX_TOPIC_REPLICATION} (default 1; use 3 on a real
- * cluster). Exit status 1 if the topics could not be brought to the planned state.
+ * cluster), {@code VORTEX_SYMBOLS} (to check that no two symbols share a partition of {@code orders.inbound}).
+ * Exit status 1 if the topics could not be brought to the planned state. A broker that is not up yet is
+ * retried for two minutes; a topic with the wrong partition count, or two symbols on one partition, fails at
+ * once.
  */
 public final class TopicProvisionerMain {
     public static final String PARTITIONS_VAR = "VORTEX_TOPIC_PARTITIONS";
@@ -32,11 +35,14 @@ public final class TopicProvisionerMain {
             final Env env = Env.system();
             final List<TopicProvisioner.TopicSpec> plan = plan(env);
             final String bootstrap = ServiceConfig.kafkaBootstrap(env);
+            // Before anything is created: two symbols on one partition cannot be fixed afterwards.
+            TopicProvisioner.requireOnePartitionPerSymbol(ServiceConfig.symbols(env),
+                    ServiceConfig.topics(env).ordersInbound(), ServiceConfig.positiveInt(env, PARTITIONS_VAR, 3));
             try (Admin admin = admin(bootstrap)) {
-                Startup.connect("kafka topics at " + bootstrap, () -> {
+                provisionWithRetry("kafka topics at " + bootstrap, () -> {
                     TopicProvisioner.provision(admin, plan);
-                    return Boolean.TRUE;
-                });
+                    return null;
+                }, Startup.DEFAULT_CONNECT_BUDGET, null);
                 final List<String> problems = TopicProvisioner.verify(admin, plan);
                 if (!problems.isEmpty()) {
                     throw new IllegalStateException("topics are not in the planned state: " + problems);
@@ -48,6 +54,35 @@ public final class TopicProvisionerMain {
             status = 1;
         }
         System.exit(status);
+    }
+
+    /**
+     * Runs {@code provision}, retrying while the broker is not reachable yet (the usual start-up budget), but
+     * <b>not</b> when the answer is that an existing topic has the wrong layout
+     * ({@link TopicProvisioner.TopicLayoutException}): that is a decision for a person, it will be exactly
+     * as true in two minutes, and retrying it only hides the message behind 120 seconds of warnings.
+     *
+     * @param sleeper receives each wait in milliseconds; {@code null} really sleeps
+     */
+    static void provisionWithRetry(final String what, final java.util.concurrent.Callable<Void> provision,
+                                   final java.time.Duration budget, final java.util.function.LongConsumer sleeper) {
+        final TopicProvisioner.TopicLayoutException[] fatal = new TopicProvisioner.TopicLayoutException[1];
+        final java.util.concurrent.Callable<Boolean> attempt = () -> {
+            try {
+                provision.call();
+            } catch (final TopicProvisioner.TopicLayoutException e) {
+                fatal[0] = e; // not retried: leave the retry loop as if done, then fail below
+            }
+            return Boolean.TRUE;
+        };
+        if (sleeper == null) {
+            Startup.connect(what, attempt);
+        } else {
+            Startup.connect(what, budget, attempt, sleeper);
+        }
+        if (fatal[0] != null) {
+            throw fatal[0];
+        }
     }
 
     /** The topic plan this deployment's environment describes; other mains verify against the same plan. */

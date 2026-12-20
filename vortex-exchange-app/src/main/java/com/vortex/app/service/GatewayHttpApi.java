@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.vortex.app.http.OrderHttp;
 import com.vortex.app.http.OrderHttp.Reply;
 import com.vortex.app.http.OrderHttp.RequestRejected;
+import com.vortex.contracts.AmountLimits;
 import com.vortex.contracts.FundsDepositMessage;
 import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.SymbolCatalog;
@@ -35,7 +36,6 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /**
  * The gateway's public HTTP API. JSON everywhere; prices, quantities and balances are fixed-point integers;
@@ -64,23 +64,35 @@ import java.util.regex.Pattern;
  */
 public final class GatewayHttpApi implements AutoCloseable {
     private static final Logger LOG = System.getLogger(GatewayHttpApi.class.getName());
-    private static final Pattern IP_FORMAT = Pattern.compile("[0-9A-Fa-f:.]{2,45}");
     private static final int DEFAULT_ORDER_LIMIT = 50;
     private static final long FUNDING_POLL_MILLIS = 20L;
 
     /**
      * @param demoFunds          asset to amount credited to each demo account (demo mode needs at least one)
      * @param adminToken         secret for {@code X-Admin-Token}; {@code null} switches the admin endpoint off
-     * @param trustForwardedFor  take the client address from {@code X-Real-IP} (set by the reverse proxy).
-     *                           Only when every request really comes through that proxy: a direct client
-     *                           could otherwise pick its own address and dodge the per-address limit.
+     * @param trustedProxies     the peers whose {@code X-Real-IP} header names the client; from any other
+     *                           peer the header is ignored and the connection's own address is used
+     *                           ({@link TrustedProxies}). Per-address limits key IPv6 clients by their /64.
      * @param maxOrdersPerQuery  upper bound for {@code GET /v1/orders?limit=}
+     * @param maxDepositAmount   the largest amount one deposit may carry (admin or demo); see
+     *                           {@link AmountLimits}
      */
     public record Settings(String host, int port, boolean demoMode, Map<String, Long> demoFunds,
                            Duration demoTokenTtl, Duration demoFundingTimeout, String adminToken,
-                           boolean trustForwardedFor, int maxOrdersPerQuery) {
+                           TrustedProxies trustedProxies, int maxOrdersPerQuery, long maxDepositAmount) {
         public Settings {
             demoFunds = Map.copyOf(demoFunds);
+            Objects.requireNonNull(trustedProxies, "trustedProxies");
+            if (maxDepositAmount <= 0L || maxDepositAmount > AmountLimits.MAX_ACCOUNT_BALANCE) {
+                throw new IllegalArgumentException("the maximum deposit must be between 1 and "
+                        + AmountLimits.MAX_ACCOUNT_BALANCE);
+            }
+            for (final Map.Entry<String, Long> e : demoFunds.entrySet()) {
+                if (e.getValue() > maxDepositAmount) {
+                    throw new IllegalArgumentException("demo funds for " + e.getKey() + " exceed the maximum deposit "
+                            + maxDepositAmount);
+                }
+            }
             if (demoMode && demoFunds.isEmpty()) {
                 throw new IllegalArgumentException("demo mode needs demo funds");
             }
@@ -107,6 +119,7 @@ public final class GatewayHttpApi implements AutoCloseable {
     private final BalanceHoldStore balances;
     private final OrderProjection orders;
     private final FundsCommandPublisher.Sink deposits;
+    private final DepositIds depositIds;
     private final LongSupplier demoAccountIds;
     private final RateLimiter demoLimiter;
     private final RateLimiter readLimiter;
@@ -121,6 +134,43 @@ public final class GatewayHttpApi implements AutoCloseable {
     private final LongAdder depositsPublished = new LongAdder();
 
     /**
+     * Remembers, for ever, what each admin deposit's {@code eventId} was first used for.
+     *
+     * <p>A deposit is applied at most once per event id, by the ledger and by the risk store. That makes a
+     * retry safe, and it makes a <em>mistake</em> silent: an operator who reuses an event id for a different
+     * account, asset or amount got {@code 202 ACCEPTED} while the ledger quietly dropped the second deposit
+     * as a duplicate. The gateway therefore binds each event id to a fingerprint of the first request
+     * (account, asset, amount) before it publishes, and answers a later request that does not match with
+     * {@code 409 EVENT_ID_REUSED}.
+     *
+     * <p>Why here and not by asking the ledger: the gateway has no database connection and should not get one
+     * for this; the ledger is behind the gateway by the length of the log, so it cannot see a deposit that was
+     * published a moment ago; and its {@code processed_events} row records only that an id was used, not what
+     * for. A key in the gateway's own Redis is atomic, shared by every gateway, and written before the publish.
+     * Its limit: it is as durable as that Redis. If it is lost, a reused id is again accepted and dropped by
+     * the ledger, as before this check existed.
+     */
+    @FunctionalInterface
+    public interface DepositIds {
+        /**
+         * Binds {@code eventId} to {@code fingerprint} if it is not bound yet.
+         *
+         * @return the fingerprint the event id is bound to after the call (this one, or the first one's)
+         */
+        String bind(String eventId, String fingerprint);
+
+        /** In memory, for a single gateway and for tests. */
+        static DepositIds inMemory() {
+            final Map<String, String> bound = new ConcurrentHashMap<>();
+            return (eventId, fingerprint) -> {
+                final String first = bound.putIfAbsent(eventId, fingerprint);
+                return first == null ? fingerprint : first;
+            };
+        }
+    }
+
+    /**
+     * @param depositIds      what each admin deposit event id was first used for ({@link DepositIds})
      * @param demoAccountIds  a fresh account id per call, unique across gateways and restarts
      * @param demoLimiter     limits demo sessions (and admin attempts) per client address
      * @param readLimiter     limits the read endpoints per account (orders are limited inside the pipeline)
@@ -129,7 +179,8 @@ public final class GatewayHttpApi implements AutoCloseable {
     public GatewayHttpApi(final Settings settings, final SymbolCatalog catalog, final JwtVerifier jwt,
                           final ApiGatewayPipeline pipeline, final BalanceHoldStore balances,
                           final OrderProjection orders, final FundsCommandPublisher.Sink deposits,
-                          final LongSupplier demoAccountIds, final RateLimiter demoLimiter,
+                          final DepositIds depositIds, final LongSupplier demoAccountIds,
+                          final RateLimiter demoLimiter,
                           final RateLimiter readLimiter, final BooleanSupplier healthy, final BooleanSupplier ready,
                           final Supplier<String> extraMetrics) throws IOException {
         this.settings = Objects.requireNonNull(settings);
@@ -139,6 +190,7 @@ public final class GatewayHttpApi implements AutoCloseable {
         this.balances = Objects.requireNonNull(balances);
         this.orders = Objects.requireNonNull(orders);
         this.deposits = Objects.requireNonNull(deposits);
+        this.depositIds = Objects.requireNonNull(depositIds);
         this.demoAccountIds = Objects.requireNonNull(demoAccountIds);
         this.demoLimiter = Objects.requireNonNull(demoLimiter);
         this.readLimiter = Objects.requireNonNull(readLimiter);
@@ -460,8 +512,27 @@ public final class GatewayHttpApi implements AutoCloseable {
         }
         final long accountId = OrderHttp.longField(json, "accountId", 1L, false);
         final long amount = OrderHttp.longField(json, "amount", 1L, false);
+        if (amount > settings.maxDepositAmount()) {
+            throw new RequestRejected(400, "AMOUNT_TOO_LARGE", "amount must be at most " + settings.maxDepositAmount()
+                    + " in one deposit");
+        }
         final FundsDepositMessage deposit = new FundsDepositMessage(eventIdNode.textValue(), accountId,
                 assetNode.textValue(), amount, System.nanoTime());
+        // The event id belongs to the first deposit it was used for. Bound before publishing, so two requests
+        // racing with one id cannot both be published with different contents.
+        final String fingerprint = accountId + "|" + deposit.asset() + "|" + amount;
+        final String bound;
+        try {
+            bound = depositIds.bind(deposit.eventId(), fingerprint);
+        } catch (final RuntimeException e) {
+            throw new RequestRejected(503, "GATEWAY_STATE_UNAVAILABLE",
+                    "the deposit was not published: its event id could not be registered; send it again");
+        }
+        if (!fingerprint.equals(bound)) {
+            throw new RequestRejected(409, "EVENT_ID_REUSED", "this eventId was already used for a deposit with a "
+                    + "different account, asset or amount; that deposit stands and this one was not published. "
+                    + "Use a new eventId for a new deposit");
+        }
         try {
             deposits.publish(deposit);
         } catch (final RuntimeException e) {
@@ -475,15 +546,11 @@ public final class GatewayHttpApi implements AutoCloseable {
 
     // ---- helpers -----------------------------------------------------------------------------------------
 
+    /** The key per-address limits count this request under: see {@link TrustedProxies#clientKey}. */
     private String clientAddress(final HttpExchange ex) {
-        if (settings.trustForwardedFor()) {
-            final String forwarded = ex.getRequestHeaders().getFirst("X-Real-IP");
-            if (forwarded != null && IP_FORMAT.matcher(forwarded.trim()).matches()) {
-                return forwarded.trim();
-            }
-        }
         final InetSocketAddress remote = ex.getRemoteAddress();
-        return remote == null || remote.getAddress() == null ? "unknown" : remote.getAddress().getHostAddress();
+        return settings.trustedProxies().clientKey(remote == null ? null : remote.getAddress(),
+                ex.getRequestHeaders().getFirst("X-Real-IP"));
     }
 
     /** The first value of a query parameter, URL-decoded; {@code null} if absent. */
