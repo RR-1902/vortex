@@ -21,7 +21,8 @@ import java.nio.file.Path;
  * <p>Exit status: 0 after a clean stop, 2 for bad arguments, 1 when the engine had to stop itself (an outbound
  * event could not be written, or the input log is truncated or does not match the snapshot; ADR 0012). On 1 it
  * prints one {@code FATAL} line to stderr and saves nothing, so a supervisor can restart it: it then replays
- * from the last snapshot.
+ * from the last snapshot. A publisher that failed is aborted when it is closed, not flushed
+ * ({@link KafkaEventPublisher#close()}): nothing buffered after the lost record may reach the log.
  */
 public final class MatchingNodeMain {
     private MatchingNodeMain() {
