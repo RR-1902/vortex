@@ -67,6 +67,7 @@ class MarketDataBroadcasterTest {
         view.apply(new BookDiffMessage(1, "BUY", 101_00L, 8L, 2, 2L, 2L));
         view.apply(new BookDiffMessage(1, "SELL", 102_00L, 4L, 1, 3L, 3L));
         view.apply(new BookDiffMessage(1, "BUY", 101_00L, 0L, 0, 4L, 4L));
+        view.settle();
 
         final var snap = view.snapshot(5);
         assertEquals(1, snap.bids().size());
