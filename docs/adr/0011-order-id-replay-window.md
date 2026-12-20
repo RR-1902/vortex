@@ -116,8 +116,8 @@ Levels are now inserted worst → best (each one is the new best: an append), ke
 
 All numbers measured on the laptop from ADR 0009, inside the build container
 (`eclipse-temurin:25-jdk`, Java 25.0.5), **while two other builds and their live tests were running on the same
-machine**. Absolute timings are therefore several times worse than the README's and noisy; see the note on the
-benchmark.
+machine** (one other build during the last benchmark set). Absolute timings are therefore several times worse
+than the README's and noisy; see the benchmark row.
 
 | Check | Result |
 | :--- | :--- |
@@ -127,12 +127,13 @@ benchmark.
 | `CrashRecoveryReplayTest` | Snapshot + delta replay of 10,000 commands gives an identical book **and** identical window state; a duplicate of an order filled before the snapshot is rejected after recovery. |
 | Tests fail without the fix | One run with the fixes switched off (`check()` forced to `FRESH`, the store writing an empty window): 7 `OrderBookReplayProtectionTest` and 4 `OrderIdReplayWindowTest` tests fail (a re-sent order trades again: "expected 0 trades but was 1"), as do the v2 round trip, the crash-recovery equality and the duplicate-after-recovery test. The tests that still pass in that run are the ones guarding behaviour that already held (duplicate of a resting order, validation rejects, cancels, v1 load, checksum). |
 | Window cost in isolation | `check` + `record` on 20,000,000 ascending ids: 7.4–11.5 ns per order on the loaded machine (15–34 ns before the in-order fast path was added). The raw book spent 1,100–3,500 ns per command in the same conditions. |
-| `MatchingEngineBenchmark`, before vs after, interleaved | Raw book, 4 runs each in ABBA order: before 377k / 899k / 405k / 380k ops/s, after 775k / 463k / 520k / 688k ops/s; p99 before 4.6–6.2 µs, after 4.5–5.3 µs. An earlier set of 3 runs each (before the fast path, strictly before-then-after order) gave before 407k / 388k / 509k, after 333k / 319k / 289k; p99 5.6–6.5 µs vs 6.2–6.8 µs. Identical code varied 2.4× between runs, so **these runs can neither show nor rule out an effect of the window**; the README figure (5.05M/s on a quiet machine) was not reproduced and must be re-measured on a quiet machine before it is quoted for this build. |
+| `MatchingEngineBenchmark`, before vs after, interleaved (one JVM per run, ABBA order) | Raw book, 4 runs each, with one other build running: before 1.05M / 1.03M / 1.34M / 0.97M ops/s, p99 2.6–3.6 µs; after 1.50M / 1.17M / 1.43M / 1.36M ops/s, p99 2.2–3.1 µs. Disruptor peak: before 0.50M–1.48M, after 0.81M–1.41M ops/s. **No slowdown from the window is visible**; the "after" runs being faster is noise (identical code varied 1.4× here), not an effect of the change. Two earlier sets taken while three or four other builds were running were 2–4× slower and useless for comparison (before 377k–899k, after 289k–775k ops/s; identical code varied 2.4×). None of these runs reproduces the README's 5.05M ops/s, which was measured on the idle host JVM, not in a container next to other builds; that figure should be re-measured the same way before it is quoted for this build. |
 | `RestoreDepthBenchmark` (new), two runs each, median of 5 | 50,000 levels per side: 741 / 1,372 ms before → 44 / 33 ms after. 10,000 levels: 30 / 55 ms → 3.9 / 4.3 ms. 1,000 levels: 1.1 / 1.5 ms → 0.6 / 0.7 ms. |
 
 ## Risks & open items
 
-- The raw-book benchmark needs a quiet machine to confirm the window is invisible in throughput and p99.
+- The benchmark comparison was made in a container on a shared, busy machine. It shows no slowdown, but the
+  README numbers (idle host) have not been re-measured for this build.
 - The directory fsync is exercised by every snapshot test on Linux, but its effect (surviving power loss) is not
   tested; nothing here cuts power.
 - No migration exists for changing `W` on a running system.
