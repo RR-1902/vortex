@@ -3,20 +3,33 @@ package com.vortex.risk;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Thread-safe, exact semantic mirror of {@code reserve_balance.lua} and {@code release_balance.lua}.
- * Synchronizes per-account operations atomically so concurrent order bursts cannot double-spend.
+ * Thread-safe, exact semantic mirror of the Redis Lua scripts ({@code reserve_balance.lua},
+ * {@code release_balance.lua}, {@code consume_balance.lua}, {@code apply_trade.lua}, {@code credit_once.lua}).
+ * One lock serialises every operation, so concurrent order bursts cannot double-spend.
  */
 public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     private record AccountAsset(long accountId, String asset) {
     }
 
-    private record HoldRecord(AccountAsset key, long amount) {
+    /** {@code amount} shrinks as trades spend the hold; {@code original} is what was first reserved. */
+    private record HoldRecord(AccountAsset key, long amount, long original) {
+    }
+
+    /** What an order id was first used for, and whether funds were reserved or refused. */
+    private record Seen(AccountAsset key, long amount, boolean reserved) {
     }
 
     private final Object lock = new Object();
     private final ConcurrentHashMap<AccountAsset, Balance> balances = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, HoldRecord> holds = new ConcurrentHashMap<>();
     private final java.util.Set<String> appliedTrades = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<String> creditedEvents = ConcurrentHashMap.newKeySet();
+    /**
+     * Mirror of the Redis {@code ordseen:<orderId>} tombstones. Never pruned, so it grows by one entry per order
+     * id for the life of the process: acceptable for the single-node demo store, not for a long-running service
+     * (the Redis store expires them).
+     */
+    private final ConcurrentHashMap<Long, Seen> seenOrders = new ConcurrentHashMap<>();
 
     @Override
     public void creditAvailable(final long accountId, final String asset, final long amount) {
@@ -27,6 +40,21 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             final AccountAsset key = new AccountAsset(accountId, asset);
             final Balance cur = balances.getOrDefault(key, new Balance(0L, 0L));
             balances.put(key, new Balance(Math.addExact(cur.available(), amount), cur.locked()));
+        }
+    }
+
+    @Override
+    public boolean creditAvailableOnce(final String eventId, final long accountId, final String asset,
+                                       final long amount) {
+        if (amount <= 0L) {
+            throw new IllegalArgumentException("credit amount must be positive: " + amount);
+        }
+        synchronized (lock) {
+            if (!creditedEvents.add(eventId)) {
+                return false;
+            }
+            creditAvailable(accountId, asset, amount);
+            return true;
         }
     }
 
@@ -45,15 +73,30 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
         synchronized (lock) {
             final AccountAsset key = new AccountAsset(accountId, asset);
             final Balance cur = balances.getOrDefault(key, new Balance(0L, 0L));
-            if (holds.containsKey(orderId)) {
-                return new ReserveResult(ReserveStatus.DUPLICATE_IDEMPOTENT, cur.available(), cur.locked());
+            final HoldRecord hold = holds.get(orderId);
+            if (hold != null) {
+                final boolean same = hold.key().equals(key) && hold.original() == amount;
+                return new ReserveResult(same ? ReserveStatus.DUPLICATE_IDEMPOTENT : ReserveStatus.ORDER_ID_CONFLICT,
+                        cur.available(), cur.locked());
+            }
+            final Seen seen = seenOrders.get(orderId);
+            if (seen != null) {
+                final ReserveStatus status;
+                if (!seen.key().equals(key) || seen.amount() != amount) {
+                    status = ReserveStatus.ORDER_ID_CONFLICT;
+                } else {
+                    status = seen.reserved() ? ReserveStatus.ALREADY_PROCESSED : ReserveStatus.INSUFFICIENT_FUNDS;
+                }
+                return new ReserveResult(status, cur.available(), cur.locked());
             }
             if (cur.available() < amount) {
+                seenOrders.put(orderId, new Seen(key, amount, false));
                 return new ReserveResult(ReserveStatus.INSUFFICIENT_FUNDS, cur.available(), cur.locked());
             }
             final Balance updated = new Balance(cur.available() - amount, Math.addExact(cur.locked(), amount));
             balances.put(key, updated);
-            holds.put(orderId, new HoldRecord(key, amount));
+            holds.put(orderId, new HoldRecord(key, amount, amount));
+            seenOrders.put(orderId, new Seen(key, amount, true));
             return new ReserveResult(ReserveStatus.RESERVED, updated.available(), updated.locked());
         }
     }
@@ -79,7 +122,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             if (rem == 0L) {
                 holds.remove(orderId);
             } else {
-                holds.put(orderId, new HoldRecord(hold.key(), rem));
+                holds.put(orderId, new HoldRecord(hold.key(), rem, hold.original()));
             }
             return new ConsumeResult(true, toConsume, updated.available(), updated.locked());
         }
@@ -122,7 +165,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             if (rem == 0L) {
                 holds.remove(orderId);
             } else {
-                holds.put(orderId, new HoldRecord(hold.key(), rem));
+                holds.put(orderId, new HoldRecord(hold.key(), rem, hold.original()));
             }
             return new ReleaseResult(true, toRelease, updated.available(), updated.locked());
         }
