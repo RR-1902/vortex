@@ -132,8 +132,11 @@ export function Home() {
             </span>
           </nav>
           {live && !reduced ? (
-            <button type="button" className="btn btn--sm story__pause" onClick={() => { world.current?.setAmbient(paused); setPaused(!paused); }}>
-              {paused ? 'Resume the simulator' : 'Pause the simulator'}
+            <button type="button" className="story__pause" onClick={() => { world.current?.setAmbient(paused); setPaused(!paused); }}
+              aria-label={paused ? 'Resume the simulator' : 'Pause the simulator'} title={paused ? 'Resume the simulator' : 'Pause the simulator'}>
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                {paused ? <path d="M6 4l10 6-10 6z" fill="currentColor" /> : <path d="M5 4h3.5v12H5zM11.5 4H15v12h-3.5z" fill="currentColor" />}
+              </svg>
             </button>
           ) : null}
           <p className="story__status" role="status">

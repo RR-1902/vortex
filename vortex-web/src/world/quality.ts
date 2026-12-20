@@ -8,19 +8,25 @@ export interface QualityLevel {
   dof: boolean;
   /** Share of the flow particles that are drawn. */
   particles: number;
+  /**
+   * Mean frame time this level may cost before it is given up. The top level is held to 60 fps; the levels
+   * that still have bloom are allowed about 40 fps, because losing the grade costs the scene more than a
+   * few dropped frames do (measured on an Intel UHD iGPU: level 1 averages 20 ms, level 3 16.7 ms).
+   */
+  budgetMs: number;
 }
 
 export const LEVELS: readonly QualityLevel[] = [
-  { dpr: 1.75, bloom: true, dof: true, particles: 1 },
-  { dpr: 1.5, bloom: true, dof: false, particles: 1 },
-  { dpr: 1.25, bloom: true, dof: false, particles: 0.6 },
-  { dpr: 1, bloom: false, dof: false, particles: 0.35 },
+  { dpr: 1.75, bloom: true, dof: true, particles: 1, budgetMs: 21 },
+  { dpr: 1.5, bloom: true, dof: false, particles: 1, budgetMs: 25 },
+  { dpr: 1.25, bloom: true, dof: false, particles: 0.6, budgetMs: 25 },
+  { dpr: 1, bloom: false, dof: false, particles: 0.35, budgetMs: 50 },
 ];
 
 export interface GovernorOptions {
   /** Start level (0 = best). */
   start?: number;
-  /** Average frame time above this steps quality down. */
+  /** Overrides every level's own budget (for tests). */
   slowMs?: number;
   /**
    * Average frame time below this, for long enough, tries one level up. The default sits just above one
@@ -45,7 +51,7 @@ export class QualityGovernor {
   private fastRuns = 0;
   private ups = 0;
   private floor = 0;
-  private readonly slowMs: number;
+  private readonly slowMs: number | null;
   private readonly fastMs: number;
   private readonly window: number;
   private readonly windowMs: number;
@@ -58,7 +64,7 @@ export class QualityGovernor {
 
   constructor(o: GovernorOptions = {}) {
     this.level = o.start ?? 0;
-    this.slowMs = o.slowMs ?? 21;
+    this.slowMs = o.slowMs ?? null;
     this.fastMs = o.fastMs ?? 17.6;
     this.window = o.window ?? 45;
     this.windowMs = o.windowMs ?? 1200;
@@ -80,7 +86,7 @@ export class QualityGovernor {
     this.windows += 1;
     this.sum = 0;
     this.frames = 0;
-    if (avg > this.slowMs && this.level < LEVELS.length - 1) {
+    if (avg > (this.slowMs ?? LEVELS[this.level].budgetMs) && this.level < LEVELS.length - 1) {
       // A level that proved too slow is never tried again.
       this.floor = this.level + 1;
       this.level += 1;
