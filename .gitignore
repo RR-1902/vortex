@@ -35,3 +35,7 @@ snapshots/
 # Frontend
 vortex-web/node_modules/
 vortex-web/dist/
+
+# Local scratch (logs, caches) kept on this drive
+.work/
+.npm-cache/
