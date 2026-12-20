@@ -1,5 +1,6 @@
 package com.vortex.settlement;
 
+import com.vortex.contracts.FundsDepositMessage;
 import com.vortex.contracts.HoldReleaseRule;
 import com.vortex.contracts.OrderHoldMessage;
 import com.vortex.contracts.OrderLifecycleMessage;
@@ -7,6 +8,7 @@ import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.contracts.VortexWireCodec;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -15,36 +17,103 @@ import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Applies the engine's ordered {@code settlement.events} stream to the PostgreSQL ledger:
+ * Applies two streams to the PostgreSQL ledger.
+ *
+ * <p>The engine's ordered {@code settlement.events}:
  * <ul>
  *   <li>{@code ORDER_HOLD} → lock the order's funds ({@link PostgresSettlementRepository#placeHold}).</li>
  *   <li>{@code TRADE_EXECUTED} → double-entry settlement, shrinking both orders' holds.</li>
  *   <li>terminal {@code ORDER_LIFECYCLE} (FILLED / CANCELLED / REJECTED) → release what the order did not spend.
  *       Events about other commands (failed cancels, reused ids) are skipped: see {@link HoldReleaseRule}.</li>
  * </ul>
+ * And {@code funds.commands}:
+ * <ul>
+ *   <li>{@code FUNDS_DEPOSIT} → commit the deposit in the ledger, <em>then</em> credit the risk store through
+ *       {@link FundsCreditSink}. The gateway accepts an order only against funds in the risk store, so no
+ *       {@code ORDER_HOLD} can exist before the ledger holds the money it locks. The credit is repeated on
+ *       redelivery (the sink is idempotent), so a crash between the two steps does not lose it.</li>
+ * </ul>
  * Delivery is at-least-once (offsets are committed after the batch is in the database); every operation is
  * idempotent on the event id, so redelivery after a crash cannot double-apply anything.
+ *
+ * <p>Durability is paid once per poll batch, not once per event. Each engine event is still its own database
+ * transaction, but it commits without waiting for the disk
+ * ({@link PostgresSettlementRepository#deferringDurability()}); after the batch the consumer flushes the
+ * database and only then commits the Kafka offsets. A crash can therefore lose only events whose offsets were
+ * not committed, and those are delivered again. Deposits are the exception: each one is committed durably
+ * before the risk store is credited, because the credit is an effect outside the database.
+ *
+ * <p>Fail-stop: an event that cannot be applied stops the loop without committing its offset. It is never
+ * skipped. The failure is logged at ERROR with the event's type and id, kept in {@link #failure()}, and the
+ * {@code onFailure} hook runs once so the process can exit and be restarted by its supervisor.
  */
 public final class SettlementEventConsumer implements Runnable, AutoCloseable {
-    private final KafkaConsumer<String, byte[]> consumer;
-    private final String topic;
-    private final PostgresSettlementRepository repo;
+    private static final Logger LOG = System.getLogger(SettlementEventConsumer.class.getName());
+
+    private final Consumer<String, byte[]> consumer;
+    private final String settlementTopic;
+    private final String fundsTopic;
+    private final SettlementLedger ledger;
+    private final SettlementLedger durableLedger;
     private final Map<Integer, SymbolConfig> symbols;
+    private final FundsCreditSink creditSink;
+    private final Runnable onFailure;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong applied = new AtomicLong();
     private volatile Throwable failure;
+    /** The record being applied and what it decoded to; only read when reporting a failure. */
+    private ConsumerRecord<String, byte[]> currentRecord;
+    private String currentEvent;
 
+    /** Without a risk store: deposits are recorded in the ledger only, and a failure is only recorded. */
     public SettlementEventConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
                                    final PostgresSettlementRepository repo, final Map<Integer, SymbolConfig> symbols) {
+        this(bootstrapServers, groupId, topics, repo, symbols, FundsCreditSink.NONE, () -> {
+        });
+    }
+
+    /**
+     * @param creditSink called after each deposit is committed in the ledger; see {@link FundsCreditSink}
+     * @param onFailure  run once, on the consumer thread, when the loop stops on an error
+     */
+    public SettlementEventConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
+                                   final PostgresSettlementRepository repo, final Map<Integer, SymbolConfig> symbols,
+                                   final FundsCreditSink creditSink, final Runnable onFailure) {
+        this(kafkaConsumer(bootstrapServers, groupId), topics, repo.deferringDurability(), repo, symbols,
+                creditSink, onFailure);
+    }
+
+    /**
+     * @param ledger        applies engine events; must be durable after {@link SettlementLedger#flush()}
+     * @param durableLedger applies deposits; must be durable when {@code deposit} returns
+     */
+    SettlementEventConsumer(final Consumer<String, byte[]> consumer, final TopicNames topics,
+                            final SettlementLedger ledger, final SettlementLedger durableLedger,
+                            final Map<Integer, SymbolConfig> symbols,
+                            final FundsCreditSink creditSink, final Runnable onFailure) {
+        this.consumer = Objects.requireNonNull(consumer, "consumer must not be null");
+        this.settlementTopic = topics.settlementEvents();
+        this.fundsTopic = topics.fundsCommands();
+        this.ledger = Objects.requireNonNull(ledger, "ledger must not be null");
+        this.durableLedger = Objects.requireNonNull(durableLedger, "durableLedger must not be null");
+        this.symbols = Map.copyOf(symbols);
+        this.creditSink = Objects.requireNonNull(creditSink, "creditSink must not be null");
+        this.onFailure = Objects.requireNonNull(onFailure, "onFailure must not be null");
+    }
+
+    private static KafkaConsumer<String, byte[]> kafkaConsumer(final String bootstrapServers, final String groupId) {
         final Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
@@ -53,54 +122,91 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "500");
-        this.consumer = new KafkaConsumer<>(props);
-        this.topic = topics.settlementEvents();
-        this.repo = repo;
-        this.symbols = Map.copyOf(symbols);
+        return new KafkaConsumer<>(props);
     }
 
     @Override
     public void run() {
         running.set(true);
-        consumer.subscribe(List.of(topic));
         try {
+            consumer.subscribe(List.of(settlementTopic, fundsTopic));
             while (running.get()) {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
                 for (final ConsumerRecord<String, byte[]> rec : records) {
-                    apply(rec.value());
+                    currentRecord = rec;
+                    currentEvent = "undecoded event";
+                    apply(rec);
                     applied.incrementAndGet();
                 }
+                currentRecord = null;
                 if (!records.isEmpty()) {
+                    flushLedger(); // the whole batch on disk first; only then may Kafka forget it
                     consumer.commitSync();
                 }
             }
         } catch (final WakeupException e) {
             if (running.get()) {
-                failure = e;
+                fail(e);
             }
         } catch (final RuntimeException e) {
-            failure = e; // stop rather than skip: an unapplied ledger event must never be committed past
+            fail(e); // stop rather than skip: an unapplied ledger event must never be committed past
         }
     }
 
-    private void apply(final byte[] payload) {
+    private void fail(final RuntimeException e) {
+        failure = e;
+        running.set(false);
+        final ConsumerRecord<String, byte[]> rec = currentRecord;
+        final String where = rec == null
+                ? "outside an event (poll, ledger flush or offset commit)"
+                : "at " + currentEvent + " (" + rec.topic() + "-" + rec.partition() + " offset " + rec.offset() + ")";
+        LOG.log(Level.ERROR, "Settlement consumer stopped " + where + ". The offset was not committed and the "
+                + "event will be delivered again on restart; it is never skipped.", e);
         try {
-            switch (VortexWireCodec.messageType(payload)) {
+            onFailure.run();
+        } catch (final RuntimeException hookFailure) {
+            LOG.log(Level.ERROR, "Settlement consumer onFailure hook threw", hookFailure);
+        }
+    }
+
+    private void apply(final ConsumerRecord<String, byte[]> rec) {
+        final byte[] payload = rec.value();
+        final VortexWireCodec.MessageType type = VortexWireCodec.messageType(payload);
+        currentEvent = type.name();
+        final boolean fromFundsTopic = fundsTopic.equals(rec.topic());
+        if (fromFundsTopic != (type == VortexWireCodec.MessageType.FUNDS_DEPOSIT)) {
+            // The engine never writes deposits and the funds topic carries nothing else. A frame on the wrong
+            // topic means a producer is misconfigured; moving money on its word would be worse than stopping.
+            throw new IllegalStateException(type + " is not accepted from topic " + rec.topic());
+        }
+        try {
+            switch (type) {
                 case ORDER_HOLD -> {
                     final OrderHoldMessage hold = VortexWireCodec.decodeOrderHold(payload);
+                    currentEvent = type + " " + hold.eventId();
                     final SymbolConfig sym = symbol(hold.symbolId());
                     final String asset = "BUY".equals(hold.side()) ? sym.quoteAsset() : sym.baseAsset();
-                    repo.placeHold(hold.eventId(), hold.orderId(), hold.accountId(), asset, hold.amount());
+                    ledger.placeHold(hold.eventId(), hold.orderId(), hold.accountId(), asset, hold.amount());
                 }
                 case TRADE_EXECUTED -> {
                     final TradeExecutedMessage trade = VortexWireCodec.decodeTradeExecuted(payload);
-                    repo.settleTrade(trade, symbol(trade.symbolId()));
+                    currentEvent = type + " " + trade.eventId();
+                    ledger.settleTrade(trade, symbol(trade.symbolId()));
                 }
                 case ORDER_LIFECYCLE -> {
                     final OrderLifecycleMessage ev = VortexWireCodec.decodeOrderLifecycle(payload);
+                    currentEvent = type + " " + ev.eventId();
                     if (HoldReleaseRule.releasesHold(ev.status(), ev.rejectReason())) {
-                        repo.releaseRemaining("sym-" + ev.symbolId() + "-release-" + ev.orderId(), ev.orderId());
+                        ledger.releaseRemaining("sym-" + ev.symbolId() + "-release-" + ev.orderId(), ev.orderId());
                     }
+                }
+                case FUNDS_DEPOSIT -> {
+                    final FundsDepositMessage dep = VortexWireCodec.decodeFundsDeposit(payload);
+                    currentEvent = type + " " + dep.eventId();
+                    // Ledger first, durably. The return value is deliberately ignored: a redelivered deposit is
+                    // already in the ledger, but the crash that caused the redelivery may have come before the credit.
+                    durableLedger.deposit(dep.eventId(), dep.accountId(), dep.asset(), dep.amount());
+                    creditSink.credit(dep.eventId(), dep.accountId(), dep.asset(), dep.amount());
                 }
                 default -> {
                     // book diffs and commands are not settlement events
@@ -108,6 +214,14 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
             }
         } catch (final SQLException e) {
             throw new IllegalStateException("settlement failed; will retry from the last committed offset", e);
+        }
+    }
+
+    private void flushLedger() {
+        try {
+            ledger.flush();
+        } catch (final SQLException e) {
+            throw new IllegalStateException("ledger flush failed; will retry from the last committed offset", e);
         }
     }
 
