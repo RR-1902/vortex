@@ -47,7 +47,9 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
     private final AtomicLong diffs = new AtomicLong();
     private final AtomicLong trades = new AtomicLong();
     private final AtomicLong skippedUnknownSymbol = new AtomicLong();
+    private final AtomicLong undecodable = new AtomicLong();
     private volatile boolean caughtUp;
+    private volatile boolean truncatedDiffLog;
     private volatile Throwable failure;
 
     /** Single-symbol form: every diff must belong to {@code view}'s symbol. */
@@ -94,6 +96,13 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
             consumer.assign(all);
             consumer.seekToBeginning(diffPartitions);
             consumer.seekToEnd(tradePartitions);
+            // The book is rebuilt by replaying every diff since the first. If retention has deleted the start of
+            // the topic, levels that have not changed since are missing and the view is wrong without any error.
+            for (final Map.Entry<TopicPartition, Long> e : consumer.beginningOffsets(diffPartitions).entrySet()) {
+                if (e.getValue() > 0L) {
+                    truncatedDiffLog = true;
+                }
+            }
             final Map<TopicPartition, Long> target = new HashMap<>(consumer.endOffsets(diffPartitions));
             caughtUp = reached(target);
 
@@ -101,10 +110,16 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
                 final boolean live = caughtUp;
                 for (final ConsumerRecord<String, byte[]> rec : records) {
-                    if (rec.topic().equals(topics.orderbookDiffs())) {
-                        onDiff(VortexWireCodec.decodeBookDiff(rec.value()), live);
-                    } else {
-                        onTrade(VortexWireCodec.decodeTradeExecuted(rec.value()), live);
+                    try {
+                        if (rec.topic().equals(topics.orderbookDiffs())) {
+                            onDiff(VortexWireCodec.decodeBookDiff(rec.value()), live);
+                        } else {
+                            onTrade(VortexWireCodec.decodeTradeExecuted(rec.value()), live);
+                        }
+                    } catch (final IllegalArgumentException e) {
+                        // Market data is a view: one unreadable record must not take the feed down, and failing
+                        // here would replay from the start and hit the same record again. Count it and move on.
+                        undecodable.incrementAndGet();
                     }
                 }
                 if (!live) {
@@ -115,7 +130,8 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
             if (running.get()) {
                 failure = e;
             }
-        } catch (final RuntimeException e) {
+        } catch (final Throwable e) {
+            // Includes Errors: a dead consumer thread must be visible to /health, not leave a stale book served.
             failure = e;
         }
     }
@@ -191,6 +207,18 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
 
     public long tradeCount() {
         return trades.get();
+    }
+
+    public long undecodableCount() {
+        return undecodable.get();
+    }
+
+    /**
+     * True if the start of {@code orderbook.diffs} was already deleted when this consumer started: the views
+     * may be missing levels. The topic must be kept with infinite retention (see TopicProvisionerMain).
+     */
+    public boolean truncatedDiffLog() {
+        return truncatedDiffLog;
     }
 
     public long skippedUnknownSymbolCount() {
