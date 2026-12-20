@@ -17,6 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VortexEndToEndIntegrationTest {
+    private static long acceptedOrderId(final String body) {
+        final java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\\{\"orderId\":(\\d+),\"status\":\"ACCEPTED\"}").matcher(body);
+        assertTrue(m.matches(), "unexpected accepted body: " + body);
+        return Long.parseLong(m.group(1));
+    }
+
     private static final byte[] JWT_SECRET = "vortex-integration-test-secret-32+bytes!".getBytes(StandardCharsets.UTF_8);
     private static final SymbolConfig BTC_USD = new SymbolConfig(1, "BTC-USD", "BTC", "USD", 100L, 1L);
 
@@ -41,7 +48,8 @@ class VortexEndToEndIntegrationTest {
             assertEquals("OK", health.body());
 
             // 2. Unauthorized order rejected
-            final String sellJson = "{\"orderId\":101,\"accountId\":20,\"side\":\"SELL\",\"orderType\":\"LIMIT\","
+            // No orderId and no accountId: the gateway assigns the id, the account comes from the token.
+            final String sellJson = "{\"side\":\"SELL\",\"orderType\":\"LIMIT\","
                     + "\"timeInForce\":\"GTC\",\"price\":50000,\"quantity\":3}";
             final HttpResponse<String> unauth = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + "/v1/orders"))
@@ -50,6 +58,7 @@ class VortexEndToEndIntegrationTest {
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(401, unauth.statusCode());
+            assertEquals("{\"error\":\"UNAUTHORIZED\",\"message\":\"\"}", unauth.body());
 
             // 3. Seller places resting LIMIT SELL 3 @ 50000
             final String sellerToken = "Bearer " + node.issueToken(20L, Duration.ofMinutes(5));
@@ -61,6 +70,7 @@ class VortexEndToEndIntegrationTest {
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(202, sellResp.statusCode());
+            final long sellId = acceptedOrderId(sellResp.body());
             node.awaitDrained();
 
             // Verify live L2 depth shows ask level
@@ -72,7 +82,7 @@ class VortexEndToEndIntegrationTest {
 
             // 4. Buyer places crossing LIMIT BUY 3 @ 50000
             final String buyerToken = "Bearer " + node.issueToken(10L, Duration.ofMinutes(5));
-            final String buyJson = "{\"orderId\":102,\"accountId\":10,\"side\":\"BUY\",\"orderType\":\"LIMIT\","
+            final String buyJson = "{\"side\":\"BUY\",\"orderType\":\"LIMIT\","
                     + "\"timeInForce\":\"GTC\",\"price\":50000,\"quantity\":3}";
             final HttpResponse<String> buyResp = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + "/v1/orders"))
@@ -82,9 +92,11 @@ class VortexEndToEndIntegrationTest {
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(202, buyResp.statusCode());
+            final long buyId = acceptedOrderId(buyResp.body());
+            assertTrue(buyId > sellId, "gateway order ids increase: " + sellId + " then " + buyId);
             node.awaitDrained();
 
-            // 5. Idempotent retry returns replay without double-executing
+            // 5. Idempotent retry replays the original response (same status, same order id) without double-executing
             final HttpResponse<String> buyRetry = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + "/v1/orders"))
                             .header("Authorization", buyerToken)
@@ -92,8 +104,8 @@ class VortexEndToEndIntegrationTest {
                             .POST(HttpRequest.BodyPublishers.ofString(buyJson))
                             .build(),
                     HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, buyRetry.statusCode());
-            assertTrue(buyRetry.body().contains("DUPLICATE_REPLAY"));
+            assertEquals(202, buyRetry.statusCode());
+            assertEquals(buyResp.body(), buyRetry.body());
 
             // 6. Verify double-entry settlement balances & 0% drift
             assertEquals(new AccountBalance(350_000L, 0L, 3L), node.ledger().getBalance(10L, "USD"));

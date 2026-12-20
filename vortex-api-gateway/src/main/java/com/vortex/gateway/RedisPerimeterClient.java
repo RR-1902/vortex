@@ -3,7 +3,6 @@ package com.vortex.gateway;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
-import io.lettuce.core.SetArgs;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.sync.RedisCommands;
 
@@ -11,60 +10,99 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
 /**
- * Production Lettuce 7.9.0 adapter executing {@code redis/idempotency.lua} and
- * {@code redis/rate_limit.lua} atomically in Redis 7.4+.
+ * Lettuce adapter for everything the gateway perimeter keeps in Redis so that any number of gateway
+ * instances behave as one: idempotency keys with their write-ahead intents ({@code redis/idempotency*.lua}),
+ * the sliding-window rate limit ({@code redis/rate_limit.lua}) and the order id sequence ({@code INCR}).
  */
 public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseable {
+    public static final String DEFAULT_PENDING_INDEX_KEY = "idem:pending";
+    public static final String DEFAULT_ORDER_SEQUENCE_KEY = "vortex:order-seq";
+
+    private enum Script {
+        CLAIM("/redis/idempotency.lua"),
+        COMPLETE("/redis/idempotency_complete.lua"),
+        STALE("/redis/idempotency_stale.lua"),
+        RATE_LIMIT("/redis/rate_limit.lua");
+
+        private final String source;
+
+        Script(final String resource) {
+            this.source = loadResource(resource);
+        }
+    }
+
     private final RedisClient client;
     private final StatefulRedisConnection<String, String> connection;
     private final RedisCommands<String, String> commands;
-    private final String idempotencyScript;
-    private final String rateLimitScript;
-    private volatile String idempotencySha;
-    private volatile String rateLimitSha;
+    private final String pendingIndexKey;
+    private final String orderSequenceKey;
+    private final String[] shas = new String[Script.values().length];
 
     public RedisPerimeterClient(final String redisUri) {
+        this(redisUri, DEFAULT_PENDING_INDEX_KEY, DEFAULT_ORDER_SEQUENCE_KEY);
+    }
+
+    /**
+     * @param pendingIndexKey  sorted set that indexes unfinished intents; every gateway and recovery worker of
+     *                         one deployment must use the same key
+     * @param orderSequenceKey counter behind {@link #nextOrderId()}; one per deployment, never reset
+     */
+    public RedisPerimeterClient(final String redisUri, final String pendingIndexKey, final String orderSequenceKey) {
+        this.pendingIndexKey = pendingIndexKey;
+        this.orderSequenceKey = orderSequenceKey;
         this.client = RedisClient.create(redisUri);
         this.connection = client.connect();
         this.commands = connection.sync();
-        this.idempotencyScript = loadResource("/redis/idempotency.lua");
-        this.rateLimitScript = loadResource("/redis/rate_limit.lua");
-        this.idempotencySha = commands.scriptLoad(idempotencyScript);
-        this.rateLimitSha = commands.scriptLoad(rateLimitScript);
-    }
-
-    public InMemoryIdempotencyStore.ClaimResult claimIdempotency(
-            final String key, final String initialPayload, final Duration ttl) {
-        final String[] keys = {key};
-        final String[] args = {initialPayload, String.valueOf(ttl.toSeconds())};
-        final List<Object> res = evalSha(true, keys, args);
-        final long claimedFlag = Long.parseLong(String.valueOf(res.get(0)));
-        final String value = String.valueOf(res.get(1));
-        return new InMemoryIdempotencyStore.ClaimResult(claimedFlag == 1L, value);
-    }
-
-    public void storeIdempotencyResponse(final String key, final String responsePayload, final Duration ttl) {
-        commands.set(key, responsePayload, SetArgs.Builder.ex(ttl.toSeconds()));
+        for (final Script s : Script.values()) {
+            shas[s.ordinal()] = commands.scriptLoad(s.source);
+        }
     }
 
     @Override
-    public InMemoryIdempotencyStore.ClaimResult claim(final String key, final String initialPayload,
-                                                      final Duration ttl, final long nowMillis) {
-        return claimIdempotency(key, initialPayload, ttl);
+    public ClaimResult claim(final String key, final String intentPayload, final Duration intentTtl,
+                             final long nowMillis) {
+        final String[] keys = {key, pendingIndexKey};
+        final String[] args = {intentPayload, ttlSeconds(intentTtl), String.valueOf(nowMillis)};
+        final List<Object> res = eval(Script.CLAIM, ScriptOutputType.MULTI, keys, args);
+        return new ClaimResult(Long.parseLong(String.valueOf(res.get(0))) == 1L, String.valueOf(res.get(1)));
     }
 
     @Override
-    public void storeResponse(final String key, final String responsePayload, final Duration ttl, final long nowMillis) {
-        storeIdempotencyResponse(key, responsePayload, ttl);
+    public void complete(final String key, final String responsePayload, final Duration responseTtl,
+                         final long nowMillis) {
+        final String[] keys = {key, pendingIndexKey};
+        final String[] args = {responsePayload, ttlSeconds(responseTtl)};
+        eval(Script.COMPLETE, ScriptOutputType.INTEGER, keys, args);
     }
 
     @Override
-    public void release(final String key) {
-        commands.del(key);
+    public List<PendingIntent> stalePending(final long notAfterMillis, final long nowMillis, final int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        final String[] keys = {pendingIndexKey};
+        final String[] args = {String.valueOf(notAfterMillis), String.valueOf(nowMillis), String.valueOf(limit)};
+        final List<Object> flat = eval(Script.STALE, ScriptOutputType.MULTI, keys, args);
+        final List<PendingIntent> out = new ArrayList<>(flat.size() / 2);
+        for (int i = 0; i + 1 < flat.size(); i += 2) {
+            out.add(new PendingIntent(String.valueOf(flat.get(i)), String.valueOf(flat.get(i + 1))));
+        }
+        return out;
+    }
+
+    /** Number of intents currently indexed as pending (includes ones not yet stale). */
+    public long pendingCount() {
+        return commands.zcard(pendingIndexKey);
+    }
+
+    /** Next exchange order id: {@code INCR} on the sequence key, so it is unique across gateway instances. */
+    public long nextOrderId() {
+        return commands.incr(orderSequenceKey);
     }
 
     public SlidingWindowRateLimiter.Decision allowRequest(
@@ -76,27 +114,24 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
                 String.valueOf(maxRequests),
                 nowMillis + "-" + UUID.randomUUID()
         };
-        final List<Object> res = evalSha(false, keys, args);
+        final List<Object> res = eval(Script.RATE_LIMIT, ScriptOutputType.MULTI, keys, args);
         final boolean allowed = Long.parseLong(String.valueOf(res.get(0))) == 1L;
         final int remaining = Integer.parseInt(String.valueOf(res.get(1)));
         final int current = Integer.parseInt(String.valueOf(res.get(2)));
         return new SlidingWindowRateLimiter.Decision(allowed, remaining, current);
     }
 
-    @SuppressWarnings("unchecked")
-    private List<Object> evalSha(final boolean isIdempotency, final String[] keys, final String[] args) {
-        final String sha = isIdempotency ? idempotencySha : rateLimitSha;
+    private static String ttlSeconds(final Duration ttl) {
+        return String.valueOf(Math.max(1L, ttl.toSeconds()));
+    }
+
+    private <T> T eval(final Script script, final ScriptOutputType type, final String[] keys, final String[] args) {
         try {
-            return (List<Object>) commands.evalsha(sha, ScriptOutputType.MULTI, keys, args);
+            return commands.evalsha(shas[script.ordinal()], type, keys, args);
         } catch (final RedisNoScriptException e) {
-            final String script = isIdempotency ? idempotencyScript : rateLimitScript;
-            final String reloaded = commands.scriptLoad(script);
-            if (isIdempotency) {
-                idempotencySha = reloaded;
-            } else {
-                rateLimitSha = reloaded;
-            }
-            return (List<Object>) commands.eval(script, ScriptOutputType.MULTI, keys, args);
+            // Redis restarted or SCRIPT FLUSH ran: reload the script and run it once with plain EVAL.
+            shas[script.ordinal()] = commands.scriptLoad(script.source);
+            return commands.eval(script.source, type, keys, args);
         }
     }
 
