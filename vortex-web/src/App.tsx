@@ -62,13 +62,14 @@ export function App() {
   const [theme, toggleTheme] = useTheme();
   const { pathname } = useLocation();
   const main = useRef<HTMLElement>(null);
-  const first = useRef(true);
+  const shown = useRef(pathname);
   usePointerLight();
   useEffect(() => {
+    if (shown.current === pathname) return; // first paint (and a strict-mode re-run): leave focus alone
+    shown.current = pathname;
     window.scrollTo(0, 0);
     // After a navigation, keyboard and screen-reader users start at the new page, not at the old link.
-    if (first.current) first.current = false;
-    else main.current?.focus({ preventScroll: true });
+    main.current?.focus({ preventScroll: true });
   }, [pathname]);
   const home = pathname === '/';
   const section = pathname.split('/')[1] ?? '';

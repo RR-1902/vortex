@@ -193,7 +193,7 @@ export function Playground() {
       <section className="panel" aria-labelledby="pg-open">
         <div className="panel__head"><h2 className="h3" id="pg-open">{accountName(account)}'s open orders</h2><span className="small muted num">{n(myOpen.length)} open</span></div>
         {myOpen.length === 0 ? <p className="muted">No open orders. Place a limit order away from the market and it will rest here.</p> : (
-          <div className="scroll-x">
+          <div className="scroll-x" tabIndex={0} role="region" aria-label="Open orders">
             <table className="t">
               <thead><tr><th>Order</th><th>Side</th><th className="r">Price</th><th className="r">Quantity</th><th className="r">Filled</th><th>Status</th><th className="r">Held</th><th><span className="sr-only">Actions</span></th></tr></thead>
               <tbody>

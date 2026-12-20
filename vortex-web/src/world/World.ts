@@ -58,6 +58,8 @@ export interface WorldDebug {
 export interface WorldHandle {
   dispose: () => void;
   debug: () => WorldDebug;
+  /** Stop or resume everything that moves by itself (the simulator and the events in flight). Scroll still works. */
+  setAmbient: (on: boolean) => void;
   /** Pin a quality level and stop adapting (for measuring); null hands control back to the governor. */
   force: (level: number | null) => void;
 }
@@ -507,7 +509,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
       const t = v(c.camera.target[0], c.camera.target[1], c.camera.target[2]);
       const p = v(c.camera.position[0], c.camera.position[1], c.camera.position[2]);
       // Tall screens: pull straight back along the view direction instead of cropping the sides.
-      if (narrow) p.sub(t).multiplyScalar(1.5).add(t);
+      if (narrow) p.sub(t).multiplyScalar(1.95).add(t);
       pos.push(p);
       look.push(t);
     }
@@ -550,7 +552,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
     composer.setSize(w, h);
     camera.aspect = w / h;
     // Lens shift: keep the subject clear of the copy (left on wide screens, bottom on phones).
-    if (narrow) camera.setViewOffset(w, h, 0, Math.round(h * 0.17), w, h);
+    if (narrow) camera.setViewOffset(w, h, 0, Math.round(h * 0.27), w, h);
     else camera.setViewOffset(w, h, -Math.round(w * 0.2), 0, w, h);
     camera.updateProjectionMatrix();
     measure();
@@ -694,6 +696,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   };
 
   let pinned = false;
+  let ambient = true;
   let cpuSum = 0;
   let cpuN = 0;
   const frame = (now: number) => {
@@ -716,8 +719,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
     }
     smooth = damp(smooth, exact, 5.2, dt);
     if (Math.abs(smooth - exact) < 0.0002) smooth = exact;
-    time += dt;
-    simClock += dt;
+    if (ambient) { time += dt; simClock += dt; }
     if (simClock > 1.15) { simClock = 0; simStep(); }
     update(dt);
     render();
@@ -764,6 +766,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
       triangles: renderer.info.render.triangles, dpr, frames, cpuMs: cpuN ? cpuSum / cpuN : 0,
       takeFrames: () => frameLog.splice(0, frameLog.length),
     }),
+    setAmbient: (on) => { ambient = on; },
     force: (level) => {
       pinned = level != null;
       if (level != null) { governor.level = Math.max(0, Math.min(LEVELS.length - 1, level)); applyQuality(); }

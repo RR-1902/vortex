@@ -61,7 +61,7 @@ export function DoubleEntry() {
           </div>
         </div>
         {last ? (
-          <div className="scroll-x">
+          <div className="scroll-x" tabIndex={0} role="region" aria-label="Ledger rows">
             <table className="t">
               <caption className="sr-only">Ledger rows written for the latest trade</caption>
               <thead><tr><th>Row</th><th>Account</th><th>Asset</th><th>Bucket</th><th className="r">Change</th><th>Meaning</th></tr></thead>
