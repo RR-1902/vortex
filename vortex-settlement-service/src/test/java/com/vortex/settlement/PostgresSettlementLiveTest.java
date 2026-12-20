@@ -344,6 +344,132 @@ class PostgresSettlementLiveTest {
         }
     }
 
+    private static HikariDataSource pool(final int size, final PostgresDataSources.Timeouts timeouts) {
+        return PostgresDataSources.pooled(
+                System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
+                System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), size,
+                timeouts);
+    }
+
+    /**
+     * Somebody's open transaction holds a lock on an account row (a psql session that ran an UPDATE and never
+     * committed). The ledger call must fail with "lock not available", so the consumer fail-stops where an
+     * operator can see it. Without the timeout the very same call waits for as long as the lock is held: the
+     * second half of the test shows that, on a pool without limits.
+     */
+    @Test
+    void aRowLockHeldBySomeoneElseFailsTheLedgerCallInsteadOfStallingItForEver() throws Exception {
+        final long acct = RUN + 71;
+        assertTrue(repo.deposit("lock-dep-1-" + acct, acct, "USD", 100L));
+        final java.time.Duration generous = java.time.Duration.ofMinutes(3);
+        try (HikariDataSource limited = pool(1, new PostgresDataSources.Timeouts(java.time.Duration.ofSeconds(60),
+                     java.time.Duration.ofSeconds(30), java.time.Duration.ofSeconds(1)));
+             HikariDataSource unlimited = pool(1, PostgresDataSources.Timeouts.NONE);
+             Connection blocker = ds.getConnection()) {
+            blocker.setAutoCommit(false);
+            try (PreparedStatement ps = blocker.prepareStatement(
+                    "SELECT 1 FROM accounts WHERE account_id = ? AND asset = 'USD' FOR UPDATE")) {
+                ps.setLong(1, acct);
+                ps.executeQuery().close();
+            }
+            try (Connection c = limited.getConnection(); PreparedStatement ps = c.prepareStatement("SHOW lock_timeout");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                assertEquals("1s", rs.getString(1), "the limit must be set on every pooled connection");
+            }
+
+            final PostgresSettlementRepository bounded = new PostgresSettlementRepository(limited);
+            final SQLException refused = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(generous,
+                    () -> assertThrows(SQLException.class, () -> bounded.deposit("lock-dep-2-" + acct, acct, "USD", 7L)),
+                    "the call is still waiting for the row lock: there is no lock timeout on the connection");
+            assertEquals("55P03", refused.getSQLState(), "lock_not_available, got: " + refused);
+            assertBalance(acct, "USD", 100, 0);
+
+            // What it looked like before: no limit, so the call does not come back while the lock is held ...
+            final PostgresSettlementRepository unbounded = new PostgresSettlementRepository(unlimited);
+            final java.util.concurrent.CompletableFuture<Boolean> stalled =
+                    java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return unbounded.deposit("lock-dep-3-" + acct, acct, "USD", 5L);
+                        } catch (final SQLException e) {
+                            throw new IllegalStateException(e);
+                        }
+                    });
+            assertThrows(java.util.concurrent.TimeoutException.class,
+                    () -> stalled.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            // ... and only finishes once the other session lets go.
+            blocker.rollback();
+            assertTrue(stalled.get(generous.toSeconds(), java.util.concurrent.TimeUnit.SECONDS));
+            assertBalance(acct, "USD", 105, 0);
+            // The refused deposit left no trace and can be delivered again.
+            assertTrue(bounded.deposit("lock-dep-2-" + acct, acct, "USD", 7L));
+            assertBalance(acct, "USD", 112, 0);
+        }
+    }
+
+    /** A statement that outlives the statement timeout is cancelled by the server, not waited for. */
+    @Test
+    void aStatementThatRunsTooLongIsCancelled() throws Exception {
+        try (HikariDataSource limited = pool(1, new PostgresDataSources.Timeouts(java.time.Duration.ofSeconds(60),
+                java.time.Duration.ofSeconds(1), java.time.Duration.ofSeconds(1)));
+             Connection c = limited.getConnection(); PreparedStatement ps = c.prepareStatement("SELECT pg_sleep(600)")) {
+            final SQLException e = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                    java.time.Duration.ofMinutes(3), () -> assertThrows(SQLException.class, ps::executeQuery));
+            assertEquals("57014", e.getSQLState(), "query_canceled, got: " + e);
+        }
+    }
+
+    @Test
+    void aDepositThatWouldTakeAnAccountAboveTheLimitIsRefusedAndWritesNothing() throws SQLException {
+        final long max = com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE;
+        final long acct = RUN + 81;
+        assertTrue(repo.deposit("limit-dep-1-" + acct, acct, "USD", max - 10L));
+        assertTrue(repo.placeHold("limit-hold-" + acct, RUN + 81, acct, "USD", max - 20L)); // locked counts too
+        assertBalance(acct, "USD", 10, max - 20L);
+
+        final AccountLimitExceededException e = assertThrows(AccountLimitExceededException.class,
+                () -> repo.deposit("limit-dep-2-" + acct, acct, "USD", 11L));
+        assertTrue(e.getMessage().contains(String.valueOf(acct)) && e.getMessage().contains("limit-dep-2-"),
+                e.getMessage());
+        assertBalance(acct, "USD", 10, max - 20L);
+        assertEquals("0", queryString("SELECT COUNT(*)::text FROM processed_events WHERE event_id = 'limit-dep-2-"
+                + acct + "'"), "a refused deposit must not be marked as processed");
+
+        // Exactly up to the limit is accepted, and the refused event id is still usable.
+        assertTrue(repo.deposit("limit-dep-2-" + acct, acct, "USD", 10L));
+        assertBalance(acct, "USD", 20, max - 20L);
+        assertThrows(AccountLimitExceededException.class, () -> repo.deposit("limit-dep-3-" + acct, acct, "USD", 1L));
+        assertTrue(repo.findAccountDrift().stream().noneMatch(f -> f.description().contains(" " + acct + " ")));
+    }
+
+    /**
+     * The balance columns are NUMERIC(20,0): a damaged balance can be larger than any long. Reconciliation
+     * exists to report exactly that, so it must read the totals without overflowing. The damaged row is written
+     * and read inside one transaction that is rolled back, so no other session ever sees it.
+     */
+    @Test
+    void reconciliationReportsABalanceThatDoesNotFitSixtyFourBitsInsteadOfFailingToReadIt() throws SQLException {
+        final long acct = RUN + 91;
+        final java.math.BigDecimal huge = new java.math.BigDecimal("60000000000000000000"); // > 2^63, 20 digits
+        try (Connection c = ds.getConnection()) {
+            c.setAutoCommit(false);
+            try (PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO accounts (account_id, asset, available, locked) VALUES (?, 'USD', ?, 5)")) {
+                ps.setLong(1, acct);
+                ps.setBigDecimal(2, huge);
+                ps.executeUpdate();
+                final List<ReconciliationWorker.DriftFinding> mine =
+                        PostgresSettlementRepository.findAccountDrift(c).stream()
+                                .filter(f -> f.description().equals("Account " + acct + " asset USD")).toList();
+                assertEquals(1, mine.size());
+                assertEquals(0, huge.add(java.math.BigDecimal.valueOf(5)).compareTo(mine.get(0).actual()));
+                assertEquals(0, java.math.BigDecimal.ZERO.compareTo(mine.get(0).expected()));
+            } finally {
+                c.rollback();
+            }
+        }
+    }
+
     @Test
     void depositRejectsNonPositiveAmounts() {
         assertThrows(IllegalArgumentException.class, () -> repo.deposit("neg-" + RUN, RUN + 31, "USD", -5L));

@@ -1,5 +1,6 @@
 package com.vortex.settlement;
 
+import com.vortex.contracts.AmountLimits;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.settlement.DoubleEntryLedgerService.InsufficientFundsException;
@@ -56,6 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * server still runs them one after another, each seeing the previous one's effects.
  */
 public final class PostgresSettlementRepository implements SettlementLedger {
+    private static final BigDecimal MAX_ACCOUNT_BALANCE = BigDecimal.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
     private static final String MARK_EVENT_SQL =
             "INSERT INTO processed_events (event_id, event_type) VALUES (?, ?) ON CONFLICT DO NOTHING";
     /**
@@ -394,7 +396,13 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         }
     }
 
-    /** Credits new funds to {@code available}. Returns {@code false} if {@code eventId} was already applied. */
+    /**
+     * Credits new funds to {@code available}. Returns {@code false} if {@code eventId} was already applied.
+     *
+     * @throws AccountLimitExceededException if the account's {@code available + locked} would exceed
+     *                                       {@link AmountLimits#MAX_ACCOUNT_BALANCE}; the transaction is rolled
+     *                                       back, so the event is not marked as processed
+     */
     @Override
     public boolean deposit(final String eventId, final long accountId, final String asset, final long amount)
             throws SQLException {
@@ -402,8 +410,18 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             throw new IllegalArgumentException("deposit amount must be positive: " + amount);
         }
         return withRetry(() -> inTransaction(conn -> {
-            if (markEventAndLockAccount(conn, eventId, "DEPOSIT", accountId, asset) == null) {
+            final Row row = markEventAndLockAccount(conn, eventId, "DEPOSIT", accountId, asset);
+            if (row == null) {
                 return false;
+            }
+            // The columns are NUMERIC(20,0) and would take more; Redis and every Java reader hold a balance in
+            // 64 bits. Checked on the locked row, before the write.
+            final BigDecimal after = row.available.add(row.locked).add(BigDecimal.valueOf(amount));
+            if (after.compareTo(MAX_ACCOUNT_BALANCE) > 0) {
+                throw new AccountLimitExceededException("deposit " + eventId + " of " + amount + " " + asset
+                        + " to account " + accountId + " refused: available " + row.available + " + locked "
+                        + row.locked + " + " + amount + " = " + after + " exceeds the account limit "
+                        + MAX_ACCOUNT_BALANCE + ". Nothing was written.");
             }
             try (PreparedStatement ps = conn.prepareStatement(MOVE_ONE_BUCKET_SQL)) {
                 final Params p = new Params(ps);
@@ -601,15 +619,23 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     }
 
     public List<ReconciliationWorker.DriftFinding> findAccountDrift() throws SQLException {
+        try (Connection conn = dataSource.getConnection()) {
+            return findAccountDrift(conn);
+        }
+    }
+
+    /** {@link #findAccountDrift()} on a given connection (a test runs it inside a transaction it rolls back). */
+    static List<ReconciliationWorker.DriftFinding> findAccountDrift(final Connection conn) throws SQLException {
         final List<ReconciliationWorker.DriftFinding> findings = new ArrayList<>();
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(RECONCILE_DRIFT_SQL);
+        try (PreparedStatement ps = conn.prepareStatement(RECONCILE_DRIFT_SQL);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
                 final long accountId = rs.getLong("account_id");
                 final String asset = rs.getString("asset");
-                final long actual = rs.getLong("actual_total");
-                final long expected = rs.getLong("ledger_total");
+                // NUMERIC sums: read exactly. getLong would throw on a total beyond 64 bits, and the pass that
+                // exists to report a broken balance would fail instead of reporting it.
+                final BigDecimal actual = rs.getBigDecimal("actual_total");
+                final BigDecimal expected = rs.getBigDecimal("ledger_total");
                 findings.add(new ReconciliationWorker.DriftFinding(
                         "ACCOUNT_DRIFT", "Account " + accountId + " asset " + asset, expected, actual));
             }

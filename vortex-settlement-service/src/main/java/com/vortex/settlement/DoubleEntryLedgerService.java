@@ -88,6 +88,14 @@ public final class DoubleEntryLedgerService {
             }
             final AccountKey key = new AccountKey(accountId, asset);
             final AccountBalance cur = accounts.getOrDefault(key, new AccountBalance(0L, 0L, 0L));
+            if (java.math.BigInteger.valueOf(cur.available()).add(java.math.BigInteger.valueOf(cur.locked()))
+                    .add(java.math.BigInteger.valueOf(amount))
+                    .compareTo(java.math.BigInteger.valueOf(com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE)) > 0) {
+                processedEvents.remove(eventId); // refused, not applied: the event stays deliverable
+                throw new AccountLimitExceededException("deposit " + eventId + " of " + amount + " " + asset
+                        + " to account " + accountId + " would exceed the account limit "
+                        + com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE + ". Nothing was written.");
+            }
             accounts.put(key, new AccountBalance(Math.addExact(cur.available(), amount), cur.locked(), cur.version() + 1L));
             ledgerEntries.add(new LedgerEntry(entrySeq.getAndIncrement(), null, accountId, asset,
                     Bucket.AVAILABLE, amount, "DEPOSIT", Instant.now()));

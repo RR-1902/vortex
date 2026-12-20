@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -271,14 +272,60 @@ class SettlementEventConsumerTest {
     /** Delivers the payloads in the first poll, in order, each on the partition given. */
     private void deliver(final List<Map.Entry<TopicPartition, byte[]>> payloads) {
         kafka.schedulePollTask(() -> {
-            kafka.rebalance(List.of(FUNDS, EVENTS));
+            // Offsets first: the consumer's rebalance listener (StrictOffsets) reads them to decide where to start.
             kafka.updateBeginningOffsets(Map.of(FUNDS, 0L, EVENTS, 0L));
+            kafka.updateEndOffsets(Map.of(FUNDS, 0L, EVENTS, 0L));
+            kafka.rebalance(List.of(FUNDS, EVENTS));
             final Map<TopicPartition, Long> next = new HashMap<>();
             for (final Map.Entry<TopicPartition, byte[]> p : payloads) {
                 final long offset = next.merge(p.getKey(), 1L, Long::sum) - 1L;
                 kafka.addRecord(new ConsumerRecord<>(p.getKey().topic(), p.getKey().partition(), offset, "k", p.getValue()));
             }
         });
+    }
+
+    /**
+     * The group has never committed and the topic no longer begins at offset 0: the events before it were never
+     * applied to this ledger and are gone. Starting at "earliest" would silently skip them.
+     */
+    @Test
+    void aFirstStartOnATruncatedTopicIsRefusedInsteadOfSkippingTheDeletedEvents() {
+        kafka.schedulePollTask(() -> {
+            kafka.updateBeginningOffsets(Map.of(FUNDS, 0L, EVENTS, 40L));
+            kafka.updateEndOffsets(Map.of(FUNDS, 0L, EVENTS, 41L));
+            kafka.rebalance(List.of(FUNDS, EVENTS));
+            kafka.addRecord(new ConsumerRecord<>(EVENTS.topic(), 0, 40L, "k", deposit("never-applied", 1L)));
+        });
+        final SettlementEventConsumer consumer = consumerWith(FundsCreditSink.NONE);
+        runUntilApplied(consumer, 1);
+
+        final Throwable failure = consumer.failure();
+        assertTrue(failure instanceof com.vortex.contracts.kafka.StrictOffsets.LogTruncatedException
+                || failure.getCause() instanceof com.vortex.contracts.kafka.StrictOffsets.LogTruncatedException,
+                String.valueOf(failure));
+        assertEquals(0L, consumer.appliedCount());
+        assertEquals(List.of(), calls);
+        assertEquals(1, failureHookRuns.get());
+        assertFalse(consumer.ready());
+    }
+
+    /** Ready means: partitions assigned (with a start that passed the checks) and a poll has returned since. */
+    @Test
+    void theConsumerIsReadyOnlyWhileItHoldsItsPartitionsAndPolls() throws Exception {
+        final SettlementEventConsumer consumer = consumerWith(FundsCreditSink.NONE);
+        assertFalse(consumer.ready(), "not started");
+        deliver(List.of(Map.entry(FUNDS, deposit("dep-ready", 5L))));
+        final Thread loop = new Thread(consumer, "settlement-consumer-ready-test");
+        loop.start();
+        assertTimeoutPreemptively(LIMIT, () -> {
+            while (!consumer.ready()) {
+                Thread.sleep(2L);
+            }
+        });
+        consumer.stop();
+        loop.join();
+        assertFalse(consumer.ready(), "stopped");
+        assertNull(consumer.failure());
     }
 
     private static byte[] deposit(final String eventId, final long amount) {

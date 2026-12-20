@@ -8,6 +8,7 @@ import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.contracts.VortexWireCodec;
+import com.vortex.contracts.kafka.StrictOffsets;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -63,11 +64,17 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code onFailure} hook runs once. Whoever wires this consumer into a process must make that hook end the
  * process with a non-zero exit status (and have a supervisor restart it): the consumer itself only stops its
  * loop, and a stopped consumer inside a live process is a silent stall.
+ *
+ * <p>Where it starts: at the group's committed offsets, or at offset 0 of both topics on the group's first
+ * start. A topic whose beginning was deleted, or a committed offset the log no longer covers, is refused
+ * ({@link StrictOffsets}, {@code auto.offset.reset=none}) instead of silently skipped into.
  */
 public final class SettlementEventConsumer implements Runnable, AutoCloseable {
     private static final Logger LOG = System.getLogger(SettlementEventConsumer.class.getName());
 
     private final Consumer<String, byte[]> consumer;
+    private final StrictOffsets offsets;
+    private volatile boolean polled;
     private final String settlementTopic;
     private final String fundsTopic;
     private final SettlementLedger ledger;
@@ -110,6 +117,7 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
                             final Map<Integer, SymbolConfig> symbols,
                             final FundsCreditSink creditSink, final Runnable onFailure) {
         this.consumer = Objects.requireNonNull(consumer, "consumer must not be null");
+        this.offsets = new StrictOffsets(consumer, "settlement consumer");
         this.settlementTopic = topics.settlementEvents();
         this.fundsTopic = topics.fundsCommands();
         this.ledger = Objects.requireNonNull(ledger, "ledger must not be null");
@@ -126,7 +134,9 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        // "none": never reset silently. StrictOffsets decides where a group without an offset starts (offset 0,
+        // and only if the log still begins there) and refuses a committed offset the log no longer covers.
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "500");
         return new KafkaConsumer<>(props);
     }
@@ -135,9 +145,10 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
     public void run() {
         running.set(true);
         try {
-            consumer.subscribe(List.of(settlementTopic, fundsTopic));
+            consumer.subscribe(List.of(settlementTopic, fundsTopic), offsets);
             while (running.get()) {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
+                polled = offsets.assigned();
                 for (final ConsumerRecord<String, byte[]> rec : records) {
                     currentRecord = rec;
                     currentEvent = "undecoded event";
@@ -156,7 +167,18 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
             }
         } catch (final RuntimeException e) {
             fail(e); // stop rather than skip: an unapplied ledger event must never be committed past
+        } finally {
+            polled = false;
         }
+    }
+
+    /**
+     * True once the consumer holds its partitions (with start offsets that passed {@link StrictOffsets}) and a
+     * poll has returned since: it is in the group and reading. False again when it stops or loses the
+     * assignment.
+     */
+    public boolean ready() {
+        return polled && offsets.assigned() && failure == null;
     }
 
     private void fail(final RuntimeException e) {
