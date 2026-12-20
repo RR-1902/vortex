@@ -171,11 +171,13 @@ class VortexHttpServerTest {
                         .header("Authorization", token).POST(HttpRequest.BodyPublishers.ofString(VALID)).build(),
                 HttpResponse.BodyHandlers.ofString());
         assertEquals(400, noKey.statusCode());
-        assertEquals("{\"error\":\"MISSING_IDEMPOTENCY_KEY\",\"message\":\"\"}", noKey.body());
+        assertEquals("{\"error\":\"MISSING_IDEMPOTENCY_KEY\",\"message\":\"send an Idempotency-Key header\"}",
+                noKey.body());
 
         final HttpResponse<String> broke = post("k-broke", VALID.replace("\"quantity\":5", "\"quantity\":5000"));
         assertEquals(422, broke.statusCode());
-        assertEquals("{\"error\":\"RISK_REJECTED\",\"message\":\"INSUFFICIENT_FUNDS\"}", broke.body());
+        // The risk reason itself is the error code, so a client can switch on it.
+        assertTrue(broke.body().startsWith("{\"error\":\"INSUFFICIENT_FUNDS\",\"message\":\""), broke.body());
         assertEquals(broke.body(), post("k-broke", VALID).body(), "a rejection is replayed for its key too");
 
         final HttpResponse<String> get = client.send(
