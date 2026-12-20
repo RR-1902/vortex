@@ -89,7 +89,7 @@ export function PriceTime() {
       <div className="bench bench--2">
         <section className="panel" aria-labelledby="pt-book">
           <div className="panel__head">
-            <h3 id="pt-book">The book</h3>
+            <h2 className="h3" id="pt-book">The book</h2>
             <button type="button" className="btn btn--sm" onClick={() => { reset(); setOut(null); }}>Reset the book</button>
           </div>
           <BookQueues asks={ex.bookLevels('SELL')} bids={ex.bookLevels('BUY')} hit={out?.hit}
@@ -104,7 +104,7 @@ export function PriceTime() {
 
         <div className="stack">
           <form className="panel stack" onSubmit={submit} aria-labelledby="pt-form">
-            <h3 id="pt-form">Send an order as Ada</h3>
+            <h2 className="h3" id="pt-form">Send an order as Ada</h2>
             <Seg label="Side" value={side} onChange={setSide} side options={[{ value: 'BUY', label: 'Buy' }, { value: 'SELL', label: 'Sell' }]} />
             <div className="form-grid">
               <label className="field"><span>Limit price</span><input inputMode="numeric" value={price} onChange={(e) => setPrice(e.target.value)} /></label>
@@ -123,7 +123,7 @@ export function PriceTime() {
 
           <section className="panel" aria-live="polite" aria-labelledby="pt-walk">
             <div className="panel__head">
-              <h3 id="pt-walk">What the engine did</h3>
+              <h2 className="h3" id="pt-walk">What the engine did</h2>
               {out ? <Tag tone={out.status === 'FILLED' ? 'ok' : out.status === 'REJECTED' ? 'bad' : 'info'}>{out.status.replace('_', ' ').toLowerCase()}</Tag> : null}
             </div>
             {out ? (

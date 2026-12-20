@@ -1,4 +1,6 @@
+import { Kinetic } from '../components/Kinetic';
 import { BENCH, figure, GROUPS, unitLabel, type BenchResult } from '../lib/bench';
+import { useTitle } from '../lib/hooks';
 
 const UNIT_ORDER = ['ops/s', 'µs', 'ms', 's'];
 const UNIT_TITLE: Record<string, string> = {
@@ -63,6 +65,7 @@ function Bars({ rows, unit }: { rows: BenchResult[]; unit: string }) {
 }
 
 export function Benchmarks() {
+  useTitle('Benchmarks');
   const { environments, results } = BENCH;
   const envById = new Map(environments.map((e) => [e.id, e]));
   const known = GROUPS.map((g) => g.id);
@@ -74,7 +77,7 @@ export function Benchmarks() {
   if (results.length === 0) {
     return (
       <div className="stack">
-        <h1 style={{ fontSize: 'clamp(2rem, 4.6vw, 3.1rem)' }}>Benchmarks</h1>
+        <h1 className="page-title">Benchmarks</h1>
         <p className="lede">No results were found in <code>docs/benchmarks/results.json</code> when this site was built.</p>
       </div>
     );
@@ -83,7 +86,7 @@ export function Benchmarks() {
   return (
     <div className="stack-lg">
       <header className="stack" style={{ gap: '0.6rem' }}>
-        <h1 style={{ fontSize: 'clamp(2rem, 4.6vw, 3.1rem)' }}>Benchmarks</h1>
+        <Kinetic as="h1" className="page-title" text="Benchmarks" />
         <p className="lede">
           Every number here names the test that produced it and the machine it ran on, so you can rerun it and
           disagree. Where runs varied, the range is shown instead of the best run. These are laptop figures with client
@@ -95,7 +98,7 @@ export function Benchmarks() {
         <h2 id="env-h">Where it was measured</h2>
         <div className="bench bench--2">
           {environments.map((e) => (
-            <div className="panel panel--flat" key={e.id}>
+            <div key={e.id}>
               <table className="t">
                 <caption className="sr-only">Environment {e.id}</caption>
                 <tbody>
@@ -134,29 +137,29 @@ export function Benchmarks() {
             {charts.map((c) => (c.tooWide
               ? <p className="small muted" key={c.unit}>The {c.unit} results in this group span more than 150× from smallest to largest, so they are not drawn on one axis. The table has them.</p>
               : <Bars key={c.unit} rows={c.same} unit={c.unit} />))}
-            <div className="scroll-x panel panel--flat" style={{ padding: '0.4rem 0.6rem' }} tabIndex={0}>
-              <table className="t">
-                <caption className="sr-only">{g.title} results</caption>
-                <thead><tr><th>What was measured</th><th className="r">Result</th><th className="r">Runs</th><th>Produced by</th><th>Environment</th></tr></thead>
-                <tbody>
-                  {rows.map((r) => (
-                    <tr key={r.id}>
-                      <td style={{ minWidth: '14rem' }}>
-                        {r.name}
-                        {r.notes ? <div className="small muted">{r.notes}</div> : null}
-                      </td>
-                      <td className="r" style={{ whiteSpace: 'nowrap' }}><b>{figure(r)}</b> {unitLabel(r.unit)}</td>
-                      <td className="r">{r.runs ?? '–'}</td>
-                      <td><code style={{ whiteSpace: 'nowrap', overflowWrap: 'normal' }}>{r.test || 'not recorded'}</code></td>
-                      <td style={{ minWidth: '11rem' }}>
+            <table className="t results-table">
+              <caption className="sr-only">{g.title} results</caption>
+              <thead><tr><th scope="col">What was measured</th><th scope="col" className="r">Result</th><th scope="col" className="r">Runs</th><th scope="col">Produced by</th><th scope="col">Environment and source</th></tr></thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.id}>
+                    <td>
+                      {r.name}
+                      {r.notes ? <div className="small muted">{r.notes}</div> : null}
+                    </td>
+                    <td className="r" data-label="Result"><span style={{ whiteSpace: 'nowrap' }}><b>{figure(r)}</b> {unitLabel(r.unit)}</span></td>
+                    <td className="r" data-label="Runs"><span>{r.runs ?? '–'}</span></td>
+                    <td data-label="Produced by"><span><code>{r.test || 'not recorded'}</code></span></td>
+                    <td data-label="Environment">
+                      <span>
                         <span className="small">{envById.get(r.environment ?? '')?.cpu ?? r.environment ?? 'not recorded'}</span>
-                        {r.source ? <div className="small muted">{r.source}</div> : null}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        {r.source ? <span className="small muted" style={{ display: 'block' }}>{r.source}</span> : null}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </section>
         );
       })}

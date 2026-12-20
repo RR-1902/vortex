@@ -63,7 +63,7 @@ export function Holds() {
 
       <section className="panel stack">
         <div className="spread">
-          <h3>{step < STEPS.length ? `Step ${step + 1} of ${STEPS.length}` : 'Done'}</h3>
+          <h2 className="h3">{step < STEPS.length ? `Step ${step + 1} of ${STEPS.length}` : 'Done'}</h2>
           <div className="row">
             {step < STEPS.length
               ? <button type="button" className="btn btn--primary" onClick={advance}>{STEPS[step].label}</button>
@@ -77,7 +77,7 @@ export function Holds() {
         </p>
 
         <div className="stack" style={{ gap: '0.45rem' }}>
-          <div className="spread"><h4>Ada's 1,500 USD</h4>
+          <div className="spread"><h3 className="h4">Ada's 1,500 USD</h3>
             <span className="num small">{n(ada.available)} available, <span className="hold">{n(ada.locked)} locked</span>, {n(spent)} spent</span>
           </div>
           <FundBar available={ada.available} locked={ada.locked} spent={spent} label="Ada's USD" />
@@ -101,11 +101,11 @@ export function Holds() {
 
       <div className="bench">
         <section className="panel">
-          <h3>Two books that must agree</h3>
+          <h2 className="h3">Two books that must agree</h2>
           <Balances ex={ex} accounts={[1, 2]} />
         </section>
         <section className="panel">
-          <h3>What each part did</h3>
+          <h2 className="h3">What each part did</h2>
           <TraceLog entries={ex.trace} height="15rem" />
         </section>
       </div>

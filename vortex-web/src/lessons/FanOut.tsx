@@ -47,7 +47,7 @@ function DiffDemo() {
   return (
     <section className="panel stack">
       <div className="panel__head">
-        <h3>A client rebuilding the book from diffs</h3>
+        <h2 className="h3">A client rebuilding the book from diffs</h2>
         <div className="row">
           <button type="button" className="btn btn--primary btn--sm" disabled={!next} onClick={() => setI(i + 1)}>Apply the next frame</button>
           <button type="button" className="btn btn--sm" onClick={() => setI(0)}>Reset</button>
@@ -91,7 +91,7 @@ export function FanOut() {
       <DiffDemo />
 
       <div className="prose">
-        <h3>One slow client</h3>
+        <h2 className="h3">One slow client</h2>
         <p>
           The gateway writes each frame to every socket. A client on a bad connection reads slower than the gateway
           writes, so frames pile up in that socket's buffer on the server. Something has to give. There are three
@@ -117,7 +117,7 @@ export function FanOut() {
             <div className="client" key={c.id} data-state={c.dropped ? 'dropped' : undefined} data-slow={c.slow}>
               <div className="spread"><b>Client {c.id}</b>{c.dropped ? <Tag tone="bad">disconnected</Tag> : c.slow ? <Tag tone="warn">slow</Tag> : null}</div>
               <div className="buf" data-high={c.buffered >= HIGH} role="img" aria-label={`${c.buffered} frames waiting in the server-side buffer`}>
-                <i style={{ width: `${Math.min(100, (c.buffered / HIGH) * 100)}%` }} />
+                <i style={{ transform: `scaleX(${Math.min(1, c.buffered / HIGH)})` }} />
               </div>
               <span className="num small muted">{n(c.buffered)} waiting, {n(c.received)} read</span>
             </div>

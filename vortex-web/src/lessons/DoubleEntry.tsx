@@ -53,7 +53,7 @@ export function DoubleEntry() {
 
       <section className="panel stack">
         <div className="spread">
-          <h3>{last ? `Trade ${last.tradeId}: Ada buys ${n(last.quantity)} VTX from Ben at ${n(last.price)}` : 'No trade yet'}</h3>
+          <h2 className="h3">{last ? `Trade ${last.tradeId}: Ada buys ${n(last.quantity)} VTX from Ben at ${n(last.price)}` : 'No trade yet'}</h2>
           <div className="row">
             <button type="button" className="btn btn--primary" onClick={trade}>{last ? 'Make another trade' : 'Make a trade'}</button>
             <button type="button" className="btn" onClick={redeliver} disabled={!last}>Deliver the same event again</button>
@@ -88,7 +88,7 @@ export function DoubleEntry() {
       </section>
 
       <div className="prose">
-        <h3>Exactly once, on a network that delivers at least once</h3>
+        <h2 className="h3">Exactly once, on a network that delivers at least once</h2>
         <p>
           Kafka may deliver a message twice: after a consumer restart, or when the engine replays its log after a crash.
           Settling a trade twice would pay the seller twice. So every event carries a deterministic id, and the ledger
@@ -100,7 +100,7 @@ export function DoubleEntry() {
 
       <div className="bench bench--2">
         <section className="panel">
-          <div className="panel__head"><h3>processed_events</h3><span className="num small muted">{n(keys.length)} keys, {n(redelivered)} redeliveries ignored</span></div>
+          <div className="panel__head"><h2 className="h3">processed_events</h2><span className="num small muted">{n(keys.length)} keys, {n(redelivered)} redeliveries ignored</span></div>
           {keys.length === 0 ? <p className="muted">Empty.</p> : (
             <div className="row">
               {keys.slice(-14).map((k) => <code key={k} style={k === lastEvent?.eventId ? { outline: '2px solid var(--accent)' } : undefined}>{k}</code>)}
@@ -109,7 +109,7 @@ export function DoubleEntry() {
           <p className="small muted" style={{ marginTop: '0.7rem' }}>Holds, trades and order events each have their own key. The highlighted one is the latest trade.</p>
         </section>
         <section className="panel">
-          <h3>Balances in the ledger</h3>
+          <h2 className="h3">Balances in the ledger</h2>
           <table className="t">
             <thead><tr><th>Account</th><th>Asset</th><th className="r">available</th><th className="r">locked</th></tr></thead>
             <tbody>
