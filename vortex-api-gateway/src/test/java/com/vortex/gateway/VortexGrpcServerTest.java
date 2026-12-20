@@ -81,13 +81,28 @@ class VortexGrpcServerTest {
                 final var cancelResp = VortexGrpcServer.callSubmitOrder(channel, token, "grpc-idem-2", cancel);
                 assertEquals(5_001L, cancelResp.acceptedOrderId().orElseThrow());
                 assertEquals("CANCEL_ORDER", published.get(1).commandType());
+
+                // The wire format lets a client send any symbol id next to the symbol; the server's wins.
+                final OrderCommandMessage wrongSymbolId = new OrderCommandMessage(
+                        "grpc-2", "NEW_ORDER", 4_242, "BTC-USD", 0L, 42L,
+                        "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 10_000L, 1L, 3L, 0L);
+                assertEquals(202, VortexGrpcServer.callSubmitOrder(channel, token, "grpc-idem-3", wrongSymbolId)
+                        .statusCode());
+                assertEquals(BTC_USD.symbolId(), published.get(2).symbolId());
+                final OrderCommandMessage unknownSymbol = new OrderCommandMessage(
+                        "grpc-3", "NEW_ORDER", 1, "DOGE-USD", 0L, 42L,
+                        "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 10_000L, 1L, 4L, 0L);
+                final var unknown = VortexGrpcServer.callSubmitOrder(channel, token, "grpc-idem-4", unknownSymbol);
+                assertEquals(400, unknown.statusCode());
+                assertEquals("UNKNOWN_SYMBOL", unknown.body());
+                assertEquals(3, published.size());
             } finally {
                 channel.shutdownNow();
             }
 
             tracerProvider.forceFlush();
             final List<SpanData> spans = spanExporter.getFinishedSpanItems();
-            assertEquals(3, spans.size());
+            assertEquals(5, spans.size());
             assertEquals("vortex.grpc.submit_order", spans.get(0).getName());
             assertEquals("vortex.grpc.submit_order", spans.get(1).getName());
             // The span records the id the gateway assigned, not the one the client sent.

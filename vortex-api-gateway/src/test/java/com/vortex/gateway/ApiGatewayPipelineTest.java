@@ -142,8 +142,7 @@ class ApiGatewayPipelineTest {
     void sameIdempotencyKeyTwiceIsOneOrderWithOneIdAndOneHold() {
         final Fixture f = new Fixture();
         final var first = f.submit("k-1", buy(0L));
-        // The retry even carries a different body: the stored command wins, the new body is ignored.
-        final var second = f.submit("k-1", buy(0L, 10_000L, 9L));
+        final var second = f.submit("k-1", buy(0L));
 
         assertEquals(202, first.statusCode());
         assertEquals(first, second, "the original response is replayed, status code included");
@@ -166,8 +165,8 @@ class ApiGatewayPipelineTest {
         assertEquals(new Balance(80_000L, 20_000L), f.usd(), "the hold stays: the order may be in the log");
 
         f.log = f.published::add;
-        // The client builds the retry afresh (new timestamp, and here even a different size).
-        final long id = orderId(f.submit("k-1", buy(0L, 10_000L, 4L)));
+        // The client builds the retry afresh (new timestamp, and it even names an order id of its own).
+        final long id = orderId(f.submit("k-1", buy(31_337L)));
 
         assertEquals(2, f.published.size());
         assertEquals(id, f.published.get(0).orderId());
@@ -234,7 +233,8 @@ class ApiGatewayPipelineTest {
         final Fixture f = new Fixture();
         // A gateway wrote the intent and died on the next line: no reserve, no publish, no response.
         final OrderCommandMessage command = buy(41L);
-        f.idem.claim("idem:" + ACCT + ":k-dead", ApiGatewayPipeline.Intent.encode(command, 0L),
+        f.idem.claim("idem:" + ACCT + ":k-dead",
+                ApiGatewayPipeline.Intent.encode(command, 0L, RequestFingerprint.of(command, 0L)),
                 Duration.ofHours(24), NOW.toEpochMilli());
         assertEquals(new Balance(100_000L, 0L), f.usd());
 
@@ -342,7 +342,10 @@ class ApiGatewayPipelineTest {
         };
         assertEquals(503, f.submit("k-cancel", cancel(id)).statusCode());
         f.log = f.published::add;
-        final var cancelled = f.submit("k-cancel", cancel(id + 500L)); // the stored cancel wins over this body
+        // A cancel of a different order under the same key is a different request: it resumes nothing.
+        assertEquals(422, f.submit("k-cancel", cancel(id + 500L)).statusCode());
+        assertEquals(1, f.published.size());
+        final var cancelled = f.submit("k-cancel", cancel(id));
         assertEquals(id, orderId(cancelled));
         assertEquals(cancelled, f.submit("k-cancel", cancel(id)));
 
@@ -352,6 +355,163 @@ class ApiGatewayPipelineTest {
         assertEquals(id, logged.orderId());
         assertEquals(ACCT, logged.accountId());
         assertEquals(new Balance(80_000L, 20_000L), f.usd(), "a cancel request itself moves no funds");
+    }
+
+    @Test
+    void aCancelSentWithAnOrdersKeyIsRefusedAndNoCancelIsPublished() {
+        final Fixture f = new Fixture();
+        final var accepted = f.submit("k-1", buy(0L));
+        final long id = orderId(accepted);
+
+        final var cancelUnderTheSameKey = f.submit("k-1", cancel(id));
+        assertEquals(422, cancelUnderTheSameKey.statusCode(), "must not replay the order's 202 as if the cancel was accepted");
+        assertTrue(cancelUnderTheSameKey.body().startsWith("IDEMPOTENCY_KEY_REUSED"), cancelUnderTheSameKey.body());
+        assertTrue(cancelUnderTheSameKey.acceptedOrderId().isEmpty());
+        assertEquals(1, f.published.size(), "nothing was published for the refused request");
+        assertEquals("NEW_ORDER", f.published.get(0).commandType());
+        assertEquals(new Balance(80_000L, 20_000L), f.usd());
+
+        assertEquals(accepted, f.submit("k-1", buy(0L)), "the key still belongs to the order and still replays it");
+        assertEquals(202, f.submit("k-2", cancel(id)).statusCode(), "the cancel goes through under its own key");
+        assertEquals("CANCEL_ORDER", f.published.get(1).commandType());
+    }
+
+    @Test
+    void aCancelRequestCannotResumeAPendingOrderIntent() {
+        final Fixture f = new Fixture();
+        f.log = cmd -> {
+            throw new IllegalStateException("Kafka unavailable");
+        };
+        assertEquals(503, f.submit("k-1", buy(0L)).statusCode());
+        f.log = f.published::add;
+
+        // Before the fix this published the pending NEW_ORDER and answered the cancel with ACCEPTED:<its id>.
+        final var cancelUnderTheSameKey = f.submit("k-1", cancel(5L));
+        assertEquals(422, cancelUnderTheSameKey.statusCode());
+        assertTrue(cancelUnderTheSameKey.body().startsWith("IDEMPOTENCY_KEY_REUSED"), cancelUnderTheSameKey.body());
+        assertTrue(f.published.isEmpty(), "a mismatched request resumes nothing");
+
+        // The intent is still there and still the order: the matching retry (or the sweeper) finishes it.
+        final long id = orderId(f.submit("k-1", buy(0L)));
+        assertEquals(1, f.published.size());
+        assertEquals("NEW_ORDER", f.published.get(0).commandType());
+        assertEquals(id, f.published.get(0).orderId());
+        assertEquals(new Balance(80_000L, 20_000L), f.usd());
+    }
+
+    @Test
+    void aDifferentOrderUnderTheSameKeyIsRefusedInsteadOfAnsweredWithTheFirstOrdersId() {
+        final Fixture f = new Fixture();
+        final OrderCommandMessage o = buy(0L);
+        final var first = f.submit("k-1", o);
+        assertEquals(202, first.statusCode());
+
+        final List<OrderCommandMessage> different = List.of(
+                buy(0L, 10_000L, 9L),
+                buy(0L, 9_999L, 2L),
+                with(o, "SELL", o.orderType(), o.timeInForce(), o.stpMode()),
+                with(o, o.side(), "MARKET", o.timeInForce(), o.stpMode()),
+                with(o, o.side(), o.orderType(), "IOC", o.stpMode()),
+                with(o, o.side(), o.orderType(), o.timeInForce(), "CANCEL_BOTH"));
+        for (final OrderCommandMessage other : different) {
+            final var resp = f.submit("k-1", other);
+            assertEquals(422, resp.statusCode(), other.toString());
+            assertTrue(resp.body().startsWith("IDEMPOTENCY_KEY_REUSED"), resp.body());
+        }
+        // The market-buy cap is part of the request too.
+        assertEquals(422, f.gateway.submitOrder(f.token, "k-1", o, 5_000L, NOW).statusCode());
+
+        assertEquals(1, f.published.size());
+        assertEquals(new Balance(80_000L, 20_000L), f.usd(), "nothing was reserved for the refused requests");
+        assertEquals(first, f.submit("k-1", o));
+    }
+
+    @Test
+    void theSameRequestSentAgainReplaysEvenThoughTheClientRebuiltIt() {
+        final Fixture f = new Fixture();
+        final var first = f.submit("k-1", buy(0L));
+        // What a client naturally changes when it builds the retry: event id, timestamps, its own sequence
+        // number, whatever order id and symbol id it put in. None of that is the request.
+        final OrderCommandMessage rebuilt = new OrderCommandMessage("another-event-id", "NEW_ORDER", 77, "BTC-USD",
+                424_242L, 0L, "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 10_000L, 2L, System.nanoTime() + 5_000L, 99L);
+        assertEquals(first, f.submit("k-1", rebuilt));
+        assertEquals(1, f.published.size());
+        assertEquals(new Balance(80_000L, 20_000L), f.usd());
+
+        final long id = orderId(first);
+        final var cancelled = f.submit("k-c", cancel(id));
+        final OrderCommandMessage cancelRebuilt = new OrderCommandMessage("c-again", "CANCEL_ORDER", 5, "BTC-USD", id,
+                ACCT, "BUY", "LIMIT", "GTC", "CANCEL_RESTING", 0L, 0L, System.nanoTime() + 9_000L, 3L);
+        assertEquals(cancelled, f.submit("k-c", cancelRebuilt));
+        assertEquals(2, f.published.size());
+    }
+
+    @Test
+    void theSymbolIdIsTakenFromTheServersConfigurationNeverFromTheClient() {
+        final Fixture f = new Fixture();
+        final OrderCommandMessage o = buy(0L);
+        // symbol "BTC-USD" with a symbol id of the client's choosing: the engine would dead-letter the command
+        // (symbol / id mismatch) with no lifecycle event, and the hold placed here would never be released.
+        final OrderCommandMessage wrongId = new OrderCommandMessage(o.eventId(), o.commandType(), 999, "BTC-USD", 0L,
+                ACCT, o.side(), o.orderType(), o.timeInForce(), o.stpMode(), o.price(), o.quantity(),
+                o.submitTimeNanos(), 0L);
+        final long id = orderId(f.submit("k-1", wrongId));
+        assertEquals(BTC_USD.symbolId(), f.published.get(0).symbolId());
+
+        final OrderCommandMessage c = cancel(id);
+        final OrderCommandMessage cancelWrongId = new OrderCommandMessage(c.eventId(), c.commandType(), 999, "BTC-USD",
+                id, ACCT, c.side(), c.orderType(), c.timeInForce(), c.stpMode(), 0L, 0L, c.submitTimeNanos(), 0L);
+        assertEquals(202, f.submit("k-2", cancelWrongId).statusCode());
+        assertEquals(BTC_USD.symbolId(), f.published.get(1).symbolId());
+    }
+
+    @Test
+    void anUnknownSymbolIsRefusedBeforeAnythingIsClaimedOrReserved() {
+        final Fixture f = new Fixture();
+        final OrderCommandMessage o = buy(0L);
+        final OrderCommandMessage unknown = new OrderCommandMessage(o.eventId(), o.commandType(), BTC_USD.symbolId(),
+                "ETH-USD", 0L, ACCT, o.side(), o.orderType(), o.timeInForce(), o.stpMode(), o.price(), o.quantity(),
+                o.submitTimeNanos(), 0L);
+        final var resp = f.submit("k-1", unknown);
+        assertEquals(400, resp.statusCode());
+        assertEquals("UNKNOWN_SYMBOL", resp.body());
+        assertTrue(f.published.isEmpty());
+        assertEquals(new Balance(100_000L, 0L), f.usd());
+        assertEquals(0, f.recovery(Duration.ZERO).runOnce(NOW.toEpochMilli() + 1L), "no intent was written");
+        // the key was not consumed by the refused request
+        assertEquals(1L, orderId(f.submit("k-1", o)), "and no order id was spent on it");
+    }
+
+    /**
+     * Keys written by the previous gateway version carry no fingerprint. They must stay usable through an
+     * upgrade: an old intent still holds funds that only resuming it can attach to an order.
+     */
+    @Test
+    void intentsAndResponsesStoredBeforeFingerprintsExistedAreStillResumedAndReplayed() {
+        final Fixture f = new Fixture();
+        final OrderCommandMessage command = buy(41L);
+        final String legacyIntent = "I|41|0|" + java.util.Base64.getEncoder()
+                .encodeToString(VortexWireCodec.encodeOrderCommand(command));
+        f.idem.claim("idem:" + ACCT + ":k-old", legacyIntent, Duration.ofHours(24), NOW.toEpochMilli());
+        assertEquals(41L, orderId(f.submit("k-old", buy(0L))), "a client retry resumes it");
+        assertEquals(List.of(command), f.published);
+        assertEquals(41L, orderId(f.submit("k-old", buy(0L))), "and the response it produced replays");
+        assertEquals(1, f.published.size());
+
+        f.idem.claim("idem:" + ACCT + ":k-older", "D|202|ACCEPTED:17", Duration.ofHours(24), NOW.toEpochMilli());
+        assertEquals(17L, orderId(f.submit("k-older", buy(0L))));
+        f.idem.claim("idem:" + ACCT + ":k-bad", "garbage", Duration.ofHours(24), NOW.toEpochMilli());
+        assertEquals(409, f.submit("k-bad", buy(0L)).statusCode());
+        f.idem.claim("idem:" + ACCT + ":k-bad2", "I2|1|0|short|AAAA", Duration.ofHours(24), NOW.toEpochMilli());
+        assertEquals(409, f.submit("k-bad2", buy(0L)).statusCode());
+        assertEquals(1, f.published.size());
+    }
+
+    private static OrderCommandMessage with(final OrderCommandMessage o, final String side, final String orderType,
+                                            final String timeInForce, final String stpMode) {
+        return new OrderCommandMessage(o.eventId(), o.commandType(), o.symbolId(), o.symbol(), o.orderId(),
+                o.accountId(), side, orderType, timeInForce, stpMode, o.price(), o.quantity(), o.submitTimeNanos(),
+                o.clientSequence());
     }
 
     @Test
