@@ -46,15 +46,14 @@ export function Ticket(props: { o: TicketData; state?: 'hit' | 'new' | 'gone'; o
       </span>
     </>
   );
-  const label = `Order ${o.orderId} from ${accountName(o.accountId)}, quantity ${o.qty}`;
+  // The accessible name starts with the visible text (owner, size, id) and then says it in words,
+  // so voice control ("click Ada 5") and screen readers both work.
+  const more = <span className="sr-only">: order {o.orderId} from {accountName(o.accountId)}, quantity {o.qty}. {props.title ?? ''}</span>;
   return props.onClick ? (
     <button type="button" className="ticket" data-acct={o.accountId} data-state={props.state} onClick={props.onClick}
-      title={props.title} aria-label={`${label}. ${props.title ?? ''}`}>{body}</button>
+      title={props.title}>{body}{more}</button>
   ) : (
-    <span className="ticket" data-acct={o.accountId} data-state={props.state} title={props.title}>
-      <span className="sr-only">{label}. </span>
-      <span aria-hidden="true" style={{ display: 'contents' }}>{body}</span>
-    </span>
+    <span className="ticket" data-acct={o.accountId} data-state={props.state} title={props.title}>{body}{more}</span>
   );
 }
 
@@ -219,7 +218,7 @@ export function Balances(props: { ex: Exchange; accounts?: readonly number[]; as
   const settling = ex.pending().total > 0;
   return (
     <div className="stack" style={{ gap: '0.5rem' }}>
-      <div className="scroll-x">
+      <div className="scroll-x" tabIndex={0} role="region" aria-label="Balances in the risk store and the ledger">
         <table className="t">
           <thead>
             <tr><th rowSpan={2}>Account</th><th rowSpan={2}>Asset</th><th colSpan={2} className="r">Risk store</th><th colSpan={2} className="r">Ledger</th><th rowSpan={2}><span className="sr-only">Match</span></th></tr>

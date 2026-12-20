@@ -43,6 +43,8 @@ export function Home() {
   const [ready, setReady] = useState(false);
   const [chapter, setChapter] = useState(0);
   const [stats, setStats] = useState<PipelineCounts | null>(null);
+  const [paused, setPaused] = useState(false);
+  const world = useRef<WorldHandle | null>(null);
   const stage = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const sections = useRef<Array<HTMLElement | null>>([]);
@@ -63,6 +65,7 @@ export function Home() {
         .then((h) => {
           if (dead) { h.dispose(); return; }
           handle = h;
+          world.current = h;
           window.__vortexWorld = h;
           setReady(true);
         })
@@ -72,6 +75,8 @@ export function Home() {
       dead = true;
       window.clearTimeout(timer);
       handle?.dispose();
+      world.current = null;
+      setPaused(false);
       delete window.__vortexWorld;
       setReady(false);
     };
@@ -120,6 +125,11 @@ export function Home() {
               <i style={{ transform: `scaleY(${chapter / (CHAPTERS.length - 1)})` }} />
             </span>
           </nav>
+          {live && !reduced ? (
+            <button type="button" className="btn btn--sm story__pause" onClick={() => { world.current?.setAmbient(paused); setPaused(!paused); }}>
+              {paused ? 'Resume the simulator' : 'Pause the simulator'}
+            </button>
+          ) : null}
           <p className="story__status" role="status">
             {failed ? 'Showing the diagram: this browser has no WebGL.' : live ? '' : 'Building the 3D scene…'}
           </p>

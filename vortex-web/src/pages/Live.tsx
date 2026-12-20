@@ -314,7 +314,7 @@ function Desk() {
           <section className="panel" aria-labelledby="lv-orders">
             <h2 className="h3" id="lv-orders">My recent orders</h2>
             {orders.length === 0 ? <p className="muted">No orders yet. Place one and it appears here.</p> : (
-              <div className="scroll-x" style={{ maxHeight: '22rem', overflowY: 'auto' }}>
+              <div className="scroll-x" style={{ maxHeight: '22rem', overflowY: 'auto' }} tabIndex={0} role="region" aria-label="My recent orders">
                 <table className="t">
                   <thead><tr><th>Order</th><th>Side</th><th className="r">Price</th><th className="r">Filled / size</th><th>Status</th><th><span className="sr-only">Actions</span></th></tr></thead>
                   <tbody>

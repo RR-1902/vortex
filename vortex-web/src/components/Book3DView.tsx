@@ -23,7 +23,7 @@ function createView(canvas: HTMLCanvasElement, box: HTMLElement, reduced: boolea
   const floor = new Mesh(floorGeo, floorMat);
   floor.rotation.x = -Math.PI / 2;
   scene.add(floor);
-  scene.add(new HemisphereLight(0x9aa4ff, 0x04050a, 0.7));
+  scene.add(new HemisphereLight(0xaab2ff, 0x0a0c18, 1.3));
   const key = new DirectionalLight(0xdfe4ff, 1.1);
   key.position.set(-6, 12, 8);
   scene.add(key);
@@ -34,14 +34,14 @@ function createView(canvas: HTMLCanvasElement, box: HTMLElement, reduced: boolea
   const book = new Book3D({ font: `600 44px ${font}` });
   scene.add(book.group);
 
-  let angle = 0.5;
-  let target = 0.5;
+  let angle = 0.55;
+  let target = 0.55;
   let raf = 0;
   let last = 0;
   let disposed = false;
   const place = () => {
-    const r = 21;
-    camera.position.set(-0.5 - Math.sin(angle) * r * 0.55, 11.5, Math.cos(angle) * r);
+    const r = 15.5;
+    camera.position.set(0.3 - Math.sin(angle) * r, 9.5, Math.cos(angle) * r);
     camera.lookAt(0.2, 0.3, 0);
   };
   const frame = (now: number) => {
@@ -65,7 +65,7 @@ function createView(canvas: HTMLCanvasElement, box: HTMLElement, reduced: boolea
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.fov = w < 520 ? 48 : 36;
+    camera.fov = w < 520 ? 58 : 40;
     camera.updateProjectionMatrix();
     invalidate();
   };

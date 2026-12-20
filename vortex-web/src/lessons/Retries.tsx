@@ -51,9 +51,9 @@ function BitmapDemo() {
           const seen = inside && s.seen[back];
           return (
             <button type="button" key={id} className="bit" data-seen={seen} data-out={!inside}
-              data-flash={last?.id === id ? last.verdict : undefined} onClick={() => deliver(id)}
-              aria-label={`Deliver order ${id}. ${!inside ? 'Below the window.' : seen ? 'Already seen.' : 'Not seen yet.'}`}>
-              {String(id).slice(-3)}
+              data-flash={last?.id === id ? last.verdict : undefined} onClick={() => deliver(id)}>
+              <span className="sr-only">Deliver order {String(id).slice(0, -3)}</span>{String(id).slice(-3)}
+              <span className="sr-only">. {!inside ? 'Below the window.' : seen ? 'Already seen.' : 'Not seen yet.'}</span>
             </button>
           );
         })}

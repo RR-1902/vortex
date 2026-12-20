@@ -61,7 +61,7 @@ function BlockView({ b, resolve }: { b: Block; resolve?: LinkResolver }): ReactN
       );
     case 'table':
       return (
-        <div className="scroll-x" tabIndex={0}>
+        <div className="scroll-x" tabIndex={0} role="region" aria-label="Table">
           <table>
             <thead><tr>{b.head.map((c, i) => <th key={i}><Inline text={c} resolve={resolve} /></th>)}</tr></thead>
             <tbody>
