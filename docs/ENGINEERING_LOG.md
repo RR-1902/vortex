@@ -105,4 +105,61 @@ The reviewer also listed what it tried to break and could not (bitmap arithmetic
 through a stale or duplicate reject, snapshot v1 → v2, replay determinism, two resumers of one intent, cancel
 authorisation, self-trade settlement, JWT algorithm confusion). That list is the coverage statement for the review.
 
-<!-- Sections 5+ are appended as each piece of work lands. -->
+How each review fix was shown to be needed before it was made (the failing test's own message on the old code):
+
+- R1: `hold of 9007199254740993 against 9007199254740992 ==> expected INSUFFICIENT_FUNDS but was RESERVED`; a
+  consume one unit above a hold of 2^53 left `Balance[available=0, locked=-1]`.
+- R3: with one applied event's row removed before the flush, `Expected java.sql.SQLException to be thrown, but
+  nothing was thrown`. The fix checks two things in the flush's own round trip: the server incarnation, and that
+  every event id of the batch is present in `processed_events` (a backend crash can lose commits without
+  restarting the postmaster, so the start time alone is not enough).
+- R4: with the trade's marker deleted to stand in for its TTL passing, the redelivered trade was applied again.
+- R6: a cancel under an order's key got `202` where `422` was expected; so did a different order body.
+- R7: `after losing the key: 1 must be above 400`.
+- R9: the published `symbolId` was 999 through the pipeline and 4242 over gRPC instead of 1.
+- R11: both unfunded trades settled where an exception was expected.
+
+Decisions inside the fixes worth knowing ([ADR 0016](adr/0016-review-fixes.md) has the alternatives):
+
+- Trade ids are compared as zero-padded strings in Lua rather than bounding symbol ids, so nothing depends on 2^53.
+- Order ids now advance at least 8 per millisecond. The engine's 2^20-id replay window therefore spans about 131
+  seconds of wall time: an intent re-published later than that behind newer orders is rejected as stale and its
+  hold released. No funds are lost, but the recovery sweeper's stale threshold must stay below it, and the code
+  now checks that relationship at startup.
+- Old idempotency payload formats are still read, so intents written before the upgrade survive it.
+
+## 5. Running as services (2026-12-21)
+
+Until now the "distributed" system existed as threads in one test. It is now one image with one entry point per
+process ([ADR 0015](adr/0015-running-as-services.md), [runbook](RUNBOOK.md)):
+
+- `TopicProvisionerMain` creates every topic with explicit retention. The log the engine rebuilds from, the
+  settlement stream, the funds topic and the dead-letter queue never expire. `settlement.events` and
+  `funds.commands` always have one partition, and the settlement and risk-sync services refuse to start otherwise.
+- `MatchingServiceMain`, `SettlementServiceMain`, `RiskSyncServiceMain`, `GatewayServiceMain`,
+  `MarketDataServiceMain`: configured from the environment, retry their connections at start, expose `/health`,
+  `/ready` and `/metrics`, and exit non-zero when their loop stops on an error so the supervisor restarts them.
+- The settlement service also reconciles: the in-database drift query, and PostgreSQL against Redis for recently
+  touched accounts. The two stores are updated by different consumers and differ for moments under load, so an
+  account is reported only when the same mismatch is seen on three consecutive passes.
+- The gateway serves the public HTTP API (symbols, demo sessions, admin deposits, balances, orders, cancels) and a
+  bounded in-memory view of each account's recent orders built from the order-events topic. Deposits enter through
+  the log: ledger commit first, then the Redis credit.
+- `scripts/smoke.sh` exercises a running stack end to end with curl and a WebSocket probe: 72 checks, including
+  killing the matching container and confirming it resumes from its snapshot with a resting order intact.
+- `LoadGeneratorMain` drives orders over HTTP at a target rate and ends by asserting the money invariants through
+  the public surfaces.
+
+Found while making it run:
+
+- Two Netty versions on one classpath (one via Lettuce) made market data fail its first request with
+  `NoSuchMethodError`. A BOM pins one version and the build now fails on duplicate artifact versions.
+- The single-node HTTP server validated the body before checking the token, so an unauthenticated request got 400
+  instead of 401.
+- `docker kill` is treated as a manual stop and does not trigger the restart policy; the supervisor path was
+  checked separately by crashing the JVM inside the container (restart count 0 → 1, resumed from snapshot).
+- The broker in the compose file had no data volume: recreating the container deleted the log that is the system
+  of record.
+- No SLF4J binding was on the classpath, so the Kafka client's own logs were discarded.
+
+<!-- Sections 6+ are appended as each piece of work lands. -->
