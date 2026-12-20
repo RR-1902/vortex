@@ -38,8 +38,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * The gateway's shared state against the real Redis from docker-compose, always through two client instances
  * standing in for two gateway processes. Skipped unless {@code VORTEX_LIVE=1}.
  *
- * <p>Each run uses its own pending index, order sequence and key prefix, so it neither sees nor disturbs other
- * runs or a gateway using the same Redis.
+ * <p>Each run uses its own pending index and key prefix, so it neither sees nor disturbs other runs or a gateway
+ * using the same Redis. The allocator test counts on a private order sequence; the end-to-end test must not use
+ * one, because holds and their tombstones are keyed by order id for the whole Redis: an id from a private
+ * sequence would repeat an id some earlier run already used (and the hold store would, rightly, refuse it).
  */
 class RedisPerimeterLiveTest {
     private static final String REDIS_URL = System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379");
@@ -65,6 +67,15 @@ class RedisPerimeterLiveTest {
         }
         if (gatewayB != null) {
             gatewayB.close();
+        }
+        if (gatewayA != null) {
+            // The idempotency and rate-limit keys expire by themselves; these three would not.
+            final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+            try (var connection = client.connect()) {
+                connection.sync().del(RUN + ":pending", RUN + ":pending-claims", RUN + ":order-seq");
+            } finally {
+                client.shutdown();
+            }
         }
     }
 
@@ -238,7 +249,12 @@ class RedisPerimeterLiveTest {
         final JwtVerifier jwt = new JwtVerifier(SECRET);
         final List<OrderCommandMessage> log = Collections.synchronizedList(new ArrayList<>());
         final AtomicBoolean logDown = new AtomicBoolean(true);
-        try (RedisBalanceHoldStore holds = new RedisBalanceHoldStore(REDIS_URL)) {
+        // Real order ids: both gateways draw from the deployment's one sequence (see the class comment).
+        try (RedisBalanceHoldStore holds = new RedisBalanceHoldStore(REDIS_URL);
+             RedisPerimeterClient gatewayA = new RedisPerimeterClient(REDIS_URL, RUN + ":pending",
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY);
+             RedisPerimeterClient gatewayB = new RedisPerimeterClient(REDIS_URL, RUN + ":pending",
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY)) {
             holds.creditAvailable(acct, "USD", 100_000L);
             final PreTradeRiskService risk = new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD));
             final ApiGatewayPipeline a = new ApiGatewayPipeline(jwt, new RedisRateLimiter(gatewayA, 1_000, 1_000L),
