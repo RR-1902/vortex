@@ -178,7 +178,12 @@ class VortexHttpServerTest {
         assertEquals(422, broke.statusCode());
         // The risk reason itself is the error code, so a client can switch on it.
         assertTrue(broke.body().startsWith("{\"error\":\"INSUFFICIENT_FUNDS\",\"message\":\""), broke.body());
-        assertEquals(broke.body(), post("k-broke", VALID).body(), "a rejection is replayed for its key too");
+        assertEquals(broke.body(), post("k-broke", VALID.replace("\"quantity\":5", "\"quantity\":5000")).body(),
+                "a rejection is replayed for its key too");
+        // The same key with a different order is a different request: neither replayed nor executed.
+        final HttpResponse<String> reused = post("k-broke", VALID);
+        assertEquals(422, reused.statusCode());
+        assertTrue(reused.body().startsWith("{\"error\":\"IDEMPOTENCY_KEY_REUSED\""), reused.body());
 
         final HttpResponse<String> get = client.send(
                 HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + http.port() + "/v1/orders")).GET().build(),
