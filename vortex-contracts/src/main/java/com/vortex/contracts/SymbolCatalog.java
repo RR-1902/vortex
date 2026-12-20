@@ -1,0 +1,115 @@
+package com.vortex.contracts;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * The set of tradable symbols a deployment serves, parsed once from configuration and shared by every service
+ * so they can never disagree about a symbol's id, assets or scales.
+ *
+ * <p>Text form (env {@code VORTEX_SYMBOLS}): comma-separated entries
+ * {@code symbol:symbolId:baseAsset:quoteAsset:priceScale:qtyScale}, e.g.
+ * {@code BTC-USD:1:BTC:USD:100:100000000,ETH-USD:2:ETH:USD:100:100000000}.
+ */
+public final class SymbolCatalog {
+    public static final String DEFAULT_SPEC = "BTC-USD:1:BTC:USD:100:100000000";
+
+    private final Map<String, SymbolConfig> byName;
+    private final Map<Integer, SymbolConfig> byId;
+
+    private SymbolCatalog(final Map<String, SymbolConfig> byName, final Map<Integer, SymbolConfig> byId) {
+        this.byName = Map.copyOf(byName);
+        this.byId = Map.copyOf(byId);
+        this.ordered = List.copyOf(byName.values());
+    }
+
+    private final List<SymbolConfig> ordered;
+
+    public static SymbolCatalog parse(final String spec) {
+        if (spec == null || spec.isBlank()) {
+            throw new IllegalArgumentException("symbol spec must not be blank");
+        }
+        final Map<String, SymbolConfig> byName = new LinkedHashMap<>();
+        final Map<Integer, SymbolConfig> byId = new LinkedHashMap<>();
+        for (final String raw : spec.split(",")) {
+            final String entry = raw.trim();
+            if (entry.isEmpty()) {
+                continue;
+            }
+            final String[] f = entry.split(":");
+            if (f.length != 6) {
+                throw new IllegalArgumentException(
+                        "symbol entry must be symbol:id:base:quote:priceScale:qtyScale, got: " + entry);
+            }
+            final SymbolConfig cfg;
+            try {
+                cfg = new SymbolConfig(Integer.parseInt(f[1].trim()), f[0].trim(), f[2].trim(), f[3].trim(),
+                        Long.parseLong(f[4].trim()), Long.parseLong(f[5].trim()));
+            } catch (final NumberFormatException e) {
+                throw new IllegalArgumentException("bad number in symbol entry: " + entry, e);
+            }
+            if (byName.putIfAbsent(cfg.symbol(), cfg) != null) {
+                throw new IllegalArgumentException("duplicate symbol: " + cfg.symbol());
+            }
+            if (byId.putIfAbsent(cfg.symbolId(), cfg) != null) {
+                throw new IllegalArgumentException("duplicate symbolId: " + cfg.symbolId());
+            }
+        }
+        if (byName.isEmpty()) {
+            throw new IllegalArgumentException("symbol spec has no entries");
+        }
+        return new SymbolCatalog(byName, byId);
+    }
+
+    public static SymbolCatalog of(final Collection<SymbolConfig> symbols) {
+        final Map<String, SymbolConfig> byName = new LinkedHashMap<>();
+        final Map<Integer, SymbolConfig> byId = new LinkedHashMap<>();
+        for (final SymbolConfig cfg : symbols) {
+            if (byName.putIfAbsent(cfg.symbol(), cfg) != null || byId.putIfAbsent(cfg.symbolId(), cfg) != null) {
+                throw new IllegalArgumentException("duplicate symbol or id: " + cfg.symbol());
+            }
+        }
+        if (byName.isEmpty()) {
+            throw new IllegalArgumentException("at least one symbol is required");
+        }
+        return new SymbolCatalog(byName, byId);
+    }
+
+    /** Symbols in the order they were configured. */
+    public List<SymbolConfig> all() {
+        return ordered;
+    }
+
+    public SymbolConfig byName(final String symbol) {
+        return byName.get(symbol);
+    }
+
+    public SymbolConfig byId(final int symbolId) {
+        return byId.get(symbolId);
+    }
+
+    public Map<String, SymbolConfig> asNameMap() {
+        return byName;
+    }
+
+    public Map<Integer, SymbolConfig> asIdMap() {
+        return byId;
+    }
+
+    /** Every distinct asset code traded, base and quote, in first-seen order. */
+    public List<String> assets() {
+        final List<String> out = new ArrayList<>();
+        for (final SymbolConfig cfg : ordered) {
+            if (!out.contains(cfg.baseAsset())) {
+                out.add(cfg.baseAsset());
+            }
+            if (!out.contains(cfg.quoteAsset())) {
+                out.add(cfg.quoteAsset());
+            }
+        }
+        return out;
+    }
+}

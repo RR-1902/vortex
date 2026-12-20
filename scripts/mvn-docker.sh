@@ -4,7 +4,7 @@
 #   scripts/mvn-docker.sh test                         # unit tests (live tests skip themselves)
 #   VORTEX_LIVE=1 scripts/mvn-docker.sh test           # everything, against `docker compose up -d kafka postgres redis`
 set -eu
-ROOT="$(cd "$(dirname "$0")/.." && pwd -W 2>/dev/null || cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && (pwd -W 2>/dev/null || pwd))"
 if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
 NET_ARGS=""
 if docker network inspect vortex_default >/dev/null 2>&1; then NET_ARGS="--network vortex_default"; fi

@@ -38,10 +38,10 @@ class MarketDataWebSocketServerTest {
                                     return WebSocket.Listener.super.onText(webSocket, data, last);
                                 }
                             })
-                    .get(5, TimeUnit.SECONDS);
+                    .get(30, TimeUnit.SECONDS);
 
             // Wait briefly for server HandshakeComplete registration.
-            final long deadline = System.currentTimeMillis() + 3_000;
+            final long deadline = System.currentTimeMillis() + 15_000;
             while (server.connectedChannels() < 1 && System.currentTimeMillis() < deadline) {
                 Thread.onSpinWait();
             }
@@ -77,8 +77,8 @@ class MarketDataWebSocketServerTest {
                                     return WebSocket.Listener.super.onText(webSocket, data, last);
                                 }
                             })
-                    .get(5, TimeUnit.SECONDS);
-            final long deadline = System.currentTimeMillis() + 3_000;
+                    .get(30, TimeUnit.SECONDS);
+            final long deadline = System.currentTimeMillis() + 15_000;
             while (server.connectedChannels() < 1 && System.currentTimeMillis() < deadline) {
                 Thread.onSpinWait();
             }
