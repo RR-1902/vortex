@@ -1,11 +1,14 @@
-import { useEffect, useRef } from 'react';
+import { Suspense, useEffect, useRef } from 'react';
 import { Link, Navigate, NavLink, useParams } from 'react-router-dom';
+import { Kinetic } from '../components/Kinetic';
 import { LESSONS } from '../lessons';
+import { useTitle } from '../lib/hooks';
 
 export function Learn() {
   const { slug } = useParams();
   const i = LESSONS.findIndex((l) => l.slug === slug);
   const toc = useRef<HTMLOListElement>(null);
+  useTitle(i >= 0 ? LESSONS[i].title : 'Learn');
   // On narrow screens the lesson list is a horizontal strip: keep the current lesson in view.
   useEffect(() => {
     const list = toc.current;
@@ -29,10 +32,12 @@ export function Learn() {
       <article className="lesson" key={lesson.slug}>
         <header className="stack" style={{ gap: '0.6rem' }}>
           <span className="lesson__count">Lesson {i + 1} of {LESSONS.length}</span>
-          <h1 style={{ fontSize: 'clamp(2rem, 4.6vw, 3.1rem)' }}>{lesson.title}</h1>
+          <Kinetic as="h1" className="page-title" text={lesson.title} />
           <p className="lede">{lesson.blurb}</p>
         </header>
-        <Body />
+        <Suspense fallback={<div className="stack" aria-busy="true"><p className="sr-only" role="status">Loading the lesson…</p><div className="skel skel--line" /><div className="skel skel--line" style={{ width: '80%' }} /><div className="skel skel--block" /></div>}>
+          <Body />
+        </Suspense>
         <footer className="lesson__nav">
           {prev ? <Link className="btn" to={`/learn/${prev.slug}`}>Back: {prev.title}</Link> : <span />}
           {next
