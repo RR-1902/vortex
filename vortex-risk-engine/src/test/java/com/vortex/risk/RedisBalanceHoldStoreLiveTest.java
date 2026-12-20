@@ -52,7 +52,8 @@ class RedisBalanceHoldStoreLiveTest {
                     connection.sync().del("credited:" + event);
                 }
                 connection.sync().hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(SYMBOL),
-                        String.valueOf(SYMBOL + 1), String.valueOf(SYMBOL + 2));
+                        String.valueOf(SYMBOL + 1), String.valueOf(SYMBOL + 2), String.valueOf(SYMBOL + 3),
+                        String.valueOf(SYMBOL + 4), String.valueOf(SYMBOL + 5));
             } finally {
                 client.shutdown();
             }
@@ -105,6 +106,24 @@ class RedisBalanceHoldStoreLiveTest {
     void aTradeIsAppliedOncePerSymbolInTradeIdOrder() {
         ReserveSemanticsChecks.aTradeIsAppliedOncePerSymbolInTradeIdOrder(store, funds, RUN + 8_000L,
                 SYMBOL + 1, SYMBOL + 2);
+    }
+
+    @Test
+    void aTradeAheadOfTheNextIdIsAGapAndIsNotApplied() {
+        ReserveSemanticsChecks.aTradeAheadOfTheNextIdIsAGapAndIsNotApplied(store, funds, RUN + 9_100L,
+                SYMBOL + 3, SYMBOL + 4);
+    }
+
+    @Test
+    void aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten() {
+        ReserveSemanticsChecks.aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten(store, funds,
+                RUN + 9_200L, SYMBOL + 5);
+    }
+
+    @Test
+    void aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable() {
+        creditEvents.addAll(ReserveSemanticsChecks.aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable(
+                store, funds, RUN + 9_300L));
     }
 
     @Test

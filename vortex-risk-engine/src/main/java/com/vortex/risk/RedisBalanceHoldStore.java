@@ -1,5 +1,6 @@
 package com.vortex.risk;
 
+import com.vortex.contracts.AmountLimits;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
@@ -32,6 +33,8 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
     public static final Duration DEFAULT_ORDER_SEEN_TTL = Duration.ofDays(7);
     /** Hash of per-symbol high-water marks: field = symbol id, value = last applied trade id (19 digits). */
     public static final String LAST_TRADE_KEY = "risk:last-trade";
+
+    private static final String MAX_BALANCE = String.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
 
     private enum Script {
         RESERVE("/redis/reserve_balance.lua"),
@@ -82,9 +85,14 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
             throw new IllegalArgumentException("credit amount must be positive: " + amount);
         }
         final String[] keys = {"credited:" + eventId, balanceKey(accountId, asset)};
-        final String[] args = {String.valueOf(amount)};
+        final String[] args = {String.valueOf(amount), MAX_BALANCE};
         final List<Object> res = eval(Script.CREDIT_ONCE, keys, args);
         final long status = asLong(res.get(0));
+        if (status == -2L) {
+            throw new BalanceLimitExceededException("crediting " + amount + " " + asset + " to account " + accountId
+                    + " (event " + eventId + ") would take its balance above " + MAX_BALANCE
+                    + "; available is " + res.get(1) + ". Nothing was credited.");
+        }
         if (status < 0L) {
             throw new IllegalStateException("credit_once.lua refused amount " + amount);
         }
@@ -131,12 +139,21 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         final String[] keys = {balKey, holdKey(orderId)};
         final String[] args = {String.valueOf(amount)};
         final List<Object> res = eval(Script.RELEASE, keys, args);
+        final long status = asLong(res.get(0));
+        if (status == -2L) {
+            throw new RiskStoreInconsistentException("RISK STORE INCONSISTENT: hold:" + orderId + " holds "
+                    + res.get(1) + " but " + balKey + " has only " + res.get(3) + " locked (available "
+                    + res.get(2) + "). Nothing was released.");
+        }
+        if (status < 0L) {
+            throw new IllegalStateException("release_balance.lua refused amount " + amount);
+        }
         return new ReleaseResult(asLong(res.get(0)) == 1L, asLong(res.get(1)), asLong(res.get(2)),
                 asLong(res.get(3)));
     }
 
     @Override
-    public boolean applyTrade(final int symbolId, final long tradeId, final long buyOrderId, final long sellOrderId,
+    public TradeResult applyTrade(final int symbolId, final long tradeId, final long buyOrderId, final long sellOrderId,
                               final long buyerAccountId, final long sellerAccountId, final String quoteAsset,
                               final String baseAsset, final long notional, final long qty) {
         if (tradeId <= 0L || notional <= 0L || qty <= 0L) {
@@ -148,8 +165,19 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
                 balanceKey(buyerAccountId, quoteAsset), balanceKey(sellerAccountId, baseAsset),
                 balanceKey(sellerAccountId, quoteAsset), balanceKey(buyerAccountId, baseAsset)};
         final String[] args = {String.valueOf(notional), String.valueOf(qty), String.valueOf(symbolId),
-                paddedTradeId(tradeId)};
-        return asLong(eval(Script.APPLY_TRADE, keys, args).get(0)) == 1L;
+                paddedTradeId(tradeId), paddedTradeId(tradeId - 1L), MAX_BALANCE};
+        final List<Object> res = eval(Script.APPLY_TRADE, keys, args);
+        final String mark = String.valueOf(res.get(3));
+        final long lastApplied = mark.isEmpty() ? 0L : Long.parseLong(mark);
+        final int code = (int) asLong(res.get(0));
+        final TradeStatus status = switch (code) {
+            case 1 -> TradeStatus.APPLIED;
+            case 0 -> TradeStatus.ALREADY_APPLIED;
+            case 2 -> TradeStatus.GAP;
+            case 3 -> TradeStatus.BALANCE_LIMIT_EXCEEDED;
+            default -> throw new IllegalStateException("apply_trade.lua returned unknown status " + code);
+        };
+        return new TradeResult(status, lastApplied);
     }
 
     /**

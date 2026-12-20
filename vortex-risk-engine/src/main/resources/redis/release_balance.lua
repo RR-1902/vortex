@@ -4,7 +4,9 @@
 -- ARGV[1]: amount to release: "0" (everything that is left) or a canonical decimal string of a positive
 --          64-bit integer. Asking for more than the hold has releases exactly what the hold has.
 -- Returns: {status, releasedAmount, available, locked}; the three amounts are decimal STRINGS
---   status: 1 = released, 0 = no_active_hold (idempotent), -1 = invalid_release
+--   status: 1 = released, 0 = no_active_hold (idempotent), -1 = invalid amount argument,
+--           -2 = STORE INCONSISTENT: the hold exists but the account has less locked than the hold says.
+--                Nothing is changed. The caller must stop and say so, not carry on: see RiskHoldSyncConsumer.
 -- No amounts are compared as Lua numbers and none is returned as one: see reserve_balance.lua.
 local function canonical(s)
     return type(s) == 'string' and #s <= 19 and string.match(s, '^[1-9]%d*$') ~= nil
@@ -52,7 +54,7 @@ if redis.call('HINCRBY', KEYS[1], 'locked', '-' .. take) < 0 then
     redis.call('HINCRBY', KEYS[1], 'locked', take)
     putBack()
     local available, locked = balance()
-    return {-1, '0', available, locked}
+    return {-2, held, available, locked}
 end
 local credited = redis.pcall('HINCRBY', KEYS[1], 'available', take)
 if type(credited) == 'table' and credited.err then

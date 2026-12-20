@@ -44,7 +44,7 @@ final class TestFunds {
     synchronized void spend(final long orderId, final long accountId, final String asset, final long amount) {
         final long tradeId = nextTradeId++;
         assertTrue(store.applyTrade(symbolId, tradeId, orderId, NO_ORDER, accountId, sinkAccount + tradeId, asset,
-                "TESTBASE", amount, 1L));
+                "TESTBASE", amount, 1L).applied());
     }
 
     int symbolId() {

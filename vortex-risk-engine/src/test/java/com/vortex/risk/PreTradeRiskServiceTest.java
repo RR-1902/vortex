@@ -98,6 +98,41 @@ class PreTradeRiskServiceTest {
         assertEquals("MISSING_MARKET_BUY_CAP", marketNoCap.reason());
     }
 
+    /** What can be decided without a balance is decided by staticRejection, identically to evaluateAndReserve. */
+    @Test
+    void staticRejectionNamesEveryRefusalThatNeedsNoBalanceAndBoundsTheAmounts() {
+        final AtomicInMemoryBalanceHoldStore store = new AtomicInMemoryBalanceHoldStore();
+        final PreTradeRiskService risk = new PreTradeRiskService(store, Map.of("BTC-USD", BTC_USD));
+        final long max = com.vortex.contracts.AmountLimits.MAX_ORDER_AMOUNT;
+
+        assertEquals("INVALID_QUANTITY", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 100L, 0L), 0L).orElseThrow());
+        assertEquals("INVALID_PRICE", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 0L, 1L), 0L).orElseThrow());
+        assertEquals("MISSING_MARKET_BUY_CAP",
+                risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 1L), 0L).orElseThrow());
+        assertEquals("NOTIONAL_OVERFLOW",
+                risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", Long.MAX_VALUE, 2L), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", max + 1, 1L), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 1L, max + 1), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE",
+                risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 2_000_000_000L, 1_000_000_000L), 0L).orElseThrow());
+        // A sell holds only its quantity, but its limit price times its quantity is what its trades will credit.
+        assertEquals("AMOUNT_TOO_LARGE",
+                risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 2_000_000_000L, 1_000_000_000L), 0L).orElseThrow());
+        assertEquals("NOTIONAL_OVERFLOW",
+                risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", max, max), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 1L), max + 1).orElseThrow());
+
+        // At the bounds, and for ordinary orders, nothing is refused here; no order id is needed to ask.
+        assertTrue(risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 1_000_000_000L, 1_000_000_000L), 0L).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 1L, max), 0L).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 5L), max).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "SELL", "MARKET", 0L, 5L), 0L).isEmpty());
+
+        // evaluateAndReserve gives the same reasons (it is the same code), and reserves nothing for them.
+        assertEquals("AMOUNT_TOO_LARGE", risk.evaluateAndReserve(order(9L, 1L, "BUY", "LIMIT", max + 1, 1L), 0L).reason());
+        assertEquals("INVALID_QUANTITY", risk.evaluateAndReserve(order(9L, 1L, "BUY", "LIMIT", 100L, -1L), 0L).reason());
+    }
+
     @Test
     void exposesTheServersSymbolConfiguration() {
         final PreTradeRiskService risk = new PreTradeRiskService(new AtomicInMemoryBalanceHoldStore(),

@@ -53,6 +53,23 @@ class InMemoryReserveSemanticsTest {
     @Test
     void aHoldOneUnitAboveTheBalanceIsRefused() {
         ReserveSemanticsChecks.aHoldOneUnitAboveTheBalanceIsRefused(store, funds, 8_000L, 1L << 53);
-        ReserveSemanticsChecks.aHoldOneUnitAboveTheBalanceIsRefused(store, funds, 8_100L, Long.MAX_VALUE / 2);
+        ReserveSemanticsChecks.aHoldOneUnitAboveTheBalanceIsRefused(store, funds, 8_100L,
+                com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE);
+    }
+
+    @Test
+    void aTradeAheadOfTheNextIdIsAGapAndIsNotApplied() {
+        ReserveSemanticsChecks.aTradeAheadOfTheNextIdIsAGapAndIsNotApplied(store, funds, 9_000L, 11, 12);
+    }
+
+    @Test
+    void aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten() {
+        ReserveSemanticsChecks.aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten(store, funds,
+                10_000L, 13);
+    }
+
+    @Test
+    void aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable() {
+        ReserveSemanticsChecks.aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable(store, funds, 11_000L);
     }
 }
