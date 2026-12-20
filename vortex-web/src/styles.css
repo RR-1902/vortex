@@ -425,9 +425,6 @@ button.ticket:active { transform: translateY(0) scale(0.97); }
 .pipe .n-sub { font-size: 12px; fill: var(--ink-2); }
 .pipe .n-count { font-size: 12px; font-weight: 600; fill: var(--accent); font-variant-numeric: tabular-nums; }
 .pipe .edge { fill: none; stroke: var(--line); stroke-width: 1.5; }
-.pipe .pkt { fill: var(--accent); }
-.pipe .pkt--hold { fill: var(--hold); }
-.pipe .pkt--md { fill: var(--bid); }
 .pipe a:focus-visible .n-box, .pipe a:hover .n-box { stroke: var(--accent); stroke-width: 2; }
 .pipe a { cursor: pointer; transition: opacity var(--d-slow) linear; }
 .pipe[data-focus] a:not(.is-active) { opacity: 0.72; }

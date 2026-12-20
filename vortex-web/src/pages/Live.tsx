@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Kinetic } from '../components/Kinetic';
 import { OrderForm, type OrderDraft } from '../components/OrderForm';
 import { DepthLadder, Tag, Tape } from '../components/ui';
-import { fixed, toFixedPoint } from '../lib/format';
+import { balanceScale, formatScaled, isExact, isZero, parseScaledSafe, quoteScale, type Amount } from '../live/amounts';
 import { useInterval, useTitle } from '../lib/hooks';
 import {
   api, ApiError, MarketDataFeed, newIdempotencyKey, placeOrderWithRetry,
@@ -88,7 +88,7 @@ export function Live() {
             repository, copy <code>.env.example</code> to <code>.env</code>, and start everything from the repository root:
           </p>
           <div className="row">
-            <pre style={{ flex: '1 1 18rem' }}><code>{START_CMD}</code></pre>
+            <pre style={{ flex: '1 1 18rem' }} tabIndex={0} aria-label="Start command"><code>{START_CMD}</code></pre>
             <button type="button" className="btn" onClick={() => { void navigator.clipboard?.writeText(START_CMD).then(() => setCopied(true)); }}>
               {copied ? 'Copied' : 'Copy the command'}
             </button>
@@ -197,10 +197,13 @@ function Desk() {
   async function place(d: OrderDraft) {
     if (!token || !sym) return;
     const marketSell = d.orderType === 'MARKET' && d.side === 'SELL';
-    const price = marketSell ? 0 : toFixedPoint(d.price, sym.priceScale);
-    const quantity = toFixedPoint(d.quantity, sym.qtyScale);
+    // A limit price is in price units. A market buy's spending cap is an amount of quote currency, which
+    // the engine counts in price * quantity units.
+    const cap = d.orderType === 'MARKET' && d.side === 'BUY';
+    const price = marketSell ? 0 : parseScaledSafe(d.price, cap ? quoteScale(sym.priceScale, sym.qtyScale) : sym.priceScale);
+    const quantity = parseScaledSafe(d.quantity, sym.qtyScale);
     if (quantity == null || price == null) {
-      setNote({ tone: 'bad', text: 'Enter a price and a quantity greater than zero.' });
+      setNote({ tone: 'bad', text: `Enter ${cap ? 'an amount' : 'a price'} and a quantity greater than zero, with no more decimal places than this market has, and small enough to send exactly.` });
       return;
     }
     setBusy(true);
@@ -233,9 +236,15 @@ function Desk() {
   }
   if (!sym) return <DeskSkeleton label="Loading markets" />;
 
-  const fp = (v: number) => fixed(v, sym.priceScale);
-  const fq = (v: number) => fixed(v, sym.qtyScale, 6);
-  const scaleOf = (asset: string) => (asset === sym.baseAsset ? sym.qtyScale : sym.priceScale);
+  const fp = (v: Amount) => formatScaled(v, sym.priceScale);
+  const fq = (v: Amount) => formatScaled(v, sym.qtyScale, 6);
+  // A base balance counts in quantity units; a quote balance in price * quantity units. An asset no known
+  // market trades has no scale to apply, so its raw integer is shown and marked as such.
+  const balance = (asset: string, v: Amount) => {
+    const scale = balanceScale(asset, symbols, sym);
+    return scale == null ? `${formatScaled(v, 1)} (raw units)` : formatScaled(v, scale, 8);
+  };
+  const inexact = balances.some((x) => !isExact(x.available) || !isExact(x.locked));
   const b = book.current;
   const open = (o: OrderView) => o.status === 'ACCEPTED' || o.status === 'PARTIALLY_FILLED';
 
@@ -302,11 +311,16 @@ function Desk() {
                 <thead><tr><th>Asset</th><th className="r">Available</th><th className="r">Locked in open orders</th></tr></thead>
                 <tbody>
                   {balances.map((x) => (
-                    <tr key={x.asset}><td>{x.asset}</td><td className="r">{fixed(x.available, scaleOf(x.asset), 8)}</td><td className={`r${x.locked ? ' hold' : ''}`}>{fixed(x.locked, scaleOf(x.asset), 8)}</td></tr>
+                    <tr key={x.asset}><td>{x.asset}</td><td className="r">{balance(x.asset, x.available)}</td><td className={`r${isZero(x.locked) ? '' : ' hold'}`}>{balance(x.asset, x.locked)}</td></tr>
                   ))}
                 </tbody>
               </table>
             )}
+            {inexact ? (
+              <p className="small hold" style={{ marginTop: '0.5rem' }}>
+                At least one amount is larger than 2^53 and arrived as a JSON number, so its last digits may be rounded.
+              </p>
+            ) : null}
             <p className="small muted" style={{ marginTop: '0.5rem' }}>
               A buy locks price × quantity until it trades or is cancelled. Why: <Link to="/learn/holds">holding funds before accepting an order</Link>.
             </p>

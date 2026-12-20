@@ -112,7 +112,7 @@ export function Home() {
       <div className="story dark" data-live={live || undefined}>
         <div className="story__stage" ref={stage}>
           <div className="story__poster" aria-hidden={live || undefined}>
-            <Pipeline vertical animate={false} counts={null} active={cur.nodes} />
+            <Pipeline vertical counts={null} active={cur.nodes} />
           </div>
           <canvas ref={canvas} className="story__canvas" aria-hidden="true" />
           <div className="story__scrim" aria-hidden="true" />
