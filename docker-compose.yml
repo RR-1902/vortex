@@ -172,7 +172,7 @@ services:
       redis:
         condition: service_started
     healthcheck: *ops-health
-    mem_limit: 384m
+    mem_limit: 512m
 
   risk-sync:
     <<: *vortex-app
@@ -187,7 +187,7 @@ services:
       redis:
         condition: service_started
     healthcheck: *ops-health
-    mem_limit: 256m
+    mem_limit: 384m
 
   gateway:
     <<: *vortex-app
