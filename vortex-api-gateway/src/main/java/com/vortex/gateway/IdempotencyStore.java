@@ -10,7 +10,10 @@ import java.util.List;
  *   <li><b>pending</b>: holds the write-ahead intent (the exact command to execute). Anyone may resume it.</li>
  *   <li><b>completed</b>: holds the final response, replayed to every later request with the same key.</li>
  * </ul>
- * There is deliberately no way to release a key: a request whose outcome is unknown is resumed, never forgotten.
+ * There is deliberately no way to release a key: a request whose outcome is unknown is resumed, not forgotten
+ * by a caller's decision. A key does expire, though: a pending one at its intent TTL, a completed one at its
+ * response TTL. A pending key that expires before anyone finished it can no longer be resumed (see
+ * {@link ApiGatewayPipeline} for what that leaves behind and what bounds it).
  * Implemented in memory (single gateway) and in Redis (shared by many gateways).
  */
 public interface IdempotencyStore {

@@ -1,6 +1,7 @@
 package com.vortex.gateway;
 
 import com.vortex.contracts.OrderCommandMessage;
+import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.VortexWireCodec;
 import com.vortex.gateway.IdempotencyStore.ClaimResult;
 import com.vortex.gateway.IdempotencyStore.PendingIntent;
@@ -9,16 +10,25 @@ import com.vortex.risk.PreTradeRiskService;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
 
 /**
  * The gateway's request pipeline:
- * Auth (HS256 JWT) -> rate limit -> Idempotency-Key -> assign order id -> write-ahead intent -> resume.
+ * Auth (HS256 JWT) -> rate limit -> Idempotency-Key -> symbol lookup -> assign order id -> write-ahead intent
+ * -> resume.
  *
  * <p><b>Order ids are assigned here</b> ({@link OrderIdAllocator}); an id sent by the client for a new order is
- * ignored. The accepted response carries the id, and cancels refer to it.
+ * ignored. The accepted response carries the id, and cancels refer to it. The <b>symbol id</b> is likewise
+ * never the client's: it is looked up from the server's configuration for the symbol name, so risk, the Kafka
+ * key and the engine can never be told two different things about which book a command is for.
+ *
+ * <p><b>An Idempotency-Key belongs to one request.</b> The key stores a fingerprint of the request as the
+ * client sent it ({@link RequestFingerprint}). The same key with a different request (a cancel under an
+ * order's key, a different order body) is answered {@code 422 IDEMPOTENCY_KEY_REUSED}; it neither replays nor
+ * resumes what the key holds, and it reserves and publishes nothing.
  *
  * <p><b>Write-ahead intent.</b> Before anything with a side effect runs, the exact command (with its order id)
  * is stored under the idempotency key. From then on there is one way to finish the request, {@link #resume}:
@@ -31,13 +41,25 @@ import java.util.function.Consumer;
  *   <li>storing the response twice stores the same response.</li>
  * </ul>
  * So a client retry with the same key, a second gateway, and {@link PendingIntentRecovery} can all resume the
- * same intent, even at the same time. A failure never frees the key: the intent stays until it is finished.
+ * same intent, even at the same time. A failure never frees the key.
+ *
+ * <p><b>An intent does not live for ever.</b> It expires at its TTL ({@link #DEFAULT_INTENT_TTL}, 24 hours by
+ * default) whether or not it was finished. If it expires unfinished, nothing resumes it any more, and if funds
+ * had been reserved for it their hold stays behind with no order: a leak that needs an operator. What keeps
+ * this from happening in practice is the recovery sweeper, which resumes every intent that has been pending
+ * longer than its stale threshold, again and again, so an intent can only reach its TTL unfinished if every
+ * attempt for 24 hours failed (the order log or Redis unreachable for that long).
+ * {@link PendingIntentRecovery#failedCount()} is the signal to watch.
  */
 public final class ApiGatewayPipeline {
     public static final Duration DEFAULT_INTENT_TTL = Duration.ofHours(24);
     public static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 
     private static final String ACCEPTED_PREFIX = "ACCEPTED:";
+    private static final HttpResponse KEY_REUSED = new HttpResponse(422,
+            "IDEMPOTENCY_KEY_REUSED: this Idempotency-Key was used for a different request; use a new key");
+    private static final HttpResponse KEY_UNREADABLE =
+            new HttpResponse(409, "IDEMPOTENCY_KEY_UNREADABLE: use a new Idempotency-Key");
     private static final Set<String> SIDES = Set.of("BUY", "SELL");
     private static final Set<String> ORDER_TYPES = Set.of("LIMIT", "MARKET");
     private static final Set<String> TIME_IN_FORCE = Set.of("GTC", "IOC", "FOK");
@@ -108,7 +130,8 @@ public final class ApiGatewayPipeline {
 
     /**
      * @param order the client's command. For {@code NEW_ORDER} its {@code orderId} is ignored and replaced by a
-     *              gateway-assigned id. Its {@code accountId} may be {@code 0} ("the token's account");
+     *              gateway-assigned id. Its {@code symbolId} is always ignored and replaced by the configured
+     *              id of {@code symbol}. Its {@code accountId} may be {@code 0} ("the token's account");
      *              any other value must equal the token's account.
      */
     public HttpResponse submitOrder(
@@ -128,6 +151,7 @@ public final class ApiGatewayPipeline {
 
         final long nowMillis = now.toEpochMilli();
         final String scopedKey;
+        final String fingerprint;
         final ClaimResult claim;
         try {
             final var rl = rateLimiter.allow("acct:" + accountId, nowMillis);
@@ -152,23 +176,61 @@ public final class ApiGatewayPipeline {
                 return new HttpResponse(400, "INVALID_ORDER:" + malformed);
             }
 
+            // The symbol id a client sends is not trusted. Risk and the order log's partition key go by the
+            // symbol name; an engine handed a different symbol id dead-letters the command without any order
+            // event, and the hold reserved for it would never be released.
+            final Optional<SymbolConfig> symbol = riskService.symbolConfig(order.symbol());
+            if (symbol.isEmpty()) {
+                return new HttpResponse(400, "UNKNOWN_SYMBOL");
+            }
+            fingerprint = RequestFingerprint.of(order, marketBuyMaxNotional);
+
             // The id is allocated before the claim so the intent is complete the moment the key exists. If this
             // request loses the claim (a retry or a race), its id is simply never used.
             final long orderId = newOrder ? orderIds.next() : order.orderId();
             final OrderCommandMessage command = new OrderCommandMessage(order.eventId(), order.commandType(),
-                    order.symbolId(), order.symbol(), orderId, accountId, order.side(), order.orderType(),
+                    symbol.get().symbolId(), order.symbol(), orderId, accountId, order.side(), order.orderType(),
                     order.timeInForce(), order.stpMode(), order.price(), order.quantity(), order.submitTimeNanos(),
                     order.clientSequence());
             scopedKey = "idem:" + accountId + ":" + idempotencyKey;
-            claim = idempotencyStore.claim(scopedKey, Intent.encode(command, marketBuyMaxNotional), intentTtl,
-                    nowMillis);
+            claim = idempotencyStore.claim(scopedKey, Intent.encode(command, marketBuyMaxNotional, fingerprint),
+                    intentTtl, nowMillis);
         } catch (final RuntimeException e) {
             // Nothing with a side effect has happened yet (at most an order id was skipped).
             return new HttpResponse(503, "GATEWAY_STATE_UNAVAILABLE: retry with the same Idempotency-Key");
         }
-        // Whether this request created the key or found it, what the key holds decides what happens next:
-        // a stored response is replayed, a stored intent is resumed (ignoring this request's own body).
+        if (!claim.claimed()) {
+            // The key already exists. It may only be replayed or resumed by the request it was created for.
+            final String stored;
+            try {
+                stored = storedFingerprint(claim.payload());
+            } catch (final RuntimeException e) {
+                return KEY_UNREADABLE;
+            }
+            if (stored != null && !stored.equals(fingerprint)) {
+                return KEY_REUSED;
+            }
+        }
+        // What the key holds decides what happens next: a stored response is replayed, a stored intent is
+        // resumed (the command stored in it, with the order id it was given, not a rebuilt one).
         return resume(scopedKey, claim.payload(), nowMillis);
+    }
+
+    /**
+     * The fingerprint of the request that created a key, or {@code null} for a payload written before
+     * fingerprints existed (those are replayed and resumed as before, without the check).
+     */
+    private static String storedFingerprint(final String payload) {
+        if (payload.startsWith(Done.PREFIX)) {
+            return Done.fingerprint(payload);
+        }
+        if (payload.startsWith(Intent.PREFIX)) {
+            return Intent.fingerprint(payload);
+        }
+        if (payload.startsWith(Done.LEGACY_PREFIX) || payload.startsWith(Intent.LEGACY_PREFIX)) {
+            return null;
+        }
+        throw new IllegalArgumentException("neither an intent nor a response");
     }
 
     private static String malformedField(final OrderCommandMessage order) {
@@ -193,20 +255,23 @@ public final class ApiGatewayPipeline {
         return null;
     }
 
-    /** Finishes (or replays) a pending intent found by {@link IdempotencyStore#stalePending}. */
+    /**
+     * Finishes (or replays) a pending intent found by {@link IdempotencyStore#stalePending}. The intent carries
+     * the whole command, so no request (and no fingerprint check) is involved.
+     */
     public HttpResponse resume(final PendingIntent pending, final Instant now) {
         return resume(pending.key(), pending.payload(), now.toEpochMilli());
     }
 
     private HttpResponse resume(final String scopedKey, final String payload, final long nowMillis) {
-        if (payload.startsWith(Done.PREFIX)) {
+        if (payload.startsWith(Done.PREFIX) || payload.startsWith(Done.LEGACY_PREFIX)) {
             return Done.decode(payload);
         }
         final Intent intent;
         try {
             intent = Intent.decode(payload);
         } catch (final RuntimeException e) {
-            return new HttpResponse(409, "IDEMPOTENCY_KEY_UNREADABLE: use a new Idempotency-Key");
+            return KEY_UNREADABLE;
         }
         final OrderCommandMessage command = intent.command();
         final String acceptedBody = ACCEPTED_PREFIX + command.orderId();
@@ -220,10 +285,10 @@ public final class ApiGatewayPipeline {
         if (risk.alreadyProcessed()) {
             // Funds were reserved for this very command before and the hold is gone: an earlier attempt got
             // the order into the log and the engine has finished it. Record the outcome; do not publish again.
-            return finish(scopedKey, new HttpResponse(202, acceptedBody), nowMillis);
+            return finish(scopedKey, intent, new HttpResponse(202, acceptedBody), nowMillis);
         }
         if (!risk.accepted()) {
-            return finish(scopedKey, new HttpResponse(422, "RISK_REJECTED:" + risk.reason()), nowMillis);
+            return finish(scopedKey, intent, new HttpResponse(422, "RISK_REJECTED:" + risk.reason()), nowMillis);
         }
 
         try {
@@ -233,12 +298,14 @@ public final class ApiGatewayPipeline {
             // the client's retry or the recovery sweeper resumes this same command with this same order id.
             return new HttpResponse(503, "ORDER_LOG_UNAVAILABLE: retry with the same Idempotency-Key");
         }
-        return finish(scopedKey, new HttpResponse(202, acceptedBody), nowMillis);
+        return finish(scopedKey, intent, new HttpResponse(202, acceptedBody), nowMillis);
     }
 
-    private HttpResponse finish(final String scopedKey, final HttpResponse response, final long nowMillis) {
+    private HttpResponse finish(final String scopedKey, final Intent intent, final HttpResponse response,
+                                final long nowMillis) {
         try {
-            idempotencyStore.complete(scopedKey, Done.encode(response), responseTtl, nowMillis);
+            idempotencyStore.complete(scopedKey, Done.encode(response, intent.fingerprint()), responseTtl,
+                    nowMillis);
         } catch (final RuntimeException e) {
             // The outcome is real even if recording it failed; the intent is still pending, so the recovery
             // sweeper resumes it later and arrives at this same response.
@@ -246,43 +313,85 @@ public final class ApiGatewayPipeline {
         return response;
     }
 
-    /** {@code I|<orderId>|<marketBuyMaxNotional>|<base64 of the wire-encoded command>} */
-    record Intent(OrderCommandMessage command, long marketBuyMaxNotional) {
-        static final String PREFIX = "I|";
+    /**
+     * {@code I2|<orderId>|<marketBuyMaxNotional>|<request fingerprint>|<base64 of the wire-encoded command>}.
+     * The previous format, {@code I|<orderId>|<marketBuyMaxNotional>|<base64>}, is still read (an intent
+     * written by a gateway of the previous version must stay resumable through an upgrade); its
+     * {@code fingerprint} is {@code null}.
+     */
+    record Intent(OrderCommandMessage command, long marketBuyMaxNotional, String fingerprint) {
+        static final String PREFIX = "I2|";
+        static final String LEGACY_PREFIX = "I|";
 
-        static String encode(final OrderCommandMessage command, final long marketBuyMaxNotional) {
-            return PREFIX + command.orderId() + "|" + marketBuyMaxNotional + "|"
+        static String encode(final OrderCommandMessage command, final long marketBuyMaxNotional,
+                             final String fingerprint) {
+            return PREFIX + command.orderId() + "|" + marketBuyMaxNotional + "|" + fingerprint + "|"
                     + Base64.getEncoder().encodeToString(VortexWireCodec.encodeOrderCommand(command));
         }
 
         static Intent decode(final String payload) {
             final String[] parts = payload.split("\\|", -1);
-            if (parts.length != 4 || !"I".equals(parts[0])) {
+            final boolean current = parts.length == 5 && "I2".equals(parts[0]);
+            if (!current && !(parts.length == 4 && "I".equals(parts[0]))) {
                 throw new IllegalArgumentException("not an intent payload");
             }
-            final OrderCommandMessage command = VortexWireCodec.decodeOrderCommand(Base64.getDecoder().decode(parts[3]));
+            final OrderCommandMessage command = VortexWireCodec.decodeOrderCommand(
+                    Base64.getDecoder().decode(parts[parts.length - 1]));
             if (command.orderId() != Long.parseLong(parts[1])) {
                 throw new IllegalArgumentException("intent order id does not match its command");
             }
-            return new Intent(command, Long.parseLong(parts[2]));
+            return new Intent(command, Long.parseLong(parts[2]), current ? requireFingerprint(parts[3]) : null);
+        }
+
+        /** The fingerprint of a current-format intent, without decoding the command. */
+        static String fingerprint(final String payload) {
+            final String[] parts = payload.split("\\|", -1);
+            if (parts.length != 5) {
+                throw new IllegalArgumentException("not an intent payload");
+            }
+            return requireFingerprint(parts[3]);
         }
     }
 
-    /** {@code D|<status>|<body>} */
-    private static final class Done {
-        static final String PREFIX = "D|";
+    private static String requireFingerprint(final String value) {
+        if (value.length() != 64) {
+            throw new IllegalArgumentException("not a request fingerprint");
+        }
+        return value;
+    }
 
-        static String encode(final HttpResponse response) {
-            return PREFIX + response.statusCode() + "|" + response.body();
+    /**
+     * {@code D2|<request fingerprint or "-">|<status>|<body>}; the previous format {@code D|<status>|<body>} is
+     * still read. "-" marks a response recorded for an intent of the previous format.
+     */
+    private static final class Done {
+        static final String PREFIX = "D2|";
+        static final String LEGACY_PREFIX = "D|";
+        private static final String NO_FINGERPRINT = "-";
+
+        static String encode(final HttpResponse response, final String fingerprint) {
+            return PREFIX + (fingerprint == null ? NO_FINGERPRINT : fingerprint) + "|" + response.statusCode() + "|"
+                    + response.body();
         }
 
         static HttpResponse decode(final String payload) {
-            final String[] parts = payload.split("\\|", 3);
+            final boolean current = payload.startsWith(PREFIX);
+            final String[] parts = payload.split("\\|", current ? 4 : 3);
             try {
-                return new HttpResponse(Integer.parseInt(parts[1]), parts[2]);
+                final int at = current ? 2 : 1;
+                return new HttpResponse(Integer.parseInt(parts[at]), parts[at + 1]);
             } catch (final RuntimeException e) {
-                return new HttpResponse(409, "IDEMPOTENCY_KEY_UNREADABLE: use a new Idempotency-Key");
+                return KEY_UNREADABLE;
             }
+        }
+
+        /** {@code null} if the response was recorded without one. */
+        static String fingerprint(final String payload) {
+            final String[] parts = payload.split("\\|", 4);
+            if (parts.length != 4) {
+                throw new IllegalArgumentException("not a response payload");
+            }
+            return NO_FINGERPRINT.equals(parts[1]) ? null : requireFingerprint(parts[1]);
         }
     }
 }
