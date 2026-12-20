@@ -132,9 +132,16 @@ class DistributedExchangeLiveTest {
             threads.add(Thread.ofPlatform().name("market-data").start(marketData));
 
             final JwtVerifier jwt = new JwtVerifier(JWT_SECRET);
+            // Every NEW_ORDER exactly as it went onto the log, so a second copy can be put there later.
+            final List<OrderCommandMessage> loggedNewOrders = java.util.Collections.synchronizedList(new ArrayList<>());
             final ApiGatewayPipeline gateway = new ApiGatewayPipeline(jwt,
                     new RedisRateLimiter(perimeter, 1_000_000, 1_000L), perimeter, new RedisOrderIdAllocator(perimeter),
-                    new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), orderLog, Duration.ofMinutes(5));
+                    new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), cmd -> {
+                        orderLog.accept(cmd);
+                        if ("NEW_ORDER".equals(cmd.commandType())) {
+                            loggedNewOrders.add(cmd);
+                        }
+                    }, Duration.ofMinutes(5));
             final PendingIntentRecovery intentRecovery = new PendingIntentRecovery(gateway, perimeter,
                     Duration.ofSeconds(30), 100, Duration.ofSeconds(1));
             intentRecovery.start();
@@ -184,6 +191,28 @@ class DistributedExchangeLiveTest {
                     accepted.add(new long[]{orderId, acct});
                 }
             }
+
+            // 1b. Put a second copy of every 5th order command on the log, byte for byte, as a gateway does when
+            // it re-publishes after a lost acknowledgement. By now some originals have filled, some were cancelled
+            // and some still rest. None may execute again: no new trade, and every balance check below still holds.
+            final long endBeforeReplay = logEnd(topics);
+            waitFor("engine to drain before the replay", () -> engine.lastProcessedOffset() >= endBeforeReplay - 1);
+            waitFor("consumers to go idle before the replay", () -> quiet(settlement, riskSync));
+            final long tradesBeforeReplay = countTrades(ds, acctBase, ACCOUNTS);
+            int replayed = 0;
+            final List<OrderCommandMessage> firstCopies = new ArrayList<>(loggedNewOrders);
+            for (int i = 0; i < firstCopies.size(); i += 5) {
+                orderLog.accept(firstCopies.get(i));
+                replayed++;
+            }
+            assertTrue(replayed > 100, "the replay must cover a meaningful number of orders, was " + replayed);
+            final long endAfterReplay = logEnd(topics);
+            waitFor("engine to drain the replayed copies", () -> engine.lastProcessedOffset() >= endAfterReplay - 1);
+            waitFor("consumers to go idle after the replay", () -> quiet(settlement, riskSync));
+            assertNull(settlement.failure(), () -> "settlement failed on a replayed command: " + settlement.failure());
+            assertEquals(tradesBeforeReplay, countTrades(ds, acctBase, ACCOUNTS),
+                    "a re-published order command must never execute a second time");
+            System.out.printf("[LIVE e2e] re-published %,d order commands: 0 new trades%n", replayed);
 
             // 2. Cancel everything still resting, so every hold must end released.
             int cancelIdx = 0;
@@ -301,7 +330,7 @@ class DistributedExchangeLiveTest {
         try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP))) {
             final List<NewTopic> list = new ArrayList<>();
             for (final String name : List.of(t.ordersInbound(), t.tradesExecuted(), t.ordersEvents(), t.orderbookDiffs(),
-                    t.ordersDlq(), t.settlementEvents())) {
+                    t.ordersDlq(), t.settlementEvents(), t.fundsCommands())) {
                 list.add(new NewTopic(name, 3, (short) 1));
             }
             admin.createTopics(list).all().get(30, TimeUnit.SECONDS);
