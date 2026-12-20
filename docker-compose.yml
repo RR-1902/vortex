@@ -18,12 +18,14 @@ x-vortex-env: &vortex-env
   VORTEX_SYMBOLS: ${VORTEX_SYMBOLS:-BTC-USD:1:BTC:USD:100:1}
   VORTEX_TOPIC_SUFFIX: ${VORTEX_TOPIC_SUFFIX:-}
 
+# Every port in this file is published on loopback only. Redis and Kafka have no authentication: anyone who can
+# reach them can create balances or deposits, so they must never be reachable from another host.
 services:
   kafka:
     image: apache/kafka:4.4.0
     container_name: vortex-kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -57,7 +59,7 @@ services:
     image: postgres:18.7-alpine
     container_name: vortex-postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: vortex
       POSTGRES_USER: ${VORTEX_DB_USER:-vortex}
@@ -75,8 +77,11 @@ services:
     image: redis:7.4.8-alpine
     container_name: vortex-redis
     ports:
-      - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+      - "127.0.0.1:6379:6379"
+    # The risk store holds fund holds and balances that Kafka offsets are committed against, so a write must be
+    # on disk before it is acknowledged: with the default (fsync once a second) a host crash loses up to a second
+    # of holds and credits that will never be replayed. Costs throughput; see ADR 0017.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -89,7 +94,7 @@ services:
     image: prom/prometheus:latest
     container_name: vortex-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
 
@@ -97,7 +102,7 @@ services:
     image: grafana/grafana:latest
     container_name: vortex-grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${VORTEX_GRAFANA_PASSWORD:?Set VORTEX_GRAFANA_PASSWORD in your environment or .env}
     volumes:
