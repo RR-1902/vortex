@@ -9,7 +9,25 @@ import type { OrderStatus, OrderType, Side, StpMode, TimeInForce } from '../sim/
 export interface SymbolInfo {
   symbolId: number; symbol: string; baseAsset: string; quoteAsset: string; priceScale: number; qtyScale: number;
 }
-export interface BalanceRow { asset: string; available: number; locked: number }
+/**
+ * JSON.parse that does not round large integers: any integer of 16 or more digits is delivered as a string.
+ * If quoting them would break the document (such a digit run inside a string value), it falls back to the
+ * plain parse rather than fail.
+ */
+export function parseJson(text: string): unknown {
+  const quoted = text.replace(/([:\[,]\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+  if (quoted !== text) {
+    try { return JSON.parse(quoted); } catch { /* fall through to the plain parse */ }
+  }
+  return JSON.parse(text);
+}
+
+/**
+ * Amounts are integers in the asset's smallest unit and can exceed 2^53, which a JSON number cannot hold
+ * exactly. {@link parseJson} delivers integers of 16 or more digits as strings; format them with
+ * `src/live/amounts.ts`, never with arithmetic on a `number`.
+ */
+export interface BalanceRow { asset: string; available: number | string; locked: number | string }
 export interface DemoSession { accountId: number; token: string; expiresAt: number; balances: BalanceRow[] }
 export interface PlaceOrderBody {
   symbol: string; side: Side; orderType: OrderType; timeInForce: TimeInForce; stpMode: StpMode;
@@ -53,7 +71,7 @@ async function call<T>(path: string, init: RequestInit = {}, token?: string): Pr
   }
   const text = await res.text();
   let body: unknown = null;
-  try { body = text ? JSON.parse(text) : null; } catch { /* not JSON: e.g. an HTML page from a static host */ }
+  try { body = text ? parseJson(text) : null; } catch { /* not JSON: e.g. an HTML page from a static host */ }
   if (!res.ok) {
     const b = (body ?? {}) as { error?: string; message?: string };
     throw new ApiError(res.status, b.error ?? `HTTP_${res.status}`, b.message ?? res.statusText ?? 'request failed');
@@ -162,7 +180,7 @@ export class MarketDataFeed {
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;
       try {
-        const f = JSON.parse(ev.data) as Frame;
+        const f = parseJson(String(ev.data)) as Frame;
         if (f && (f.type === 'diff' || f.type === 'trade')) this.handlers.onFrame(f);
       } catch { /* ignore a frame that is not JSON */ }
     };
