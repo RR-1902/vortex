@@ -220,7 +220,8 @@ services:
     healthcheck:
       <<: *ops-health
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
-    mem_limit: 512m
+    # Measured at 506 MiB of a 512 MiB limit under load (HTTP + gRPC + Kafka + Redis clients in one JVM).
+    mem_limit: 768m
 
   market-data:
     <<: *vortex-app
