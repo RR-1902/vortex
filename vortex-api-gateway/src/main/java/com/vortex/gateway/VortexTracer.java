@@ -25,17 +25,17 @@ public final class VortexTracer {
 
     public ApiGatewayPipeline.HttpResponse traceSubmitOrder(
             final String transport,
-            final long orderId,
             final String symbol,
             final Supplier<ApiGatewayPipeline.HttpResponse> action) {
         final Span span = tracer.spanBuilder("vortex." + transport + ".submit_order")
                 .setSpanKind(SpanKind.SERVER)
-                .setAttribute(ATTR_ORDER_ID, orderId)
                 .setAttribute(ATTR_SYMBOL, symbol != null ? symbol : "unknown")
                 .startSpan();
         try (Scope ignored = span.makeCurrent()) {
             final ApiGatewayPipeline.HttpResponse resp = action.get();
             span.setAttribute(ATTR_STATUS_CODE, (long) resp.statusCode());
+            // The order id exists only once the gateway has assigned it, so it is read from the response.
+            resp.acceptedOrderId().ifPresent(id -> span.setAttribute(ATTR_ORDER_ID, id));
             return resp;
         } catch (final RuntimeException e) {
             span.recordException(e);

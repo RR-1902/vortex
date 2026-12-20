@@ -4,10 +4,12 @@ import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TopicNames;
 import com.vortex.gateway.ApiGatewayPipeline;
-import com.vortex.gateway.InMemoryIdempotencyStore;
 import com.vortex.gateway.JwtVerifier;
 import com.vortex.gateway.KafkaOrderPublisher;
-import com.vortex.gateway.SlidingWindowRateLimiter;
+import com.vortex.gateway.PendingIntentRecovery;
+import com.vortex.gateway.RedisOrderIdAllocator;
+import com.vortex.gateway.RedisPerimeterClient;
+import com.vortex.gateway.RedisRateLimiter;
 import com.vortex.marketdata.L2OrderBookView;
 import com.vortex.marketdata.MarketDataKafkaConsumer;
 import com.vortex.matching.eventsource.KafkaEventPublisher;
@@ -52,7 +54,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The whole distributed exchange against real Kafka, PostgreSQL and Redis, every component talking only
- * through Kafka: gateway (JWT, idempotency, Redis Lua risk holds) -> orders.inbound -> matching engine ->
+ * through Kafka: gateway (JWT, Redis rate limit, Redis idempotency with write-ahead intents, Redis order id
+ * sequence, Redis Lua risk holds, intent recovery sweeper) -> orders.inbound -> matching engine ->
  * settlement.events -> PostgreSQL ledger and Redis risk sync; orderbook.diffs -> market-data L2 view.
  *
  * <p>After a random order flow and then a cancel of every order, it checks the properties that matter:
@@ -61,7 +64,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Skipped unless {@code VORTEX_LIVE=1}.
  */
 class DistributedExchangeLiveTest {
-    private static final String BOOTSTRAP = "localhost:9092";
+    private static final String BOOTSTRAP = System.getenv().getOrDefault("VORTEX_KAFKA_BOOTSTRAP", "localhost:9092");
+    private static final String REDIS_URL = System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379");
     /** A fresh symbol id per run, so this run's trade ids ((symbolId << 40) | n) never meet an earlier run's. */
     private static SymbolConfig BTC_USD;
     private static final byte[] JWT_SECRET = "vortex-distributed-live-test-secret-32b!".getBytes(StandardCharsets.UTF_8);
@@ -80,13 +84,16 @@ class DistributedExchangeLiveTest {
         final TopicNames topics = TopicNames.withSuffix(suffix);
         createTopics(topics);
         final long acctBase = run % 100_000L * 1_000L + 900_000_000L;
-        final long orderBase = run % 100_000L * 100_000L;
 
         try (HikariDataSource ds = PostgresDataSources.pooled(
                 System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
                 System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 8);
-             RedisBalanceHoldStore redis = new RedisBalanceHoldStore(
-                     System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379"));
+             RedisBalanceHoldStore redis = new RedisBalanceHoldStore(REDIS_URL);
+             // The order id sequence is the deployment-wide default key on purpose: holds and their tombstones
+             // are keyed by order id in this same Redis, so every run must draw from the one sequence. The
+             // pending-intent index is per run, so this run's sweeper only sees this run's requests.
+             RedisPerimeterClient perimeter = new RedisPerimeterClient(REDIS_URL, "idem:pending:" + suffix,
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY);
              KafkaEventPublisher enginePublisher = new KafkaEventPublisher(BOOTSTRAP, topics);
              KafkaOrderPublisher orderLog = new KafkaOrderPublisher(BOOTSTRAP, topics, Duration.ofSeconds(10))) {
             applySchema(ds);
@@ -126,8 +133,11 @@ class DistributedExchangeLiveTest {
 
             final JwtVerifier jwt = new JwtVerifier(JWT_SECRET);
             final ApiGatewayPipeline gateway = new ApiGatewayPipeline(jwt,
-                    new SlidingWindowRateLimiter(1_000_000, 1_000L), new InMemoryIdempotencyStore(),
+                    new RedisRateLimiter(perimeter, 1_000_000, 1_000L), perimeter, new RedisOrderIdAllocator(perimeter),
                     new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), orderLog, Duration.ofMinutes(5));
+            final PendingIntentRecovery intentRecovery = new PendingIntentRecovery(gateway, perimeter,
+                    Duration.ofSeconds(30), 100, Duration.ofSeconds(1));
+            intentRecovery.start();
             final Map<Long, String> tokens = new HashMap<>();
             for (int i = 0; i < ACCOUNTS; i++) {
                 tokens.put(acctBase + i, "Bearer " + jwt.issueToken(acctBase + i, Instant.now().plusSeconds(3_600)));
@@ -140,7 +150,6 @@ class DistributedExchangeLiveTest {
             int submitted = 0;
             for (int i = 0; i < ORDERS; i++) {
                 final long acct = acctBase + rnd.nextInt(ACCOUNTS);
-                final long orderId = orderBase + i + 1;
                 final int kind = rnd.nextInt(100);
                 final OrderCommandMessage msg;
                 if (kind < 15 && !accepted.isEmpty()) {
@@ -157,9 +166,9 @@ class DistributedExchangeLiveTest {
                 final long price = 10_000L + (buy ? -1 : 1) * rnd.nextInt(30) - (buy ? 0 : 10);
                 if (kind < 20 && buy) {
                     final long cap = 10_050L * qty * (50 + rnd.nextInt(60)) / 100; // sometimes binds
-                    msg = newOrder(orderId, acct, "BUY", "MARKET", "IOC", cap, qty, "n" + i);
+                    msg = newOrder(acct, "BUY", "MARKET", "IOC", cap, qty, "n" + i);
                 } else {
-                    msg = newOrder(orderId, acct, buy ? "BUY" : "SELL", "LIMIT", kind < 30 ? "IOC" : "GTC",
+                    msg = newOrder(acct, buy ? "BUY" : "SELL", "LIMIT", kind < 30 ? "IOC" : "GTC",
                             price, qty, "n" + i);
                 }
                 final long t0 = System.nanoTime();
@@ -168,6 +177,10 @@ class DistributedExchangeLiveTest {
                 submitNanos[submitted++] = System.nanoTime() - t0;
                 assertTrue(resp.statusCode() == 202 || resp.statusCode() == 422, resp.statusCode() + " " + resp.body());
                 if (resp.statusCode() == 202) {
+                    // The gateway assigned the order id; cancels below refer to it.
+                    final long orderId = resp.acceptedOrderId().orElseThrow();
+                    assertTrue(accepted.isEmpty() || orderId > accepted.get(accepted.size() - 1)[0],
+                            "order ids must increase");
                     accepted.add(new long[]{orderId, acct});
                 }
             }
@@ -186,6 +199,9 @@ class DistributedExchangeLiveTest {
             waitFor("engine to drain orders.inbound", () -> engine.lastProcessedOffset() >= inboundEnd - 1);
             waitFor("settlement and risk sync to go idle", () -> quiet(settlement, riskSync));
 
+            intentRecovery.stop();
+            assertEquals(0L, perimeter.pendingCount(), "every request was finished: no intent may stay pending");
+            assertEquals(0L, intentRecovery.resumedCount(), "nothing failed, so the sweeper had nothing to resume");
             engine.stop();
             settlement.stop();
             riskSync.stop();
@@ -269,10 +285,11 @@ class DistributedExchangeLiveTest {
         }
     }
 
-    private static OrderCommandMessage newOrder(final long id, final long acct, final String side, final String type,
+    /** No order id: the gateway assigns it and returns it in the accepted response. */
+    private static OrderCommandMessage newOrder(final long acct, final String side, final String type,
                                                 final String tif, final long price, final long qty, final String evt) {
-        return new OrderCommandMessage(evt, "NEW_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(), id, acct, side, type,
-                tif, "CANCEL_RESTING", price, qty, System.nanoTime(), id);
+        return new OrderCommandMessage(evt, "NEW_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(), 0L, acct, side, type,
+                tif, "CANCEL_RESTING", price, qty, System.nanoTime(), 0L);
     }
 
     private static OrderCommandMessage cancel(final long orderId, final long acct, final String evt) {
