@@ -32,8 +32,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -69,7 +69,25 @@ class LogTruncationLiveTest {
         final CountingPublisher publisher = new CountingPublisher();
         try (KafkaMatchingConsumerLoop loop = new KafkaMatchingConsumerLoop(BOOTSTRAP, "vortex-matching-" + topic,
                 topic, 0, SYMBOL_ID, SYMBOL, new FileSnapshotStore(noSnapshot), publisher, 1_000, 1 << 12, 1 << 10)) {
-            final LogTruncatedException e = assertThrows(LogTruncatedException.class, loop::run);
+            // run() on its own thread: if the guard is missing the loop does not throw, it starts consuming
+            // from the earliest remaining record and never returns. That must be a failure, not a hang.
+            final AtomicReference<Throwable> thrown = new AtomicReference<>();
+            final Thread run = Thread.ofPlatform().start(() -> {
+                try {
+                    loop.run();
+                } catch (final Throwable t) {
+                    thrown.set(t);
+                }
+            });
+            run.join(60_000);
+            final boolean stillRunning = run.isAlive();
+            if (stillRunning) {
+                loop.stop();
+                run.join(30_000);
+            }
+            assertFalse(stillRunning, "engine started on a truncated log and replayed up to offset "
+                    + loop.lastProcessedOffset() + " as if nothing were missing");
+            final LogTruncatedException e = assertInstanceOf(LogTruncatedException.class, thrown.get());
             assertTrue(e.getMessage().contains("offsets 0.." + (DELETED - 1)), e.getMessage());
             assertEquals(-1L, loop.lastProcessedOffset());
         }
