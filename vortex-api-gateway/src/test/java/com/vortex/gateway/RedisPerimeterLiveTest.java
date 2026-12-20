@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * standing in for two gateway processes. Skipped unless {@code VORTEX_LIVE=1}.
  *
  * <p>Each run uses its own pending index and key prefix, so it neither sees nor disturbs other runs or a gateway
- * using the same Redis. The allocator test counts on a private order sequence; the end-to-end test must not use
+ * using the same Redis. The allocator tests use private order sequences; the end-to-end test must not use
  * one, because holds and their tombstones are keyed by order id for the whole Redis: an id from a private
  * sequence would repeat an id some earlier run already used (and the hold store would, rightly, refuse it).
  */
@@ -133,24 +133,30 @@ class RedisPerimeterLiveTest {
         }
     }
 
+    /** Two allocators on one key (two gateways), 16 threads: no id twice, and every caller sees ids increase. */
     @Test
-    void orderIdsAreUniqueAndIncreasingAcrossGatewayInstances() throws Exception {
+    void orderIdsAreUniqueAndIncreasingAcrossGatewayInstancesUnderConcurrency() throws Exception {
         final OrderIdAllocator a = new RedisOrderIdAllocator(gatewayA);
         final OrderIdAllocator b = new RedisOrderIdAllocator(gatewayB);
+        final long before = System.currentTimeMillis();
         final long first = a.next();
-        assertTrue(first > 0);
-        assertEquals(first + 1, b.next());
-        assertEquals(first + 2, a.next());
+        assertTrue(first >= (before - 5_000L) * RedisOrderIdAllocator.IDS_PER_MILLISECOND,
+                "a fresh sequence starts on the clock floor, not at 1: " + first);
+        final long second = b.next();
+        final long third = a.next();
+        assertTrue(second > first && third > second, "alternating gateways still get increasing ids");
 
-        final int threads = 8, perThread = 500;
+        final int threads = 16, perThread = 500;
         final Set<Long> seen = Collections.synchronizedSet(new HashSet<>());
         final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        final CountDownLatch go = new CountDownLatch(1);
         try {
             final List<Future<Boolean>> results = new ArrayList<>();
             for (int t = 0; t < threads; t++) {
                 final OrderIdAllocator alloc = t % 2 == 0 ? a : b;
                 results.add(pool.submit(() -> {
-                    long prev = 0;
+                    go.await();
+                    long prev = third;
                     boolean increasing = true;
                     for (int i = 0; i < perThread; i++) {
                         final long id = alloc.next();
@@ -161,14 +167,60 @@ class RedisPerimeterLiveTest {
                     return increasing;
                 }));
             }
+            go.countDown();
             for (final Future<Boolean> f : results) {
-                assertTrue(f.get(30, TimeUnit.SECONDS), "each caller sees strictly increasing ids");
+                assertTrue(f.get(60, TimeUnit.SECONDS), "each caller sees strictly increasing ids");
             }
         } finally {
             pool.shutdownNow();
         }
         assertEquals(threads * perThread, seen.size(), "no id was handed out twice");
-        assertEquals(first + 2 + threads * perThread, Collections.max(seen), "and none was skipped");
+    }
+
+    /**
+     * The sequence key is lost (Redis restored from an older backup, an AOF tail lost in a power cut, an
+     * operator's DEL) or rolled back to an older value. With a plain INCR the ids start again at 1 and every id
+     * ever issued is issued a second time. The time-based floor restarts the sequence above all of them.
+     */
+    @Test
+    void losingOrRollingBackTheSequenceNeverReissuesAnId() throws Exception {
+        final String key = RUN + ":order-seq-loss";
+        try (RedisPerimeterClient gateway = new RedisPerimeterClient(REDIS_URL, RUN + ":pending", key)) {
+            final OrderIdAllocator ids = new RedisOrderIdAllocator(gateway);
+            final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+            try (var connection = client.connect()) {
+                final var redis = connection.sync();
+                final long started = System.currentTimeMillis();
+                final int issued = 400;
+                final long first = ids.next();
+                long last = first;
+                for (int i = 1; i < issued; i++) {
+                    final long id = ids.next();
+                    assertTrue(id > last);
+                    last = id;
+                }
+                // The guarantee holds for a long-run rate below RedisOrderIdAllocator.IDS_PER_MILLISECOND; make
+                // sure this loop, however fast the machine, stayed inside it before taking the key away.
+                final long minElapsed = issued / 8 + 2;
+                while (System.currentTimeMillis() - started < minElapsed) {
+                    Thread.sleep(1L);
+                }
+
+                redis.del(key); // lost
+                final long afterLoss = ids.next();
+                assertTrue(afterLoss > last, "after losing the key: " + afterLoss + " must be above " + last);
+
+                redis.set(key, String.valueOf(first)); // rolled back to the first id ever issued
+                final long afterRollback = ids.next();
+                assertTrue(afterRollback > afterLoss, "after a rollback: " + afterRollback + " vs " + afterLoss);
+
+                redis.set(key, "0"); // reset
+                assertTrue(ids.next() > afterRollback);
+                redis.del(key);
+            } finally {
+                client.shutdown();
+            }
+        }
     }
 
     @Test

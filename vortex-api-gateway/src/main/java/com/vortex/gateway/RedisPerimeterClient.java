@@ -17,7 +17,8 @@ import java.util.UUID;
 /**
  * Lettuce adapter for everything the gateway perimeter keeps in Redis so that any number of gateway
  * instances behave as one: idempotency keys with their write-ahead intents ({@code redis/idempotency*.lua}),
- * the sliding-window rate limit ({@code redis/rate_limit.lua}) and the order id sequence ({@code INCR}).
+ * the sliding-window rate limit ({@code redis/rate_limit.lua}) and the order id sequence
+ * ({@code redis/order_id.lua}).
  */
 public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseable {
     public static final String DEFAULT_PENDING_INDEX_KEY = "idem:pending";
@@ -27,7 +28,8 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
         CLAIM("/redis/idempotency.lua"),
         COMPLETE("/redis/idempotency_complete.lua"),
         STALE("/redis/idempotency_stale.lua"),
-        RATE_LIMIT("/redis/rate_limit.lua");
+        RATE_LIMIT("/redis/rate_limit.lua"),
+        ORDER_ID("/redis/order_id.lua");
 
         private final String source;
 
@@ -50,7 +52,9 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
     /**
      * @param pendingIndexKey  sorted set that indexes unfinished intents; every gateway and recovery worker of
      *                         one deployment must use the same key
-     * @param orderSequenceKey counter behind {@link #nextOrderId()}; one per deployment, never reset
+     * @param orderSequenceKey counter behind {@link #nextOrderId()}; one per deployment. Losing it is survived
+     *                         (see {@link RedisOrderIdAllocator}), pointing two deployments that share a hold
+     *                         store at different keys is not
      */
     public RedisPerimeterClient(final String redisUri, final String pendingIndexKey, final String orderSequenceKey) {
         this.pendingIndexKey = pendingIndexKey;
@@ -100,9 +104,15 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
         return commands.zcard(pendingIndexKey);
     }
 
-    /** Next exchange order id: {@code INCR} on the sequence key, so it is unique across gateway instances. */
+    /**
+     * Next exchange order id: {@code max(current + 1, Redis time in ms * idsPerMillisecond)}, computed and
+     * stored atomically in {@code order_id.lua}, so it is unique and increasing across gateway instances and
+     * restarts above every earlier id if the key is lost. See {@link RedisOrderIdAllocator} for the bound.
+     */
     public long nextOrderId() {
-        return commands.incr(orderSequenceKey);
+        final String id = eval(Script.ORDER_ID, ScriptOutputType.VALUE, new String[]{orderSequenceKey},
+                new String[]{String.valueOf(RedisOrderIdAllocator.IDS_PER_MILLISECOND)});
+        return Long.parseLong(id);
     }
 
     public SlidingWindowRateLimiter.Decision allowRequest(
