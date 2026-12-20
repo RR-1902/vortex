@@ -2,7 +2,6 @@ package com.vortex.settlement;
 
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
-import com.vortex.settlement.DoubleEntryLedgerService.InsufficientFundsException;
 import com.vortex.settlement.DoubleEntryLedgerService.SettlementResult;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.AfterAll;
@@ -60,13 +59,16 @@ class PostgresSettlementLiveTest {
         assertTrue(repo.deposit("dep-" + buyer, buyer, "USD", 1_000L));
         assertFalse(repo.deposit("dep-" + buyer, buyer, "USD", 1_000L), "redelivered deposit must be a no-op");
         repo.deposit("dep-" + seller, seller, "BTC", 10L);
-        repo.lockFunds("lock-b-" + RUN, buyer, "USD", 1_000L);  // BUY 10 @ 100
-        repo.lockFunds("lock-s-" + RUN, seller, "BTC", 10L);    // SELL 10 @ 99
-
         final TradeExecutedMessage trade = trade(RUN + 1, buyer, seller, 99L, 10L);
+        assertTrue(repo.placeHold("hold-b-" + RUN, trade.buyOrderId(), buyer, "USD", 1_000L)); // BUY 10 @ 100
+        assertTrue(repo.placeHold("hold-s-" + RUN, trade.sellOrderId(), seller, "BTC", 10L));  // SELL 10 @ 99
+
         assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
         assertEquals(SettlementResult.DUPLICATE_IGNORED, repo.settleTrade(trade, BTC_USD), "Kafka redelivery");
-        repo.releaseFunds("release-b-" + RUN, buyer, "USD", 10L); // price improvement: 1000 - 990
+        // price improvement: 1000 held, 990 spent
+        assertEquals(10L, repo.releaseRemaining("release-b-" + RUN, trade.buyOrderId()));
+        assertEquals(0L, repo.releaseRemaining("release-b-" + RUN, trade.buyOrderId()), "redelivered release");
+        assertEquals(0L, repo.releaseRemaining("release-s-" + RUN, trade.sellOrderId()), "fully spent");
 
         assertBalance(buyer, "USD", 10, 0);
         assertBalance(buyer, "BTC", 10, 0);
@@ -99,9 +101,9 @@ class PostgresSettlementLiveTest {
             for (int t = 0; t < threads; t++) {
                 final long buyer = base + t * 2L, seller = buyer + 1;
                 repo.deposit("p-u-" + buyer, buyer, "USD", 1_000_000_000L);
-                repo.lockFunds("p-lu-" + buyer, buyer, "USD", 1_000_000_000L);
+                repo.placeHold("p-hu-" + buyer, standingBuyOrder(buyer), buyer, "USD", 1_000_000_000L);
                 repo.deposit("p-b-" + seller, seller, "BTC", 1_000_000L);
-                repo.lockFunds("p-lb-" + seller, seller, "BTC", 1_000_000L);
+                repo.placeHold("p-hb-" + seller, standingSellOrder(seller), seller, "BTC", 1_000_000L);
             }
             final ExecutorService pool = Executors.newFixedThreadPool(threads);
             final double secs;
@@ -114,7 +116,7 @@ class PostgresSettlementLiveTest {
                     done.add(pool.submit(() -> {
                         for (int i = 0; i < perThread; i++) {
                             assertEquals(SettlementResult.SETTLED,
-                                    repo.settleTrade(trade(idBase + i, buyer, seller, 100L, 1L), BTC_USD));
+                                    repo.settleTrade(tradeOfStandingOrders(idBase + i, buyer, seller), BTC_USD));
                         }
                         return null;
                     }));
@@ -165,32 +167,6 @@ class PostgresSettlementLiveTest {
         assertBalance(acct, "BTC", 10, 0);
     }
 
-    /** The explicit check must fire before the CHECK constraint does, and leave the event unapplied for a retry. */
-    @Test
-    void tradeWithoutEnoughLockedFundsChangesNothingAndCanBeRetried() throws SQLException {
-        final long buyer = RUN + 11, seller = RUN + 12;
-        final TradeExecutedMessage trade = trade(RUN + 11, buyer, seller, 100L, 5L);
-        repo.deposit("short-dep-u-" + buyer, buyer, "USD", 1_000L);
-        repo.deposit("short-dep-b-" + seller, seller, "BTC", 5L);
-        repo.placeHold("short-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 400L); // 100 short of 500
-        repo.placeHold("short-hold-s-" + seller, trade.sellOrderId(), seller, "BTC", 5L);
-
-        assertThrows(InsufficientFundsException.class, () -> repo.settleTrade(trade, BTC_USD));
-        assertBalance(buyer, "USD", 600, 400);
-        assertBalance(seller, "BTC", 0, 5);
-        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
-        assertEquals(400L, remainingHold(trade.buyOrderId()));
-
-        // the event was not marked processed, so once the funds are there the same event settles
-        repo.lockFunds("short-lock-b-" + buyer, buyer, "USD", 100L);
-        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
-        assertBalance(buyer, "USD", 500, 0);
-        assertBalance(buyer, "BTC", 5, 0);
-        assertBalance(seller, "USD", 500, 0);
-        assertBalance(seller, "BTC", 0, 0);
-        assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
-    }
-
     /** A second event claiming an already-settled trade id is an upstream bug: it must fail, not settle twice. */
     @Test
     void differentEventReusingASettledTradeIdFailsAndChangesNothing() throws SQLException {
@@ -198,8 +174,8 @@ class PostgresSettlementLiveTest {
         final TradeExecutedMessage trade = trade(RUN + 21, buyer, seller, 100L, 1L);
         repo.deposit("reuse-dep-u-" + buyer, buyer, "USD", 200L);
         repo.deposit("reuse-dep-b-" + seller, seller, "BTC", 2L);
-        repo.lockFunds("reuse-lock-u-" + buyer, buyer, "USD", 200L);
-        repo.lockFunds("reuse-lock-b-" + seller, seller, "BTC", 2L);
+        repo.placeHold("reuse-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 200L);
+        repo.placeHold("reuse-hold-b-" + seller, trade.sellOrderId(), seller, "BTC", 2L);
         assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
 
         final TradeExecutedMessage sameTradeIdNewEvent = new TradeExecutedMessage("live-trade-reuse-" + trade.tradeId(),
@@ -212,6 +188,160 @@ class PostgresSettlementLiveTest {
         assertEquals(4L, tradeLedgerRows(trade.tradeId()));
         assertEquals(0L, queryLong("SELECT COUNT(*) FROM processed_events WHERE event_id = '"
                 + sameTradeIdNewEvent.eventId() + "'"), "the failed event must not be marked processed");
+    }
+
+    /**
+     * The account-level check alone is not enough: the buyer has 1,000 locked, all of it for a different order.
+     * Settling a trade for an order that never placed a hold would be paid out of that other order's funds.
+     */
+    @Test
+    void aTradeForAnOrderWithoutAHoldIsRefusedInsteadOfSpendingAnotherOrdersFunds() throws SQLException {
+        final long buyer = RUN + 51, seller = RUN + 52;
+        final TradeExecutedMessage trade = trade(RUN + 51, buyer, seller, 100L, 5L);
+        final long otherOrder = (RUN + 53) * 2;
+        repo.deposit("nohold-dep-u-" + buyer, buyer, "USD", 1_000L);
+        repo.deposit("nohold-dep-b-" + seller, seller, "BTC", 5L);
+        repo.placeHold("nohold-other-" + buyer, otherOrder, buyer, "USD", 1_000L);
+        repo.placeHold("nohold-s-" + seller, trade.sellOrderId(), seller, "BTC", 5L);
+
+        final OrderHoldException e = assertThrows(OrderHoldException.class, () -> repo.settleTrade(trade, BTC_USD));
+        assertTrue(e.getMessage().contains("has no hold"), e.getMessage());
+        assertBalance(buyer, "USD", 0, 1_000);
+        assertBalance(seller, "BTC", 0, 5);
+        assertEquals(1_000L, remainingHold(otherOrder), "the other order's hold is untouched");
+        assertEquals(5L, remainingHold(trade.sellOrderId()));
+        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
+        assertEquals(0L, queryLong("SELECT COUNT(*) FROM processed_events WHERE event_id = '" + trade.eventId() + "'"));
+
+        // The event was not marked processed. Once the order's own hold exists, the same event settles, out of
+        // that hold and nothing else.
+        repo.deposit("nohold-dep-u2-" + buyer, buyer, "USD", 600L);
+        assertTrue(repo.placeHold("nohold-own-" + buyer, trade.buyOrderId(), buyer, "USD", 600L));
+        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
+        assertBalance(buyer, "USD", 0, 1_100);
+        assertBalance(buyer, "BTC", 5, 0);
+        assertBalance(seller, "USD", 500, 0);
+        assertEquals(100L, remainingHold(trade.buyOrderId()));
+        assertEquals(1_000L, remainingHold(otherOrder));
+        assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
+    }
+
+    /** The hold must be the paying account's, in the asset the trade spends. */
+    @Test
+    void aTradeWhoseOrdersHoldBelongsToSomeoneElseOrAnotherAssetIsRefused() throws SQLException {
+        final long buyer = RUN + 58, seller = RUN + 59, stranger = RUN + 60;
+        final TradeExecutedMessage trade = trade(RUN + 58, buyer, seller, 100L, 5L);
+        repo.deposit("wrong-dep-u-" + buyer, buyer, "USD", 500L);
+        repo.deposit("wrong-dep-u-" + stranger, stranger, "USD", 500L);
+        repo.deposit("wrong-dep-u-" + seller, seller, "USD", 5L);
+        repo.deposit("wrong-dep-b-" + seller, seller, "BTC", 5L);
+        repo.placeHold("wrong-b-" + buyer, trade.buyOrderId(), stranger, "USD", 500L); // the buy order's hold: a stranger's
+        repo.placeHold("wrong-s-" + seller, trade.sellOrderId(), seller, "USD", 5L);    // the sell order's hold: wrong asset
+
+        final OrderHoldException e = assertThrows(OrderHoldException.class, () -> repo.settleTrade(trade, BTC_USD));
+        assertTrue(e.getMessage().contains("buy order"), e.getMessage());
+        assertBalance(stranger, "USD", 0, 500);
+        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
+
+        final TradeExecutedMessage sameOrderTwice = new TradeExecutedMessage("live-trade-twice-" + trade.tradeId(),
+                trade.tradeId() + 1, 1, trade.buyOrderId(), trade.buyOrderId(), buyer, seller, trade.buyOrderId(),
+                trade.buyOrderId(), 100L, 5L, "BUY", System.nanoTime(), 1L);
+        assertThrows(OrderHoldException.class, () -> repo.settleTrade(sameOrderTwice, BTC_USD));
+    }
+
+    /** A second ORDER_HOLD for an order that has one would lock funds no hold row accounts for. */
+    @Test
+    void aSecondHoldEventForTheSameOrderIsRefusedAndLocksNothing() throws SQLException {
+        final long acct = RUN + 63, order = (RUN + 63) * 2;
+        repo.deposit("twice-dep-" + acct, acct, "USD", 1_000L);
+        assertTrue(repo.placeHold("twice-1-" + acct, order, acct, "USD", 300L));
+        assertFalse(repo.placeHold("twice-1-" + acct, order, acct, "USD", 300L), "the same event again is a no-op");
+        assertThrows(OrderHoldException.class, () -> repo.placeHold("twice-2-" + acct, order, acct, "USD", 300L));
+        assertBalance(acct, "USD", 700, 300);
+        assertEquals(300L, repo.releaseRemaining("twice-rel-" + acct, order));
+        assertBalance(acct, "USD", 1_000, 0);
+    }
+
+    /** A hold of 400 cannot pay for a trade of 500, even though the account has 1,000 locked in total. */
+    @Test
+    void aTradeLargerThanItsOrdersRemainingHoldIsRefusedInsteadOfClamped() throws SQLException {
+        final long buyer = RUN + 55, seller = RUN + 56;
+        final TradeExecutedMessage trade = trade(RUN + 55, buyer, seller, 100L, 5L);
+        final long otherOrder = (RUN + 57) * 2;
+        repo.deposit("clamp-dep-u-" + buyer, buyer, "USD", 1_000L);
+        repo.deposit("clamp-dep-b-" + seller, seller, "BTC", 5L);
+        repo.placeHold("clamp-own-" + buyer, trade.buyOrderId(), buyer, "USD", 400L);
+        repo.placeHold("clamp-other-" + buyer, otherOrder, buyer, "USD", 600L);
+        repo.placeHold("clamp-s-" + seller, trade.sellOrderId(), seller, "BTC", 5L);
+
+        final OrderHoldException e = assertThrows(OrderHoldException.class, () -> repo.settleTrade(trade, BTC_USD));
+        assertTrue(e.getMessage().contains("400 left"), e.getMessage());
+        assertBalance(buyer, "USD", 0, 1_000);
+        assertEquals(400L, remainingHold(trade.buyOrderId()));
+        assertEquals(600L, remainingHold(otherOrder));
+        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
+    }
+
+    /**
+     * What a PostgreSQL crash between a deferred commit and the flush leaves behind: the commit is gone. The
+     * test takes away the event's row by hand (and puts it back), since the shared server cannot be crashed.
+     */
+    @Test
+    void flushRefusesABatchWhoseEffectsAreNoLongerInTheDatabase() throws SQLException {
+        final PostgresSettlementRepository deferred = repo.deferringDurability();
+        final long acct = RUN + 61, order = (RUN + 61) * 2;
+        final String event = "lost-hold-" + acct;
+        repo.deposit("lost-dep-" + acct, acct, "USD", 100L);
+        assertTrue(deferred.placeHold(event, order, acct, "USD", 100L));
+        execute("DELETE FROM processed_events WHERE event_id = '" + event + "'");
+        try {
+            final SQLException e = assertThrows(SQLException.class, deferred::flush);
+            assertTrue(e.getMessage().contains("1 of the 1 events"), e.getMessage());
+            assertThrows(SQLException.class, deferred::flush, "a failed barrier stays failed");
+            assertThrows(SQLException.class,
+                    () -> deferred.releaseRemaining("lost-rel-" + acct, order), "and applies nothing more");
+            assertEquals(100L, remainingHold(order));
+        } finally {
+            execute("INSERT INTO processed_events (event_id, event_type) VALUES ('" + event + "', 'ORDER_HOLD') "
+                    + "ON CONFLICT DO NOTHING");
+        }
+    }
+
+    /**
+     * The glue between the repository and the barrier, live: with an incarnation expression that differs from
+     * one transaction to the next (the clock), the second deferred transaction and the flush both see "another
+     * server" and refuse. The real expression, the postmaster start time, cannot be made to change here.
+     */
+    @Test
+    void flushRefusesABatchThatSpansTwoServerIncarnations() throws SQLException {
+        final long acct = RUN + 65, order = (RUN + 65) * 2;
+        repo.deposit("inc-dep-" + acct, acct, "USD", 100L);
+
+        final PostgresSettlementRepository changing = repo.deferringDurability("clock_timestamp()::text");
+        assertTrue(changing.placeHold("inc-hold-" + acct, order, acct, "USD", 60L));
+        final SQLException atFlush = assertThrows(SQLException.class, changing::flush);
+        assertTrue(atFlush.getMessage().contains("restarted"), atFlush.getMessage());
+
+        final PostgresSettlementRepository changing2 = repo.deferringDurability("clock_timestamp()::text");
+        assertFalse(changing2.placeHold("inc-hold-" + acct, order, acct, "USD", 60L), "already applied: a no-op");
+        final SQLException atNextEvent = assertThrows(SQLException.class,
+                () -> changing2.releaseRemaining("inc-rel-" + acct, order));
+        assertTrue(atNextEvent.getMessage().contains("restarted"), atNextEvent.getMessage());
+        assertEquals(60L, remainingHold(order), "the transaction that saw the other incarnation applied nothing");
+        assertEquals(0L, queryLong("SELECT COUNT(*) FROM processed_events WHERE event_id = 'inc-rel-" + acct + "'"));
+
+        // With the real expression the same events flush normally.
+        final PostgresSettlementRepository deferred = repo.deferringDurability();
+        assertEquals(60L, deferred.releaseRemaining("inc-rel-" + acct, order));
+        deferred.flush();
+        deferred.flush();
+        assertBalance(acct, "USD", 100, 0);
+    }
+
+    private static void execute(final String sql) throws SQLException {
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.executeUpdate();
+        }
     }
 
     @Test
@@ -291,38 +421,76 @@ class PostgresSettlementLiveTest {
     }
 
     /**
-     * Deferred commits behave like normal ones (idempotent, visible at once), and {@code flush()} puts them on
-     * disk: afterwards PostgreSQL's flushed WAL position is at or past where the WAL ended after the last one.
+     * Deferred commits behave like normal ones (idempotent, visible at once), and it is {@code flush()} that puts
+     * them on disk.
+     *
+     * <p>"On disk" is asserted two ways. The WAL flush position after {@code flush()} is at or past where the WAL
+     * ended after the last deferred commit; that alone would also become true without any flush once the WAL
+     * writer has run (about 200 ms). So the repository runs on a pool of one connection, i.e. one server
+     * backend, and PostgreSQL's per-backend I/O statistics are read: the deferred commits must not have made
+     * that backend fsync the WAL, and {@code flush()} must have. Neither depends on timing or on other sessions.
      */
     @Test
     void deferredCommitsAreIdempotentVisibleAndOnDiskAfterFlush() throws SQLException {
-        final PostgresSettlementRepository deferred = repo.deferringDurability();
         final long buyer = RUN + 41, seller = RUN + 42;
         final TradeExecutedMessage trade = trade(RUN + 41, buyer, seller, 100L, 2L);
         repo.deposit("def-dep-u-" + buyer, buyer, "USD", 500L);
         repo.deposit("def-dep-b-" + seller, seller, "BTC", 2L);
 
-        assertTrue(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L));
-        assertFalse(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L), "redelivery");
-        assertTrue(deferred.placeHold("def-hold-s-" + seller, trade.sellOrderId(), seller, "BTC", 2L));
-        assertEquals(SettlementResult.SETTLED, deferred.settleTrade(trade, BTC_USD));
-        assertEquals(SettlementResult.DUPLICATE_IGNORED, deferred.settleTrade(trade, BTC_USD), "redelivery");
-        assertEquals(20L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()));
-        assertEquals(0L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()), "redelivery");
-        assertEquals(0L, deferred.releaseRemaining("def-rel-s-" + seller, trade.sellOrderId()));
-        final String walEndAfterLastCommit = queryString("SELECT pg_current_wal_insert_lsn()::text");
+        try (HikariDataSource one = PostgresDataSources.pooled(
+                System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
+                System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 1)) {
+            final PostgresSettlementRepository deferred = new PostgresSettlementRepository(one).deferringDurability();
+            final long fsyncsAtStart = walFsyncsOfTheOnlyBackend(one);
 
-        // visible to other connections before the flush
-        assertBalance(buyer, "USD", 300, 0);
-        assertBalance(buyer, "BTC", 2, 0);
-        assertBalance(seller, "USD", 200, 0);
-        assertBalance(seller, "BTC", 0, 0);
+            assertTrue(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L));
+            assertFalse(deferred.placeHold("def-hold-b-" + buyer, trade.buyOrderId(), buyer, "USD", 220L), "redelivery");
+            assertTrue(deferred.placeHold("def-hold-s-" + seller, trade.sellOrderId(), seller, "BTC", 2L));
+            assertEquals(SettlementResult.SETTLED, deferred.settleTrade(trade, BTC_USD));
+            assertEquals(SettlementResult.DUPLICATE_IGNORED, deferred.settleTrade(trade, BTC_USD), "redelivery");
+            assertEquals(20L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()));
+            assertEquals(0L, deferred.releaseRemaining("def-rel-b-" + buyer, trade.buyOrderId()), "redelivery");
+            assertEquals(0L, deferred.releaseRemaining("def-rel-s-" + seller, trade.sellOrderId()));
+            final String walEndAfterLastCommit = queryString("SELECT pg_current_wal_insert_lsn()::text");
 
-        deferred.flush();
-        assertEquals("true", queryString("SELECT (pg_current_wal_flush_lsn() >= '" + walEndAfterLastCommit
-                + "'::pg_lsn)::text"), "WAL must be flushed past the deferred commits");
-        assertEquals("on", queryString("SHOW synchronous_commit"), "SET LOCAL must not leak into the pool");
+            // visible to other connections before the flush
+            assertBalance(buyer, "USD", 300, 0);
+            assertBalance(buyer, "BTC", 2, 0);
+            assertBalance(seller, "USD", 200, 0);
+            assertBalance(seller, "BTC", 0, 0);
+
+            final long fsyncsBeforeFlush = walFsyncsOfTheOnlyBackend(one);
+            assertEquals(fsyncsAtStart, fsyncsBeforeFlush, "a deferred commit must not wait for (or cause) a WAL fsync");
+            deferred.flush();
+            assertTrue(walFsyncsOfTheOnlyBackend(one) > fsyncsBeforeFlush,
+                    "flush() itself must have forced the WAL to disk from this backend");
+            assertEquals("true", queryString("SELECT (pg_current_wal_flush_lsn() >= '" + walEndAfterLastCommit
+                    + "'::pg_lsn)::text"), "WAL must be flushed past the deferred commits");
+            try (Connection c = one.getConnection(); PreparedStatement ps = c.prepareStatement("SHOW synchronous_commit");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                assertEquals("on", rs.getString(1), "SET LOCAL must not leak into the pooled connection");
+            }
+        }
         assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
+    }
+
+    /**
+     * WAL fsyncs issued so far by the single backend behind {@code one}. A backend publishes its counters when
+     * it goes idle, at most once a second unless asked; the first statement asks, the second reads.
+     */
+    private static long walFsyncsOfTheOnlyBackend(final HikariDataSource one) throws SQLException {
+        try (Connection c = one.getConnection()) {
+            try (PreparedStatement ps = c.prepareStatement("SELECT pg_stat_force_next_flush()")) {
+                ps.execute();
+            }
+            try (PreparedStatement ps = c.prepareStatement("SELECT COALESCE(SUM(fsyncs), 0) FROM "
+                    + "pg_stat_get_backend_io(pg_backend_pid()) WHERE object = 'wal'");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
     }
 
     private void runConcurrentSettlement(final int accounts, final long base, final long tradeIdBase)
@@ -332,8 +500,9 @@ class PostgresSettlementLiveTest {
             final long acct = base + i;
             repo.deposit("cdep-u-" + acct, acct, "USD", 10_000_000L);
             repo.deposit("cdep-b-" + acct, acct, "BTC", 100_000L);
-            repo.lockFunds("clock-u-" + acct, acct, "USD", 10_000_000L);
-            repo.lockFunds("clock-b-" + acct, acct, "BTC", 100_000L);
+            // Every account has one resting buy order and one resting sell order, each holding everything.
+            repo.placeHold("chold-u-" + acct, standingBuyOrder(acct), acct, "USD", 10_000_000L);
+            repo.placeHold("chold-b-" + acct, standingSellOrder(acct), acct, "BTC", 100_000L);
         }
         final long usdBefore = sumAsset(base, accounts, "USD"), btcBefore = sumAsset(base, accounts, "BTC");
 
@@ -346,7 +515,7 @@ class PostgresSettlementLiveTest {
             for (int t = 0; t < trades; t++) {
                 final int b = ThreadLocalRandom.current().nextInt(accounts);
                 final int s = (b + 1 + ThreadLocalRandom.current().nextInt(accounts - 1)) % accounts;
-                final TradeExecutedMessage msg = trade(tradeIdBase + t, base + b, base + s, 100L, 1L);
+                final TradeExecutedMessage msg = tradeOfStandingOrders(tradeIdBase + t, base + b, base + s);
                 results.add(pool.submit(() -> repo.settleTrade(msg, BTC_USD)));
             }
             for (final Future<SettlementResult> f : results) {
@@ -367,6 +536,23 @@ class PostgresSettlementLiveTest {
         assertTrue(repo.findAccountDrift().isEmpty(), "drift: " + repo.findAccountDrift());
     }
 
+    /** Order ids of an account's long-lived test orders, in a range the per-trade order ids never reach. */
+    private static long standingBuyOrder(final long account) {
+        return 1_000_000_000_000L + account * 2;
+    }
+
+    private static long standingSellOrder(final long account) {
+        return standingBuyOrder(account) + 1;
+    }
+
+    /** 1 BTC at 100 between the buyer's standing buy order and the seller's standing sell order. */
+    private static TradeExecutedMessage tradeOfStandingOrders(final long tradeId, final long buyer, final long seller) {
+        return new TradeExecutedMessage("live-trade-" + tradeId, tradeId, BTC_USD.symbolId(), standingBuyOrder(buyer),
+                standingSellOrder(seller), buyer, seller, standingSellOrder(seller), standingBuyOrder(buyer), 100L, 1L,
+                "BUY", System.nanoTime(), tradeId);
+    }
+
+    /** A trade between two orders of its own: buy order {@code tradeId * 2}, sell order {@code tradeId * 2 + 1}. */
     private static TradeExecutedMessage trade(final long tradeId, final long buyer, final long seller,
                                               final long price, final long qty) {
         return new TradeExecutedMessage("live-trade-" + tradeId, tradeId, BTC_USD.symbolId(), tradeId * 2,

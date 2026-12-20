@@ -51,13 +51,18 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Durability is paid once per poll batch, not once per event. Each engine event is still its own database
  * transaction, but it commits without waiting for the disk
  * ({@link PostgresSettlementRepository#deferringDurability()}); after the batch the consumer flushes the
- * database and only then commits the Kafka offsets. A crash can therefore lose only events whose offsets were
- * not committed, and those are delivered again. Deposits are the exception: each one is committed durably
+ * database and only then commits the Kafka offsets. The flush is a checked barrier, not just a disk write: it
+ * fails if PostgreSQL restarted inside the batch, if any event of the batch is no longer recorded in the
+ * database, or if a connection failed in between ({@link DurabilityBarrier}); the consumer then stops like on any
+ * other error. A crash can therefore lose only events whose offsets were not committed, and those are delivered
+ * again. Deposits are the exception: each one is committed durably
  * before the risk store is credited, because the credit is an effect outside the database.
  *
  * <p>Fail-stop: an event that cannot be applied stops the loop without committing its offset. It is never
  * skipped. The failure is logged at ERROR with the event's type and id, kept in {@link #failure()}, and the
- * {@code onFailure} hook runs once so the process can exit and be restarted by its supervisor.
+ * {@code onFailure} hook runs once. Whoever wires this consumer into a process must make that hook end the
+ * process with a non-zero exit status (and have a supervisor restart it): the consumer itself only stops its
+ * loop, and a stopped consumer inside a live process is a silent stall.
  */
 public final class SettlementEventConsumer implements Runnable, AutoCloseable {
     private static final Logger LOG = System.getLogger(SettlementEventConsumer.class.getName());
@@ -86,7 +91,8 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
 
     /**
      * @param creditSink called after each deposit is committed in the ledger; see {@link FundsCreditSink}
-     * @param onFailure  run once, on the consumer thread, when the loop stops on an error
+     * @param onFailure  run once, on the consumer thread, when the loop stops on an error; it must terminate the
+     *                   process with a non-zero exit status (see the class comment)
      */
     public SettlementEventConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
                                    final PostgresSettlementRepository repo, final Map<Integer, SymbolConfig> symbols,

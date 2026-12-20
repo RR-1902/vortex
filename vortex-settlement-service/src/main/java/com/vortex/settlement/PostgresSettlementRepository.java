@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -36,14 +35,20 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Guarantees inside one database transaction:
  * <ul>
  *   <li>Idempotency via {@code INSERT INTO processed_events ... ON CONFLICT DO NOTHING}.</li>
- *   <li>Deterministic row-lock ordering (ascending {@code account_id, asset}) to prevent deadlocks.</li>
+ *   <li>One lock order for every transaction, so no two can deadlock: first the {@code accounts} rows in
+ *       ascending {@code (account_id, asset)}, then the {@code order_holds} rows in ascending {@code order_id}.
+ *       A trade locks up to four account rows and both orders' holds; a hold or a release locks one account
+ *       row and then its one hold row.</li>
+ *   <li>A trade is paid out of its two orders' own holds or not at all ({@link OrderHoldException}); the
+ *       account-level {@code locked} total alone is never taken as proof that an order is funded.</li>
  *   <li>Each account row is locked once, read once and written once, however many legs touch it (a
  *       self-trade touches two rows, not four).</li>
  *   <li>4 balanced {@code ledger_entries} rows per trade ({@code SUM(delta) == 0} per asset).</li>
  * </ul>
  *
  * <p>Durability: by default every method returns after a synchronous commit. {@link #deferringDurability()}
- * trades that for one disk flush per batch, for callers that replay after a crash.
+ * trades that for one disk flush per batch, for callers that replay after a crash; {@link #flush()} then
+ * verifies that the batch is still there before it vouches for it ({@link DurabilityBarrier}).
  *
  * <p>Round trips: every transaction is "read" (dedupe + lock, one round trip), "write" (one round trip) and
  * COMMIT. Statements that need nothing from each other's results are sent together, separated by {@code ;}:
@@ -77,14 +82,24 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     private static final String INSERT_ORDER_HOLD_SQL =
             "INSERT INTO order_holds (order_id, account_id, asset, remaining) VALUES (?, ?, ?, ?) "
                     + "ON CONFLICT (order_id) DO NOTHING";
+    /** No clamp: the hold was locked and checked in the first round trip, and {@code CHECK (remaining >= 0)} backs it. */
     private static final String SPEND_ORDER_HOLD_SQL =
-            "UPDATE order_holds SET remaining = GREATEST(remaining - ?, 0) WHERE order_id = ?";
-    private static final String LOCK_ORDER_HOLD_SQL =
-            "SELECT account_id, asset, remaining FROM order_holds WHERE order_id = ? FOR UPDATE";
-    /** Runs after {@link #LOCK_ORDER_HOLD_SQL} in the same round trip, so the order "hold row, then account row" is kept. */
+            "UPDATE order_holds SET remaining = remaining - ? WHERE order_id = ?";
+    /** Both orders' holds of a trade, locked in ascending order id, after the account rows. */
+    private static final String LOCK_TRADE_HOLDS_SQL =
+            "SELECT order_id, account_id, asset, remaining FROM order_holds WHERE order_id IN (?, ?) "
+                    + "ORDER BY order_id FOR UPDATE";
+    /**
+     * A release locks the account row first, like every other transaction. Which account that is comes from the
+     * hold row, read here without a lock: {@code account_id} and {@code asset} of a hold never change (only
+     * {@code remaining} does), so nothing can make this stale.
+     */
     private static final String LOCK_ACCOUNT_OF_HOLD_SQL =
             "SELECT a.available, a.locked FROM accounts a WHERE (a.account_id, a.asset) = "
                     + "(SELECT h.account_id, h.asset FROM order_holds h WHERE h.order_id = ?) FOR UPDATE OF a";
+    /** Runs after {@link #LOCK_ACCOUNT_OF_HOLD_SQL} in the same round trip: account row, then hold row. */
+    private static final String LOCK_ORDER_HOLD_SQL =
+            "SELECT account_id, asset, remaining FROM order_holds WHERE order_id = ? FOR UPDATE";
     private static final String CLEAR_ORDER_HOLD_SQL =
             "UPDATE order_holds SET remaining = 0 WHERE order_id = ?";
     private static final String RECONCILE_DRIFT_SQL =
@@ -107,7 +122,8 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     static {
         for (int n = 1; n <= MAX_ROWS; n++) {
             ENSURE_AND_LOCK_SQL[n] = ensureAccountsSql(n) + "; " + lockAccountsSql(n);
-            TRADE_READ_SQL[n] = MARK_AND_INSERT_TRADE_SQL + "; " + ENSURE_AND_LOCK_SQL[n];
+            TRADE_READ_SQL[n] = MARK_AND_INSERT_TRADE_SQL + "; " + ENSURE_AND_LOCK_SQL[n] + "; "
+                    + LOCK_TRADE_HOLDS_SQL;
             TRADE_WRITE_SQL[n] = (UPDATE_ACCOUNT_SQL + "; ").repeat(n) + INSERT_TRADE_LEDGER_SQL + "; "
                     + SPEND_ORDER_HOLD_SQL + "; " + SPEND_ORDER_HOLD_SQL;
         }
@@ -118,33 +134,29 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     private static final String MOVE_BOTH_BUCKETS_SQL = MOVE_ONE_BUCKET_SQL + "; " + INSERT_BALANCE_LEDGER_SQL;
     private static final String PLACE_HOLD_SQL = MOVE_BOTH_BUCKETS_SQL + "; " + INSERT_ORDER_HOLD_SQL;
     private static final String RELEASE_READ_SQL =
-            MARK_EVENT_SQL + "; " + LOCK_ORDER_HOLD_SQL + "; " + LOCK_ACCOUNT_OF_HOLD_SQL;
+            MARK_EVENT_SQL + "; " + LOCK_ACCOUNT_OF_HOLD_SQL + "; " + LOCK_ORDER_HOLD_SQL;
     private static final String RELEASE_WRITE_SQL = MOVE_BOTH_BUCKETS_SQL + "; " + CLEAR_ORDER_HOLD_SQL;
 
+    /** What identifies one run of the PostgreSQL server; it changes when the server is restarted. */
+    private static final String SERVER_INCARNATION_SQL = "pg_postmaster_start_time()::text";
     /**
-     * First statement of every transaction of a {@link #deferringDurability()} repository: COMMIT returns once
-     * the commit record is in the WAL buffer, without waiting for it to reach disk. SET LOCAL ends with the
-     * transaction, so it never leaks into the pooled connection's next use.
+     * The first two statements of every transaction of a {@link #deferringDurability()} repository.
+     * {@code SET LOCAL}: COMMIT returns once the commit record is in the WAL buffer, without waiting for it to
+     * reach disk; it ends with the transaction, so it never leaks into the pooled connection's next use.
+     * {@code SELECT}: the server's incarnation, for {@link DurabilityBarrier}, in the round trip the transaction
+     * makes anyway.
      */
-    private static final String DEFER_SQL = "SET LOCAL synchronous_commit TO off; ";
-    /** Each transaction's first round trip, with {@link #DEFER_SQL} in front. */
-    private static final Map<String, String> DEFERRED_SQL = new HashMap<>();
-
-    static {
-        for (int n = 1; n <= MAX_ROWS; n++) {
-            DEFERRED_SQL.put(TRADE_READ_SQL[n], DEFER_SQL + TRADE_READ_SQL[n]);
-        }
-        DEFERRED_SQL.put(MARK_ENSURE_AND_LOCK_ONE_SQL, DEFER_SQL + MARK_ENSURE_AND_LOCK_ONE_SQL);
-        DEFERRED_SQL.put(RELEASE_READ_SQL, DEFER_SQL + RELEASE_READ_SQL);
-    }
-
+    private static final String DEFER_SQL = "SET LOCAL synchronous_commit TO off; SELECT %s; ";
     /**
-     * A transaction that writes one WAL record and commits synchronously. A synchronous COMMIT returns only
-     * after the WAL is on disk up to its own commit record, and every earlier commit, deferred or not, lies
-     * before it in the WAL. {@code pg_logical_emit_message} writes that record without touching a table
+     * A transaction that checks the batch and then writes one WAL record and commits synchronously. A
+     * synchronous COMMIT returns only after the WAL is on disk up to its own commit record, and every earlier
+     * commit of this server run, deferred or not, lies before it in the WAL. The SELECT is the check that they
+     * are of this server run and still there: the incarnation, and how many of the batch's event ids are in
+     * {@code processed_events}. {@code pg_logical_emit_message} writes the WAL record without touching a table
      * (nothing reads the message; a transaction that writes no WAL would not be flushed at all).
      */
     private static final String FLUSH_SQL = "SET LOCAL synchronous_commit TO on; "
+            + "SELECT %s, (SELECT COUNT(*) FROM processed_events WHERE event_id = ANY (?)); "
             + "SELECT pg_logical_emit_message(true, 'vortex.settlement', 'flush')";
 
     private static final int MAX_ATTEMPTS = 20;
@@ -167,6 +179,10 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         private long lockedDelta;
     }
 
+    /** One order's hold row, locked for the trade being settled. */
+    private record HoldRow(long accountId, String asset, BigDecimal remaining) {
+    }
+
     @FunctionalInterface
     private interface TxBody<T> {
         T run(Connection conn) throws SQLException;
@@ -174,18 +190,25 @@ public final class PostgresSettlementRepository implements SettlementLedger {
 
     private final DataSource dataSource;
     private final boolean deferDurability;
-    private final AtomicBoolean unflushed = new AtomicBoolean();
+    /** {@link #DEFER_SQL} and {@link #FLUSH_SQL} with the incarnation expression filled in. */
+    private final String deferSql;
+    private final String flushSql;
+    /** Only fed by a {@link #deferringDurability()} repository; see {@link #flush()}. */
+    private final DurabilityBarrier barrier = new DurabilityBarrier();
     private final AtomicLong attempts = new AtomicLong();
     private final AtomicLong transactions = new AtomicLong();
 
     /** Every method returns only after its transaction is durable (PostgreSQL's synchronous commit). */
     public PostgresSettlementRepository(final DataSource dataSource) {
-        this(dataSource, false);
+        this(dataSource, false, SERVER_INCARNATION_SQL);
     }
 
-    private PostgresSettlementRepository(final DataSource dataSource, final boolean deferDurability) {
+    private PostgresSettlementRepository(final DataSource dataSource, final boolean deferDurability,
+                                         final String incarnationSql) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         this.deferDurability = deferDurability;
+        this.deferSql = String.format(DEFER_SQL, incarnationSql);
+        this.flushSql = String.format(FLUSH_SQL, incarnationSql);
     }
 
     /**
@@ -199,31 +222,52 @@ public final class PostgresSettlementRepository implements SettlementLedger {
      * {@code flush()}, and only then commits the Kafka offsets, so anything a crash could lose is delivered
      * again. One disk flush per batch instead of one per event is where most of the throughput comes from
      * (docs/adr/0014). Do not use it where something outside the database acts on the result before the flush.
+     *
+     * <p>Each call returns a repository with its own batch state. If its {@code flush()} ever fails a
+     * durability check, that instance keeps failing: apply the batch again through a new one.
      */
     public PostgresSettlementRepository deferringDurability() {
-        return new PostgresSettlementRepository(dataSource, true);
+        return new PostgresSettlementRepository(dataSource, true, SERVER_INCARNATION_SQL);
     }
 
     /**
-     * Returns once everything this repository has committed is on disk. A no-op unless this is a
+     * Test seam: a deferring repository that reads the server's incarnation with {@code incarnationSql} (an SQL
+     * expression of type text) instead of the postmaster start time, so a live test can make it change without
+     * restarting the shared server.
+     */
+    PostgresSettlementRepository deferringDurability(final String incarnationSql) {
+        return new PostgresSettlementRepository(dataSource, true, incarnationSql);
+    }
+
+    /**
+     * Returns once everything this repository has committed is on disk, or throws. A no-op unless this is a
      * {@link #deferringDurability()} repository with commits since the last flush.
+     *
+     * <p>It throws, and nothing since the last successful flush may then be assumed durable, if
+     * <ul>
+     *   <li>the server is not the same run of PostgreSQL that the batch's first transaction saw (it crashed and
+     *       recovered, or was restarted, in between: commits that had not reached the disk are gone);</li>
+     *   <li>any event applied since the last flush is no longer recorded in {@code processed_events};</li>
+     *   <li>a connection-level error occurred on this repository since the last flush; or</li>
+     *   <li>the flush transaction itself fails.</li>
+     * </ul>
+     * The first three are final for this instance (see {@link DurabilityBarrier}).
      */
     @Override
     public void flush() throws SQLException {
-        if (!unflushed.getAndSet(false)) {
-            return;
-        }
-        try {
-            inTransaction(conn -> {
-                try (PreparedStatement ps = conn.prepareStatement(FLUSH_SQL)) {
-                    ps.execute();
+        barrier.flush((eventIds, check) -> inTransaction(conn -> {
+            try (PreparedStatement ps = conn.prepareStatement(flushSql)) {
+                ps.setArray(1, conn.createArrayOf("varchar", eventIds));
+                final Results r = new Results(ps);
+                r.updateCount(); // SET LOCAL
+                try (ResultSet rs = r.resultSet()) {
+                    rs.next();
+                    check.verify(rs.getString(1), rs.getLong(2)); // throws: no WAL record, no commit
                 }
-                return null;
-            }, false);
-        } catch (final RuntimeException | SQLException e) {
-            unflushed.set(true);
-            throw e;
-        }
+                r.resultSet().close(); // pg_logical_emit_message ran in the same round trip
+            }
+            return null;
+        }, null));
     }
 
     /**
@@ -233,7 +277,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     @Override
     public SettlementResult settleTrade(final TradeExecutedMessage trade, final SymbolConfig symbol)
             throws SQLException {
-        return withRetry(() -> inTransaction(conn -> settleTradeOnce(conn, trade, symbol)));
+        return withRetry(() -> inTransaction(conn -> settleTradeOnce(conn, trade, symbol), trade.eventId()));
     }
 
     private SettlementResult settleTradeOnce(final Connection conn, final TradeExecutedMessage trade,
@@ -256,7 +300,14 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         rows.putIfAbsent(sellerBase, new Row());
         rows.putIfAbsent(buyerBase, new Row());
 
-        // Round trip 1: dedupe + trade row, create missing account rows, lock and read all of them.
+        if (trade.buyOrderId() == trade.sellOrderId()) {
+            throw new OrderHoldException("trade " + trade.tradeId() + " names order " + trade.buyOrderId()
+                    + " on both sides");
+        }
+        final Map<Long, HoldRow> holds = new HashMap<>();
+
+        // Round trip 1: dedupe + trade row, create missing account rows, lock and read all of them, then lock
+        // and read both orders' holds (accounts first, holds second: the one lock order of this class).
         try (PreparedStatement ps = conn.prepareStatement(firstRoundTrip(TRADE_READ_SQL[rows.size()]))) {
             final Params p = new Params(ps);
             p.str(trade.eventId());
@@ -265,6 +316,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                     .int64(trade.buyerAccountId()).int64(trade.sellerAccountId())
                     .int64(trade.price()).int64(qty).str(symbol.baseAsset()).str(symbol.quoteAsset());
             bindKeysTwice(p, rows);
+            p.int64(trade.buyOrderId()).int64(trade.sellOrderId());
             final Results r = firstResults(ps);
             final boolean firstDelivery = r.updateCount() == 1;
             r.updateCount(); // account rows created
@@ -273,9 +325,21 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 conn.rollback();
                 return SettlementResult.DUPLICATE_IGNORED;
             }
+            try (ResultSet rs = r.resultSet()) {
+                while (rs.next()) {
+                    holds.put(rs.getLong(1), new HoldRow(rs.getLong(2), rs.getString(3), rs.getBigDecimal(4)));
+                }
+            }
         }
 
-        // The CHECK constraints on accounts would also stop a negative balance; checking here names the cause.
+        // Each side pays out of its own order's hold. Every order's ORDER_HOLD precedes its trades and covers
+        // all it can spend, so a hold that is missing or too small means the event stream is wrong; settling
+        // anyway would be paid out of the account's other orders' locked funds.
+        requireHold(trade, "buy", trade.buyOrderId(), holds, buyerQuote, notional);
+        requireHold(trade, "sell", trade.sellOrderId(), holds, sellerBase, qty);
+
+        // Implied by the holds if the ledger is consistent (locked = sum of remaining holds); kept because it is
+        // free, and because the CHECK constraints on accounts would otherwise report it without naming a cause.
         if (rows.get(buyerQuote).locked.compareTo(BigDecimal.valueOf(notional)) < 0) {
             throw new InsufficientFundsException("Buyer locked quote insufficient for trade " + trade.tradeId());
         }
@@ -288,7 +352,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         rows.get(buyerBase).availableDelta += qty;
 
         // Round trip 2: one UPDATE per distinct account row, the four ledger legs, and both orders' unspent
-        // holds shrink by what this trade spent (no-op for orders without a hold row).
+        // holds shrink by exactly what this trade spent.
         try (PreparedStatement ps = conn.prepareStatement(TRADE_WRITE_SQL[rows.size()])) {
             final Params p = new Params(ps);
             for (final Map.Entry<AccountAsset, Row> e : rows.entrySet()) {
@@ -305,8 +369,29 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             for (final AccountAsset key : rows.keySet()) {
                 requireOneRow(r.updateCount(), key.accountId(), key.asset());
             }
+            r.updateCount(); // the four ledger legs
+            if (r.updateCount() != 1 || r.updateCount() != 1) {
+                throw new IllegalStateException("Expected to shrink both order holds of trade " + trade.tradeId());
+            }
         }
         return SettlementResult.SETTLED;
+    }
+
+    private static void requireHold(final TradeExecutedMessage trade, final String side, final long orderId,
+                                    final Map<Long, HoldRow> holds, final AccountAsset payer, final long spends) {
+        final HoldRow hold = holds.get(orderId);
+        final String what = "trade " + trade.tradeId() + " (" + trade.eventId() + "): " + side + " order " + orderId;
+        if (hold == null) {
+            throw new OrderHoldException(what + " has no hold; its ORDER_HOLD must be applied before its trades");
+        }
+        if (hold.accountId() != payer.accountId() || !hold.asset().equals(payer.asset())) {
+            throw new OrderHoldException(what + " holds " + hold.accountId() + "/" + hold.asset()
+                    + " but the trade spends " + payer.accountId() + "/" + payer.asset());
+        }
+        if (hold.remaining().compareTo(BigDecimal.valueOf(spends)) < 0) {
+            throw new OrderHoldException(what + " has " + hold.remaining().toPlainString()
+                    + " left in its hold but the trade spends " + spends);
+        }
     }
 
     /** Credits new funds to {@code available}. Returns {@code false} if {@code eventId} was already applied. */
@@ -316,59 +401,25 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         if (amount <= 0L) {
             throw new IllegalArgumentException("deposit amount must be positive: " + amount);
         }
-        return applyBalanceMove(eventId, "DEPOSIT", accountId, asset, amount, 0L);
-    }
-
-    /** Moves an order's hold from {@code available} to {@code locked}. Idempotent per {@code eventId}. */
-    public boolean lockFunds(final String eventId, final long accountId, final String asset, final long amount)
-            throws SQLException {
-        return applyBalanceMove(eventId, "ORDER_HOLD", accountId, asset, -amount, amount);
-    }
-
-    /** Returns the unspent rest of an order's hold from {@code locked} to {@code available}. Idempotent. */
-    public boolean releaseFunds(final String eventId, final long accountId, final String asset, final long amount)
-            throws SQLException {
-        return applyBalanceMove(eventId, "ORDER_RELEASE", accountId, asset, amount, -amount);
-    }
-
-    /**
-     * One READ COMMITTED transaction: dedupe on {@code eventId}, lock the account row, apply the deltas,
-     * and write one ledger row per non-zero bucket delta so {@code SUM(delta) == available + locked} holds.
-     */
-    private boolean applyBalanceMove(final String eventId, final String reason, final long accountId,
-                                     final String asset, final long availableDelta, final long lockedDelta)
-            throws SQLException {
-        if (availableDelta == 0L && lockedDelta == 0L) {
-            throw new IllegalArgumentException("balance move must change something");
-        }
         return withRetry(() -> inTransaction(conn -> {
-            final Row cur = markEventAndLockAccount(conn, eventId, reason, accountId, asset);
-            if (cur == null) {
+            if (markEventAndLockAccount(conn, eventId, "DEPOSIT", accountId, asset) == null) {
                 return false;
             }
-            if (cur.available.add(BigDecimal.valueOf(availableDelta)).signum() < 0
-                    || cur.locked.add(BigDecimal.valueOf(lockedDelta)).signum() < 0) {
-                throw new InsufficientFundsException(reason + " would make " + accountId + "/" + asset + " negative");
-            }
-            final boolean both = availableDelta != 0L && lockedDelta != 0L;
-            try (PreparedStatement ps = conn.prepareStatement(both ? MOVE_BOTH_BUCKETS_SQL : MOVE_ONE_BUCKET_SQL)) {
+            try (PreparedStatement ps = conn.prepareStatement(MOVE_ONE_BUCKET_SQL)) {
                 final Params p = new Params(ps);
-                p.int64(availableDelta).int64(lockedDelta).int64(accountId).str(asset);
-                if (availableDelta != 0L) {
-                    p.int64(accountId).str(asset).str("AVAILABLE").int64(availableDelta).str(reason);
-                }
-                if (lockedDelta != 0L) {
-                    p.int64(accountId).str(asset).str("LOCKED").int64(lockedDelta).str(reason);
-                }
+                p.int64(amount).int64(0L).int64(accountId).str(asset);
+                p.int64(accountId).str(asset).str("AVAILABLE").int64(amount).str("DEPOSIT");
                 requireOneRow(new Results(ps).updateCount(), accountId, asset);
             }
             return true;
-        }));
+        }, eventId));
     }
 
     /**
      * The engine logged a new order holding {@code amount}: move it from available to locked and remember it
      * per order, in one transaction. Returns {@code false} if this event was already applied.
+     *
+     * @throws OrderHoldException if the order already has a hold placed by a different event
      */
     @Override
     public boolean placeHold(final String eventId, final long orderId, final long accountId, final String asset,
@@ -391,10 +442,19 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 p.int64(accountId).str(asset).str("AVAILABLE").int64(-amount).str("ORDER_HOLD");
                 p.int64(accountId).str(asset).str("LOCKED").int64(amount).str("ORDER_HOLD");
                 p.int64(orderId).int64(accountId).str(asset).int64(amount);
-                requireOneRow(new Results(ps).updateCount(), accountId, asset);
+                final Results r = new Results(ps);
+                requireOneRow(r.updateCount(), accountId, asset);
+                r.updateCount(); // ledger row: available
+                r.updateCount(); // ledger row: locked
+                if (r.updateCount() != 1) {
+                    // A second hold event for an order that already has one: the funds just locked would belong
+                    // to no hold row and nothing could ever release them. Throwing rolls everything back.
+                    throw new OrderHoldException("order " + orderId + " already has a hold; event " + eventId
+                            + " would lock funds a second time");
+                }
             }
             return true;
-        }));
+        }, eventId));
     }
 
     /**
@@ -408,16 +468,26 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             final String asset;
             final BigDecimal remaining;
             final Row cur = new Row();
-            // Round trip 1: dedupe, lock the hold row, then lock the account row it names.
+            // Round trip 1: dedupe, lock the account row the hold names, then lock the hold row. The same order
+            // as a settlement (accounts, then holds), so a release and a trade of the same order cannot deadlock
+            // whatever thread or stream they arrive on.
             try (PreparedStatement ps = conn.prepareStatement(firstRoundTrip(RELEASE_READ_SQL))) {
                 new Params(ps).str(eventId).str("ORDER_RELEASE").int64(orderId).int64(orderId);
                 final Results r = firstResults(ps);
                 final boolean firstDelivery = r.updateCount() == 1;
+                if (!firstDelivery) {
+                    conn.rollback();
+                    return 0L;
+                }
+                final boolean accountLocked;
                 try (ResultSet rs = r.resultSet()) {
-                    if (!firstDelivery) {
-                        conn.rollback();
-                        return 0L;
+                    accountLocked = rs.next();
+                    if (accountLocked) {
+                        cur.available = rs.getBigDecimal(1);
+                        cur.locked = rs.getBigDecimal(2);
                     }
+                }
+                try (ResultSet rs = r.resultSet()) {
                     if (!rs.next()) {
                         return 0L; // no hold was ever placed (e.g. rejected before risk); the event stays marked
                     }
@@ -428,12 +498,11 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 if (remaining.signum() == 0) {
                     return 0L;
                 }
-                try (ResultSet rs = r.resultSet()) {
-                    if (!rs.next()) {
-                        throw new IllegalStateException("Missing account row: " + accountId + "/" + asset);
-                    }
-                    cur.available = rs.getBigDecimal(1);
-                    cur.locked = rs.getBigDecimal(2);
+                if (!accountLocked) {
+                    // The hold row appeared between the two statements, or its account row is gone. Neither
+                    // happens on an ordered stream; nothing has been changed, so failing is safe.
+                    throw new IllegalStateException("Account row of hold " + orderId + " (" + accountId + "/" + asset
+                            + ") was not locked");
                 }
             }
             if (cur.locked.compareTo(remaining) < 0) {
@@ -449,7 +518,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 requireOneRow(new Results(ps).updateCount(), accountId, asset);
             }
             return amount;
-        }));
+        }, eventId));
     }
 
     /**
@@ -491,29 +560,44 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     /**
      * Runs {@code body} in one transaction: COMMIT when it returns, ROLLBACK when it throws. A body that
      * found nothing to do may roll back itself; the COMMIT that follows is then a no-op without a round trip.
+     *
+     * @param eventId the event this transaction applies, or {@code null} for the flush transaction (which is
+     *                always synchronous). On a deferring repository the event joins the batch that the next
+     *                {@link #flush()} has to vouch for, once its commit has returned.
      */
-    private <T> T inTransaction(final TxBody<T> body) throws SQLException {
-        return inTransaction(body, deferDurability);
-    }
-
-    private <T> T inTransaction(final TxBody<T> body, final boolean deferred) throws SQLException {
+    private <T> T inTransaction(final TxBody<T> body, final String eventId) throws SQLException {
+        final boolean deferred = deferDurability && eventId != null;
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
                 final T result = body.run(conn);
-                if (deferred) {
-                    unflushed.set(true); // before the commit: a flush too many is harmless, one too few is not
-                }
                 conn.commit();
                 if (deferred) {
-                    unflushed.set(true); // and after it, for a flush() that ran between the two
+                    barrier.committed(eventId);
                 }
                 return result;
             } catch (final RuntimeException | SQLException e) {
                 conn.rollback();
                 throw e;
             }
+        } catch (final SQLException e) {
+            if (deferDurability && isConnectionError(e)) {
+                barrier.connectionError(e);
+            }
+            throw e;
         }
+    }
+
+    /**
+     * SQLSTATE class 08 (connection exception) and 57P (the server is shutting down, crashed, or not accepting
+     * connections), or one of JDBC's connection exception types (the pool reports "no connection" that way).
+     */
+    private static boolean isConnectionError(final SQLException e) {
+        final String state = e.getSQLState();
+        return e instanceof java.sql.SQLTransientConnectionException
+                || e instanceof java.sql.SQLNonTransientConnectionException
+                || e instanceof java.sql.SQLRecoverableException
+                || (state != null && (state.startsWith("08") || state.startsWith("57P")));
     }
 
     public List<ReconciliationWorker.DriftFinding> findAccountDrift() throws SQLException {
@@ -533,15 +617,24 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         return findings;
     }
 
+    /** A transaction's first round trip, with {@link #DEFER_SQL} in front on a deferring repository. */
     private String firstRoundTrip(final String sql) {
-        return deferDurability ? DEFERRED_SQL.get(sql) : sql;
+        return deferDurability ? deferSql + sql : sql;
     }
 
-    /** Executes a transaction's first round trip and steps over the result of {@link #DEFER_SQL} if it is there. */
+    /**
+     * Executes a transaction's first round trip. On a deferring repository it first consumes the two results of
+     * {@link #DEFER_SQL} and shows the server's incarnation to the barrier, which throws if the server is no
+     * longer the one this batch began on: the transaction then rolls back without having applied anything.
+     */
     private Results firstResults(final PreparedStatement ps) throws SQLException {
         final Results r = new Results(ps);
         if (deferDurability) {
-            r.updateCount();
+            r.updateCount(); // SET LOCAL
+            try (ResultSet rs = r.resultSet()) {
+                rs.next();
+                barrier.observe(rs.getString(1));
+            }
         }
         return r;
     }
