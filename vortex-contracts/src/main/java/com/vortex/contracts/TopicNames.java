@@ -11,17 +11,19 @@ public record TopicNames(
         String ordersEvents,
         String orderbookDiffs,
         String ordersDlq,
-        String settlementEvents
+        String settlementEvents,
+        String fundsCommands
 ) {
     public static TopicNames defaults() {
         return new TopicNames(VortexTopics.ORDERS_INBOUND, VortexTopics.TRADES_EXECUTED, VortexTopics.ORDERS_EVENTS,
-                VortexTopics.ORDERBOOK_DIFFS, VortexTopics.ORDERS_DLQ, VortexTopics.SETTLEMENT_EVENTS);
+                VortexTopics.ORDERBOOK_DIFFS, VortexTopics.ORDERS_DLQ, VortexTopics.SETTLEMENT_EVENTS,
+                VortexTopics.FUNDS_COMMANDS);
     }
 
     public static TopicNames withSuffix(final String suffix) {
         final TopicNames d = defaults();
         return new TopicNames(d.ordersInbound + "." + suffix, d.tradesExecuted + "." + suffix,
                 d.ordersEvents + "." + suffix, d.orderbookDiffs + "." + suffix, d.ordersDlq + "." + suffix,
-                d.settlementEvents + "." + suffix);
+                d.settlementEvents + "." + suffix, d.fundsCommands + "." + suffix);
     }
 }

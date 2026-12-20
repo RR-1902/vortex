@@ -22,8 +22,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>Idempotent event consumption via {@code processedEvents} (duplicate Kafka deliveries are no-ops).</li>
  *   <li>Double-entry accounting: every trade creates balanced quote &amp; base legs summing to {@code 0}.</li>
  *   <li>Strict non-negative {@code available} and {@code locked} balance constraints.</li>
- *   <li>Transactional outbox records appended atomically for post-commit Redis balance sync.</li>
  * </ul>
+ * There is no outbox: the risk store follows the same Kafka event stream the ledger does (docs/adr/0014).
  */
 public final class DoubleEntryLedgerService {
     public enum Bucket {
@@ -52,10 +52,6 @@ public final class DoubleEntryLedgerService {
     ) {
     }
 
-    public record OutboxEvent(long outboxId, String aggregateId, String eventType, String payloadJson,
-                              boolean published) {
-    }
-
     public enum SettlementResult {
         SETTLED,
         DUPLICATE_IGNORED
@@ -73,9 +69,7 @@ public final class DoubleEntryLedgerService {
     private final List<LedgerEntry> ledgerEntries = new ArrayList<>();
     private final Set<String> processedEvents = new HashSet<>();
     private final Set<Long> settledTradeIds = new HashSet<>();
-    private final List<OutboxEvent> outboxEvents = new ArrayList<>();
     private final AtomicLong entrySeq = new AtomicLong(1);
-    private final AtomicLong outboxSeq = new AtomicLong(1);
 
     public DoubleEntryLedgerService(final List<SymbolConfig> symbolConfigs) {
         Objects.requireNonNull(symbolConfigs, "symbolConfigs must not be null");
@@ -97,8 +91,6 @@ public final class DoubleEntryLedgerService {
             accounts.put(key, new AccountBalance(Math.addExact(cur.available(), amount), cur.locked(), cur.version() + 1L));
             ledgerEntries.add(new LedgerEntry(entrySeq.getAndIncrement(), null, accountId, asset,
                     Bucket.AVAILABLE, amount, "DEPOSIT", Instant.now()));
-            outboxEvents.add(new OutboxEvent(outboxSeq.getAndIncrement(), accountId + ":" + asset,
-                    "BALANCE_UPDATED", "{\"eventId\":\"" + eventId + "\",\"asset\":\"" + asset + "\"}", false));
         }
     }
 
@@ -208,9 +200,6 @@ public final class DoubleEntryLedgerService {
 
             processedEvents.add(trade.eventId());
             settledTradeIds.add(trade.tradeId());
-            outboxEvents.add(new OutboxEvent(outboxSeq.getAndIncrement(),
-                    String.valueOf(trade.tradeId()), "TRADE_SETTLED",
-                    "{\"tradeId\":" + trade.tradeId() + ",\"eventId\":\"" + trade.eventId() + "\"}", false));
             return SettlementResult.SETTLED;
         }
     }
@@ -230,12 +219,6 @@ public final class DoubleEntryLedgerService {
     public List<LedgerEntry> snapshotLedgerEntries() {
         synchronized (txLock) {
             return List.copyOf(ledgerEntries);
-        }
-    }
-
-    public List<OutboxEvent> snapshotOutboxEvents() {
-        synchronized (txLock) {
-            return List.copyOf(outboxEvents);
         }
     }
 

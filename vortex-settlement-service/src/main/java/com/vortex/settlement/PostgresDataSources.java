@@ -29,6 +29,9 @@ public final class PostgresDataSources {
         cfg.setMaximumPoolSize(maxPoolSize);
         cfg.setMinimumIdle(maxPoolSize); // fixed-size pool: no connection churn under bursty load
         cfg.setConnectionTimeout(5_000L);  // fail fast instead of queueing forever when the DB is down
+        // Set once per connection here; PostgresSettlementRepository relies on it and no longer sets it per
+        // transaction (the driver spends a round trip on every setTransactionIsolation call).
+        cfg.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
         return new HikariDataSource(cfg);
     }
 }

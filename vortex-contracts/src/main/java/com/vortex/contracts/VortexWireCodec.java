@@ -18,10 +18,11 @@ public final class VortexWireCodec {
     private static final byte TYPE_ORDER_LIFECYCLE = 3;
     private static final byte TYPE_BOOK_DIFF = 4;
     private static final byte TYPE_ORDER_HOLD = 5;
+    private static final byte TYPE_FUNDS_DEPOSIT = 6;
 
     /** Payload kinds, read from the header without decoding the body. */
     public enum MessageType {
-        ORDER_COMMAND, TRADE_EXECUTED, ORDER_LIFECYCLE, BOOK_DIFF, ORDER_HOLD
+        ORDER_COMMAND, TRADE_EXECUTED, ORDER_LIFECYCLE, BOOK_DIFF, ORDER_HOLD, FUNDS_DEPOSIT
     }
 
     private static final int MAX_STRING_BYTES = 1024;
@@ -40,6 +41,7 @@ public final class VortexWireCodec {
             case TYPE_ORDER_LIFECYCLE -> MessageType.ORDER_LIFECYCLE;
             case TYPE_BOOK_DIFF -> MessageType.BOOK_DIFF;
             case TYPE_ORDER_HOLD -> MessageType.ORDER_HOLD;
+            case TYPE_FUNDS_DEPOSIT -> MessageType.FUNDS_DEPOSIT;
             default -> throw new IllegalArgumentException("Unknown message type " + bytes[3]);
         };
     }
@@ -71,6 +73,32 @@ public final class VortexWireCodec {
         final long sequence = getLong(buf);
         ensureFullyConsumed(buf);
         return new OrderHoldMessage(eventId, orderId, accountId, symbolId, side, amount, sequence);
+    }
+
+    public static byte[] encodeFundsDeposit(final FundsDepositMessage m) {
+        final byte[] eventId = utf8(m.eventId());
+        final byte[] asset = utf8(m.asset());
+        final int size = 4 + strLen(eventId) + 8 + strLen(asset) + 8 + 8;
+        final ByteBuffer buf = ByteBuffer.allocate(size);
+        writeHeader(buf, TYPE_FUNDS_DEPOSIT);
+        putStr(buf, eventId);
+        buf.putLong(m.accountId());
+        putStr(buf, asset);
+        buf.putLong(m.amount());
+        buf.putLong(m.timestampNanos());
+        return buf.array();
+    }
+
+    /** Also rejects a well-formed frame whose values break {@link FundsDepositMessage}'s rules. */
+    public static FundsDepositMessage decodeFundsDeposit(final byte[] bytes) {
+        final ByteBuffer buf = wrapAndValidateHeader(bytes, TYPE_FUNDS_DEPOSIT);
+        final String eventId = getStr(buf);
+        final long accountId = getLong(buf);
+        final String asset = getStr(buf);
+        final long amount = getLong(buf);
+        final long timestampNanos = getLong(buf);
+        ensureFullyConsumed(buf);
+        return new FundsDepositMessage(eventId, accountId, asset, amount, timestampNanos);
     }
 
     public static byte[] encodeOrderCommand(final OrderCommandMessage m) {

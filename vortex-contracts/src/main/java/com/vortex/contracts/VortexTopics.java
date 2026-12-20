@@ -16,6 +16,11 @@ public final class VortexTopics {
      * trades that spend it; separate topics give no ordering guarantee across each other.
      */
     public static final String SETTLEMENT_EVENTS = "settlement.events";
+    /**
+     * Deposit commands ({@link FundsDepositMessage}), keyed by account id. Consumed by the settlement service,
+     * which commits each deposit to the ledger before crediting the risk store.
+     */
+    public static final String FUNDS_COMMANDS = "funds.commands";
 
     private VortexTopics() {
     }
