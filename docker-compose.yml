@@ -1,5 +1,23 @@
 name: vortex
 
+# Shared by every JVM application service: one image, built from the root Dockerfile; the command is the main class.
+x-vortex-app: &vortex-app
+  image: vortex/app:local
+  build:
+    context: .
+  profiles: ["app"]
+  restart: unless-stopped
+  stop_grace_period: 30s
+
+# Addresses inside the compose network, and the two settings every service must agree on.
+x-vortex-env: &vortex-env
+  VORTEX_KAFKA_BOOTSTRAP: kafka:29092
+  VORTEX_REDIS_URL: redis://redis:6379
+  # symbol:symbolId:baseAsset:quoteAsset:priceScale:qtyScale. qtyScale 1 keeps quote balances in priceScale
+  # units (cents), which is what the web client formats; see ADR 0015, "Units".
+  VORTEX_SYMBOLS: ${VORTEX_SYMBOLS:-BTC-USD:1:BTC:USD:100:1}
+  VORTEX_TOPIC_SUFFIX: ${VORTEX_TOPIC_SUFFIX:-}
+
 services:
   kafka:
     image: apache/kafka:4.4.0
@@ -83,6 +101,180 @@ services:
     depends_on:
       - prometheus
 
+  # ---------------------------------------------------------------------------------------------------------
+  # Application services (profile "app"):  docker compose --profile app up -d --build
+  #
+  # THIS FILE IS A LOCAL / DEMO STACK, NOT A PRODUCTION DEPLOYMENT. The gateway runs with VORTEX_DEMO_MODE=true
+  # (anyone who can reach it can create funded accounts), there is one broker with replication factor 1, one
+  # Redis, no TLS and no authentication between services. Ports are published on 127.0.0.1 only for that
+  # reason. See docs/adr/0015-running-as-services.md and docs/RUNBOOK.md.
+  #
+  # Every JVM service is the same image (root Dockerfile) started with a different main class. Each one retries
+  # its first connections for two minutes and exits non-zero when its loop fails; "restart: unless-stopped"
+  # is the supervisor that starts it again.
+  # ---------------------------------------------------------------------------------------------------------
+
+  # Run-once job: creates the topics with explicit partitions, replication and retention, then exits 0.
+  topics:
+    <<: *vortex-app
+    restart: "no"
+    command: ["com.vortex.app.service.TopicProvisionerMain"]
+    environment:
+      <<: *vortex-env
+      VORTEX_TOPIC_PARTITIONS: ${VORTEX_TOPIC_PARTITIONS:-3}
+      VORTEX_TOPIC_REPLICATION: ${VORTEX_TOPIC_REPLICATION:-1}
+    depends_on:
+      kafka:
+        condition: service_started
+    mem_limit: 256m
+
+  matching:
+    <<: *vortex-app
+    command: ["com.vortex.app.service.MatchingServiceMain"]
+    environment:
+      <<: *vortex-env
+      VORTEX_SNAPSHOT_DIR: /var/lib/vortex/snapshots
+      VORTEX_SNAPSHOT_INTERVAL: ${VORTEX_SNAPSHOT_INTERVAL:-10000}
+      VORTEX_ENGINE_ORDER_CAPACITY: ${VORTEX_ENGINE_ORDER_CAPACITY:-262144}
+    volumes:
+      # The engine resumes from the snapshot here; losing this volume only means a longer replay.
+      - matching_snapshots:/var/lib/vortex/snapshots
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    # The JRE image has no curl or wget; bash's /dev/tcp is enough to ask for /health without starting a JVM.
+    healthcheck: &ops-health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8082 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+    mem_limit: 768m
+
+  settlement:
+    <<: *vortex-app
+    command: ["com.vortex.app.service.SettlementServiceMain"]
+    environment:
+      <<: *vortex-env
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
+      VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:?Set VORTEX_DB_PASSWORD in your environment or .env}
+      VORTEX_RECONCILE_SECONDS: ${VORTEX_RECONCILE_SECONDS:-30}
+    ports:
+      - "127.0.0.1:8083:8082"
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_started
+      redis:
+        condition: service_started
+    healthcheck: *ops-health
+    mem_limit: 384m
+
+  risk-sync:
+    <<: *vortex-app
+    command: ["com.vortex.app.service.RiskSyncServiceMain"]
+    environment:
+      <<: *vortex-env
+    ports:
+      - "127.0.0.1:8084:8082"
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    healthcheck: *ops-health
+    mem_limit: 256m
+
+  gateway:
+    <<: *vortex-app
+    command: ["com.vortex.app.service.GatewayServiceMain"]
+    environment:
+      <<: *vortex-env
+      VORTEX_JWT_SECRET: ${VORTEX_JWT_SECRET:?Set VORTEX_JWT_SECRET (at least 32 bytes) in your environment or .env}
+      # Demo mode: POST /v1/demo/session hands out funded accounts. Local demo stack only; never in production.
+      VORTEX_DEMO_MODE: "true"
+      VORTEX_DEMO_FUNDS: ${VORTEX_DEMO_FUNDS:-USD:100000000,BTC:1000}
+      VORTEX_DEMO_SESSIONS_PER_MINUTE: ${VORTEX_DEMO_SESSIONS_PER_MINUTE:-60}
+      # Optional: set it to enable POST /v1/admin/deposits (the non-demo way funds enter). Empty = endpoint off.
+      VORTEX_ADMIN_TOKEN: ${VORTEX_ADMIN_TOKEN:-}
+      # The web container's nginx sets X-Real-IP; the gateway port itself is only published on loopback.
+      VORTEX_TRUST_FORWARDED_FOR: "true"
+      VORTEX_RATE_LIMIT_PER_SECOND: ${VORTEX_RATE_LIMIT_PER_SECOND:-200}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9000:9000"
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    healthcheck:
+      <<: *ops-health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+    mem_limit: 512m
+
+  market-data:
+    <<: *vortex-app
+    command: ["com.vortex.marketdata.MarketDataServiceMain"]
+    environment:
+      <<: *vortex-env
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      topics:
+        condition: service_completed_successfully
+    healthcheck:
+      <<: *ops-health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8081 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+    mem_limit: 384m
+
+  # The React site plus nginx: /api/* -> gateway, /api/v1/orderbook/* and /ws/market-data -> market-data.
+  web:
+    build:
+      context: .
+      dockerfile: vortex-web/Dockerfile
+    image: vortex/web:local
+    profiles: ["app"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+    mem_limit: 64m
+
+  # End-to-end load generator (profile "load"), run on demand against the app services:
+  #   docker compose --profile app --profile load run --rm loadgen
+  loadgen:
+    <<: *vortex-app
+    profiles: ["load"]
+    restart: "no"
+    command: ["com.vortex.app.service.LoadGeneratorMain"]
+    environment:
+      VORTEX_LOAD_GATEWAY_URL: http://gateway:8080
+      VORTEX_LOAD_MATCHING_METRICS_URL: http://matching:8082/metrics
+      VORTEX_LOAD_SETTLEMENT_URL: http://settlement:8082
+      VORTEX_LOAD_RISK_SYNC_METRICS_URL: http://risk-sync:8082/metrics
+      VORTEX_LOAD_ACCOUNTS: ${VORTEX_LOAD_ACCOUNTS:-20}
+      VORTEX_LOAD_CONNECTIONS: ${VORTEX_LOAD_CONNECTIONS:-8}
+      VORTEX_LOAD_RATE: ${VORTEX_LOAD_RATE:-200}
+      VORTEX_LOAD_WARMUP_SECONDS: ${VORTEX_LOAD_WARMUP_SECONDS:-5}
+      VORTEX_LOAD_DURATION_SECONDS: ${VORTEX_LOAD_DURATION_SECONDS:-30}
+      VORTEX_LOAD_SYMBOL: ${VORTEX_LOAD_SYMBOL:-}
+      VORTEX_LOAD_MID_PRICE: ${VORTEX_LOAD_MID_PRICE:-10000}
+      # Optional: with these the generator also checks every account against the PostgreSQL ledger.
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
+      VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:-}
+    mem_limit: 512m
+
 volumes:
   postgres_data:
   redis_data:
+  matching_snapshots:
