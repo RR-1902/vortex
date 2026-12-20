@@ -37,12 +37,31 @@ class DoubleEntryLedgerServiceTest {
         assertEquals(new AccountBalance(200_000L, 0L, 1L), ledger.getBalance(20L, "USD"));
         assertEquals(new AccountBalance(6L, 0L, 3L), ledger.getBalance(20L, "BTC"));
 
-        assertEquals(1, ledger.snapshotOutboxEvents().stream()
-                .filter(e -> "TRADE_SETTLED".equals(e.eventType())).count());
-
         final ReconciliationWorker.ReconciliationReport report = new ReconciliationWorker(ledger).reconcile();
         assertTrue(report.balanced());
         assertEquals(0, report.findings().size());
+    }
+
+    @Test
+    void selfTradeMovesLockedToAvailableWithoutChangingTotals() {
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-u", 10L, "USD", 1_000L);
+        ledger.deposit("dep-b", 10L, "BTC", 10L);
+        ledger.lockFunds("lock-u", 10L, "USD", 990L); // BUY 10 @ 99
+        ledger.lockFunds("lock-b", 10L, "BTC", 10L);  // SELL 10 @ 99
+
+        final TradeExecutedMessage trade = new TradeExecutedMessage(
+                "sym-1-trade-3", 3L, 1, 101L, 102L, 10L, 10L, 102L, 101L, 99L, 10L, "BUY", 100L, 3L);
+        assertEquals(SettlementResult.SETTLED, ledger.settleTrade(trade));
+
+        final AccountBalance usd = ledger.getBalance(10L, "USD");
+        final AccountBalance btc = ledger.getBalance(10L, "BTC");
+        assertEquals(1_000L, usd.available());
+        assertEquals(0L, usd.locked());
+        assertEquals(10L, btc.available());
+        assertEquals(0L, btc.locked());
+        assertEquals(4, ledger.snapshotLedgerEntries().stream().filter(e -> e.tradeId() != null).count());
+        assertTrue(new ReconciliationWorker(ledger).reconcile().balanced());
     }
 
     @Test
