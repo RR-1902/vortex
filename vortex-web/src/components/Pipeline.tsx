@@ -11,8 +11,6 @@ interface Node {
 }
 
 const H = 62;
-/** Seconds for one packet to make the whole trip and start again. */
-const CYCLE = 4.6;
 const NODES: Node[] = [
   { id: 'client', title: 'Client', sub: 'REST or gRPC', to: '/playground', h: [0, 132, 118], v: [70, 0, 200] },
   { id: 'gw', title: 'API gateway', sub: 'auth, order id, retries', to: '/learn/safe-retries', count: (c) => `${c.accepted} accepted`, h: [150, 132, 150], v: [70, 96, 200] },
@@ -26,20 +24,16 @@ const NODES: Node[] = [
   { id: 'md', title: 'Market data', sub: 'WebSocket L2 feed', vsub: 'WebSocket', to: '/learn/fan-out', h: [1124, 206, 156], v: [232, 612, 112] },
 ];
 
-const EDGES: Array<{ from: string; to: string; cls?: string; dur: number; delay: number }> = [
-  { from: 'client', to: 'gw', dur: 1.1, delay: 0 },
-  { from: 'gw', to: 'risk', dur: 1.1, delay: 0.5 },
-  { from: 'risk', to: 'log', dur: 1.1, delay: 1.0 },
-  { from: 'log', to: 'me', dur: 1.1, delay: 1.5 },
-  { from: 'me', to: 'se', dur: 1.3, delay: 2.0 },
-  { from: 'me', to: 'mdt', cls: 'pkt--md', dur: 1.3, delay: 2.1 },
-  { from: 'se', to: 'ledger', dur: 1.2, delay: 2.7 },
-  { from: 'se', to: 'rs', cls: 'pkt--hold', dur: 1.2, delay: 2.9 },
-  { from: 'mdt', to: 'md', cls: 'pkt--md', dur: 1.2, delay: 2.8 },
+const EDGES: Array<{ from: string; to: string }> = [
+  { from: 'client', to: 'gw' }, { from: 'gw', to: 'risk' }, { from: 'risk', to: 'log' }, { from: 'log', to: 'me' },
+  { from: 'me', to: 'se' }, { from: 'me', to: 'mdt' }, { from: 'se', to: 'ledger' }, { from: 'se', to: 'rs' }, { from: 'mdt', to: 'md' },
 ];
 
-/** The Vortex pipeline. Every box links to the lesson about it. Packets only move when motion is allowed. */
-export function Pipeline(props: { vertical: boolean; animate: boolean; counts?: PipelineCounts | null; active?: readonly string[] }) {
+/**
+ * The Vortex pipeline as a static diagram: the loading poster and the no-WebGL view of the Home story.
+ * Every box links to the lesson about it; `active` lights the stages the current chapter is about.
+ */
+export function Pipeline(props: { vertical: boolean; counts?: PipelineCounts | null; active?: readonly string[] }) {
   const { vertical } = props;
   const pos = (nd: Node) => (vertical ? nd.v : nd.h);
   const byId = new Map(NODES.map((x) => [x.id, x]));
@@ -69,22 +63,9 @@ export function Pipeline(props: { vertical: boolean; animate: boolean; counts?: 
         return (
           <g key={e.from + e.to}>
             <path className="edge" d={d} markerEnd="url(#arr)" />
-            {props.animate ? (
-              <circle r="4.5" opacity="0" className={`pkt ${e.cls ?? ''}`}>
-                <animateMotion dur={`${CYCLE}s`} begin={`${e.delay}s`} repeatCount="indefinite" path={d} keyPoints="0;1;1" keyTimes={`0;${e.dur / CYCLE};1`} calcMode="linear" />
-                <animate attributeName="opacity" dur={`${CYCLE}s`} begin={`${e.delay}s`} repeatCount="indefinite" values="1;1;0;0" keyTimes={`0;${e.dur / CYCLE};${e.dur / CYCLE + 0.01};1`} />
-              </circle>
-            ) : null}
           </g>
         );
       })}
-      {!vertical ? (
-        <g className="pipe-legend">
-          <circle className="pkt" cx="6" cy="20" r="4.5" /><text className="n-sub" x="18" y="24">an order and the events it causes</text>
-          <circle className="pkt pkt--hold" cx="6" cy="42" r="4.5" /><text className="n-sub" x="18" y="46">hold updates for the risk store</text>
-          <circle className="pkt pkt--md" cx="6" cy="64" r="4.5" /><text className="n-sub" x="18" y="68">book changes and trades for the feed</text>
-        </g>
-      ) : null}
       {NODES.map((nd) => {
         const [x, y, w] = pos(nd);
         return (
