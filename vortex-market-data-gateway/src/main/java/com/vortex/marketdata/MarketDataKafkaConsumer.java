@@ -18,6 +18,10 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Set;
+import java.util.IdentityHashMap;
+import java.util.Collections;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,11 +41,12 @@ import java.util.function.IntFunction;
  * updates the views but pushes nothing, so subscribers never see history replayed as if it were live;
  * {@link #caughtUp()} turns true once every partition has reached the end offset it had at start.
  */
-public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
+public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable, MarketDataServiceMain.Feed {
     private final KafkaConsumer<String, byte[]> consumer;
     private final TopicNames topics;
     private final IntFunction<L2OrderBookView> viewFor;
     private final IntFunction<String> symbolNameFor;
+    private final Collection<L2OrderBookView> allViews;
     private final Consumer<String> sink;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong diffs = new AtomicLong();
@@ -55,7 +60,7 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
     /** Single-symbol form: every diff must belong to {@code view}'s symbol. */
     public MarketDataKafkaConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
                                    final L2OrderBookView view, final Consumer<String> sink) {
-        this(bootstrapServers, groupId, topics, id -> view, id -> null, sink);
+        this(bootstrapServers, groupId, topics, id -> view, id -> null, List.of(view), sink);
     }
 
     /** Multi-symbol form: one view per configured symbol; records for unknown symbols are counted and skipped. */
@@ -65,12 +70,13 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
         this(bootstrapServers, groupId, topics, views::get, id -> {
             final SymbolConfig cfg = catalog.byId(id);
             return cfg == null ? null : cfg.symbol();
-        }, sink);
+        }, List.copyOf(views.values()), sink);
     }
 
     private MarketDataKafkaConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
                                     final IntFunction<L2OrderBookView> viewFor,
-                                    final IntFunction<String> symbolNameFor, final Consumer<String> sink) {
+                                    final IntFunction<String> symbolNameFor,
+                                    final Collection<L2OrderBookView> allViews, final Consumer<String> sink) {
         final Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
@@ -82,6 +88,7 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
         this.topics = topics;
         this.viewFor = viewFor;
         this.symbolNameFor = symbolNameFor;
+        this.allViews = allViews;
         this.sink = sink;
     }
 
@@ -104,15 +111,23 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
                 }
             }
             final Map<TopicPartition, Long> target = new HashMap<>(consumer.endOffsets(diffPartitions));
-            caughtUp = reached(target);
+            if (reached(target)) {
+                allViews.forEach(L2OrderBookView::settle);
+                caughtUp = true;
+            }
 
+            final Set<L2OrderBookView> touched = Collections.newSetFromMap(new IdentityHashMap<>());
             while (running.get()) {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
                 final boolean live = caughtUp;
+                touched.clear();
                 for (final ConsumerRecord<String, byte[]> rec : records) {
                     try {
                         if (rec.topic().equals(topics.orderbookDiffs())) {
-                            onDiff(VortexWireCodec.decodeBookDiff(rec.value()), live);
+                            final L2OrderBookView view = onDiff(VortexWireCodec.decodeBookDiff(rec.value()), live);
+                            if (view != null) {
+                                touched.add(view);
+                            }
                         } else {
                             onTrade(VortexWireCodec.decodeTradeExecuted(rec.value()), live);
                         }
@@ -122,8 +137,17 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
                         undecodable.incrementAndGet();
                     }
                 }
-                if (!live) {
-                    caughtUp = reached(target);
+                // A view that got no diff in this whole poll has, as far as can be seen, received all of its last
+                // command: make it visible in snapshots (see L2OrderBookView). Done before "caught up" is
+                // declared, so the first snapshot served is complete.
+                for (final L2OrderBookView view : allViews) {
+                    if (!touched.contains(view)) {
+                        view.settle();
+                    }
+                }
+                if (!live && reached(target)) {
+                    allViews.forEach(L2OrderBookView::settle);
+                    caughtUp = true;
                 }
             }
         } catch (final WakeupException e) {
@@ -136,11 +160,11 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
         }
     }
 
-    private void onDiff(final BookDiffMessage d, final boolean live) {
+    private L2OrderBookView onDiff(final BookDiffMessage d, final boolean live) {
         final L2OrderBookView view = viewFor.apply(d.symbolId());
         if (view == null) {
             skippedUnknownSymbol.incrementAndGet();
-            return;
+            return null;
         }
         view.apply(d);
         diffs.incrementAndGet();
@@ -151,6 +175,7 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
                     .append(",\"qty\":").append(d.newTotalQty()).append(",\"seq\":").append(d.sequence()).append('}');
             sink.accept(sb.toString());
         }
+        return view;
     }
 
     private void onTrade(final TradeExecutedMessage t, final boolean live) {
@@ -197,18 +222,22 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
     }
 
     /** True once the L2 views hold everything that was in the log when this consumer started. */
+    @Override
     public boolean caughtUp() {
         return caughtUp;
     }
 
+    @Override
     public long diffCount() {
         return diffs.get();
     }
 
+    @Override
     public long tradeCount() {
         return trades.get();
     }
 
+    @Override
     public long undecodableCount() {
         return undecodable.get();
     }
@@ -217,14 +246,17 @@ public final class MarketDataKafkaConsumer implements Runnable, AutoCloseable {
      * True if the start of {@code orderbook.diffs} was already deleted when this consumer started: the views
      * may be missing levels. The topic must be kept with infinite retention (see TopicProvisionerMain).
      */
+    @Override
     public boolean truncatedDiffLog() {
         return truncatedDiffLog;
     }
 
+    @Override
     public long skippedUnknownSymbolCount() {
         return skippedUnknownSymbol.get();
     }
 
+    @Override
     public Throwable failure() {
         return failure;
     }
