@@ -4,6 +4,7 @@ import com.vortex.settlement.DoubleEntryLedgerService.AccountBalance;
 import com.vortex.settlement.DoubleEntryLedgerService.AccountKey;
 import com.vortex.settlement.DoubleEntryLedgerService.LedgerEntry;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -19,7 +20,14 @@ import java.util.Set;
  * </ol>
  */
 public final class ReconciliationWorker {
-    public record DriftFinding(String scope, String description, long expected, long actual) {
+    /**
+     * The totals are {@link BigDecimal} because the PostgreSQL columns are {@code NUMERIC}: a damaged balance
+     * may not fit a {@code long}, and that is exactly the balance this finding exists to report.
+     */
+    public record DriftFinding(String scope, String description, BigDecimal expected, BigDecimal actual) {
+        public DriftFinding(final String scope, final String description, final long expected, final long actual) {
+            this(scope, description, BigDecimal.valueOf(expected), BigDecimal.valueOf(actual));
+        }
     }
 
     public record ReconciliationReport(boolean balanced, int accountsChecked, int tradesChecked,

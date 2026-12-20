@@ -91,7 +91,21 @@ class DoubleEntryLedgerServiceTest {
         assertFalse(report.balanced());
         assertEquals(1, report.findings().size());
         assertEquals("ACCOUNT_DRIFT", report.findings().get(0).scope());
-        assertEquals(1_000L, report.findings().get(0).expected());
-        assertEquals(1_001L, report.findings().get(0).actual());
+        assertEquals(1_000L, report.findings().get(0).expected().longValueExact());
+        assertEquals(1_001L, report.findings().get(0).actual().longValueExact());
+    }
+
+    @Test
+    void aDepositThatWouldExceedTheAccountLimitIsRefusedAndStaysDeliverable() {
+        final long max = com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE;
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-1", 10L, "USD", max - 10L);
+        ledger.lockFunds("lock-1", 10L, "USD", max - 20L);
+        org.junit.jupiter.api.Assertions.assertThrows(AccountLimitExceededException.class,
+                () -> ledger.deposit("dep-2", 10L, "USD", 11L));
+        assertEquals(10L, ledger.getBalance(10L, "USD").available());
+        ledger.deposit("dep-2", 10L, "USD", 10L); // the refused event id was not consumed
+        assertEquals(20L, ledger.getBalance(10L, "USD").available());
+        assertEquals(max - 20L, ledger.getBalance(10L, "USD").locked());
     }
 }
