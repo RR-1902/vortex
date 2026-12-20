@@ -104,6 +104,157 @@ class SettlementEventConsumerTest {
         }
     }
 
+    /**
+     * The repository's deferred path with PostgreSQL replaced by two variables, its start time and the event
+     * rows it still has, behind the real {@link DurabilityBarrier}. {@code afterHold} runs after each applied
+     * hold, so a test can let the server crash at an exact point of the batch.
+     */
+    private static final class SimulatedServerLedger implements SettlementLedger {
+        private final DurabilityBarrier barrier = new DurabilityBarrier();
+        private final List<String> calls;
+        private final java.util.Set<String> rowsOnServer = new java.util.HashSet<>();
+        private String serverStartTime = "2026-12-21 08:00:00+00";
+        private java.util.function.Consumer<String> afterHold = eventId -> { };
+
+        SimulatedServerLedger(final List<String> calls) {
+            this.calls = calls;
+        }
+
+        /** PostgreSQL crashed and recovered: a new start time, and every commit not yet on disk is gone. */
+        void crashAndRecover() {
+            serverStartTime = "2026-12-21 08:05:00+00";
+            rowsOnServer.clear();
+        }
+
+        @Override
+        public boolean placeHold(final String eventId, final long orderId, final long accountId, final String asset,
+                                 final long amount) throws SQLException {
+            barrier.observe(serverStartTime); // first round trip of the deferred transaction
+            rowsOnServer.add(eventId);        // its asynchronous commit
+            barrier.committed(eventId);
+            calls.add("deferred hold " + eventId);
+            afterHold.accept(eventId);
+            return true;
+        }
+
+        @Override
+        public void flush() throws SQLException {
+            calls.add("deferred flush");
+            barrier.flush((eventIds, check) -> {
+                long found = 0;
+                for (final String id : eventIds) {
+                    found += rowsOnServer.contains(id) ? 1 : 0;
+                }
+                check.verify(serverStartTime, found);
+                calls.add("synchronous commit");
+            });
+        }
+
+        @Override
+        public SettlementResult settleTrade(final TradeExecutedMessage trade, final SymbolConfig symbol) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long releaseRemaining(final String eventId, final long orderId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean deposit(final String eventId, final long accountId, final String asset, final long amount) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static byte[] hold(final long orderId) {
+        return VortexWireCodec.encodeOrderHold(
+                new OrderHoldMessage("sym-1-hold-" + orderId, orderId, 42L, 1, "BUY", 900L, 1L));
+    }
+
+    private SettlementEventConsumer consumerOn(final SettlementLedger deferredLedger) {
+        return new SettlementEventConsumer(kafka, TOPICS, deferredLedger, durable, Map.of(BTC_USD.symbolId(), BTC_USD),
+                FundsCreditSink.NONE, failureHookRuns::incrementAndGet);
+    }
+
+    /**
+     * The defect: PostgreSQL crashes and recovers after an event's deferred commit, the pool reconnects, the
+     * flush "succeeds" on the new server, and the offsets are committed past an event that no longer exists.
+     */
+    @Test
+    void aDatabaseRestartBetweenApplyAndFlushStopsTheConsumerAndCommitsNoOffsets() {
+        final SimulatedServerLedger server = new SimulatedServerLedger(calls);
+        server.afterHold = eventId -> {
+            if (eventId.endsWith("-12")) {
+                server.crashAndRecover();
+            }
+        };
+        deliver(List.of(Map.entry(EVENTS, hold(11L)), Map.entry(EVENTS, hold(12L))));
+        final SettlementEventConsumer consumer = consumerOn(server);
+
+        assertTimeoutPreemptively(LIMIT, consumer::run);
+
+        assertInstanceOf(IllegalStateException.class, consumer.failure());
+        assertInstanceOf(SQLException.class, consumer.failure().getCause());
+        assertTrue(consumer.failure().getCause().getMessage().contains("restarted"), consumer.failure().getCause().getMessage());
+        assertEquals(List.of("deferred hold sym-1-hold-11", "deferred hold sym-1-hold-12", "deferred flush"), calls,
+                "the flush transaction must not commit");
+        assertEquals(0, kafka.commits.get(), "offsets must not move past events the crash lost");
+        assertEquals(1, failureHookRuns.get());
+    }
+
+    @Test
+    void aDatabaseRestartInTheMiddleOfABatchStopsAtTheNextEventBeforeItIsApplied() {
+        final SimulatedServerLedger server = new SimulatedServerLedger(calls);
+        server.afterHold = eventId -> {
+            if (eventId.endsWith("-21")) {
+                server.crashAndRecover();
+            }
+        };
+        deliver(List.of(Map.entry(EVENTS, hold(21L)), Map.entry(EVENTS, hold(22L)), Map.entry(EVENTS, hold(23L))));
+        final SettlementEventConsumer consumer = consumerOn(server);
+
+        assertTimeoutPreemptively(LIMIT, consumer::run);
+
+        assertInstanceOf(SQLException.class, consumer.failure().getCause());
+        assertEquals(List.of("deferred hold sym-1-hold-21"), calls, "nothing is applied on the restarted server");
+        assertTrue(server.rowsOnServer.isEmpty());
+        assertEquals(0, kafka.commits.get());
+        assertEquals(1L, consumer.appliedCount());
+    }
+
+    /** A crash recovery that keeps the postmaster (same start time) still loses the commits; counting finds out. */
+    @Test
+    void commitsLostWithoutAChangeOfStartTimeStopTheConsumerToo() {
+        final SimulatedServerLedger server = new SimulatedServerLedger(calls);
+        server.afterHold = eventId -> {
+            if (eventId.endsWith("-32")) {
+                server.rowsOnServer.remove("sym-1-hold-31");
+            }
+        };
+        deliver(List.of(Map.entry(EVENTS, hold(31L)), Map.entry(EVENTS, hold(32L))));
+        final SettlementEventConsumer consumer = consumerOn(server);
+
+        assertTimeoutPreemptively(LIMIT, consumer::run);
+
+        assertTrue(consumer.failure().getCause().getMessage().contains("1 of the 2 events"),
+                consumer.failure().getCause().getMessage());
+        assertEquals(0, kafka.commits.get());
+    }
+
+    @Test
+    void anUndisturbedBatchIsVerifiedFlushedAndThenCommitted() {
+        final SimulatedServerLedger server = new SimulatedServerLedger(calls);
+        deliver(List.of(Map.entry(EVENTS, hold(41L)), Map.entry(EVENTS, hold(42L))));
+        final SettlementEventConsumer consumer = consumerOn(server);
+
+        runUntilApplied(consumer, 2);
+
+        assertNull(consumer.failure());
+        assertEquals(List.of("deferred hold sym-1-hold-41", "deferred hold sym-1-hold-42", "deferred flush",
+                "synchronous commit", "kafka commit"), calls);
+        assertEquals(2L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset());
+    }
+
     private final List<String> calls = new ArrayList<>();
     /** Engine events go through "deferred", deposits through "durable"; both views share one set of books. */
     private final DoubleEntryLedgerService books = new DoubleEntryLedgerService(List.of(BTC_USD));
