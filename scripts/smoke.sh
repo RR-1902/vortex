@@ -8,6 +8,7 @@
 # two fresh demo accounts and cancels the orders it leaves resting.
 #
 # Needs: POSIX sh, curl, docker (compose v2). The gateway must run with VORTEX_DEMO_MODE=true.
+# The WebSocket check starts one short-lived container from the application image on the compose network.
 # It restarts the matching container on purpose (the crash-recovery check); SMOKE_SKIP_RESTART=1 skips that.
 #
 # Overrides (defaults match docker-compose.yml):
@@ -127,8 +128,15 @@ check "GET /v1/balances without a token answers 401" "$(http GET "$GATEWAY/v1/ba
 echo "== 4. market data subscriber"
 MD_CONTAINER="$($COMPOSE ps -q market-data 2>/dev/null | head -n 1)"
 if [ -n "$MD_CONTAINER" ]; then
-  # Through the web container, so the nginx WebSocket upgrade is tested too.
-  MSYS_NO_PATHCONV=1 docker exec "$MD_CONTAINER" java -Xmx48m -cp '/app/lib/*' com.vortex.app.service.MarketDataProbe \
+  # The probe is a WebSocket client that needs a JVM. It runs in a throwaway container of the same image on
+  # the compose network, NOT inside the market-data container: a second JVM in there would compete with the
+  # service for the container's memory limit (and can get the service OOM-killed in the middle of the test).
+  # It connects through the web container, so the nginx WebSocket upgrade is tested too.
+  PROBE_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$MD_CONTAINER" 2>/dev/null)"
+  PROBE_NET="$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}' "$MD_CONTAINER" 2>/dev/null | awk '{print $1}')"
+  PROBE_NAME="vortex-$RUN-probe"
+  MSYS_NO_PATHCONV=1 docker run --rm --name "$PROBE_NAME" --network "$PROBE_NET" --memory 256m \
+    -e JAVA_OPTS="-Xmx64m" "${PROBE_IMAGE:-vortex/app:local}" com.vortex.app.service.MarketDataProbe \
     ws://web/ws/market-data "$SYMBOL" 180 > "$TMP/ws.out" 2> "$TMP/ws.err" &
   WS_PID=$!
   if wait_for 90 grep -q CONNECTED "$TMP/ws.out"; then pass "WebSocket connected via nginx (/ws/market-data)"; else fail "WebSocket connected via nginx (/ws/market-data)" "$(cat "$TMP/ws.err" 2>/dev/null | head -n 3)"; fi
@@ -264,6 +272,7 @@ done
 settled() { [ "$(metric "$SETTLEMENT_OPS/metrics" vortex_settlement_consumer_lag)" = "0" ] && [ "$(metric "$RISK_OPS/metrics" vortex_risk_sync_consumer_lag)" = "0" ] && [ "$(metric "$GATEWAY/metrics" vortex_gateway_pending_intents)" = "0" ]; }
 if wait_for 30 settled; then pass "settlement lag, risk-sync lag and pending intents are all 0 at the end"; else fail "settlement lag, risk-sync lag and pending intents are all 0 at the end"; fi
 
+[ -n "${PROBE_NAME:-}" ] && docker rm -f "$PROBE_NAME" > /dev/null 2>&1
 rm -rf "$TMP"
 printf '\n%s checks, %s failed\n' "$CHECKS" "$FAILED"
 [ "$FAILED" -eq 0 ]
