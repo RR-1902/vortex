@@ -66,9 +66,10 @@ public final class OrderIdReplayWindow {
         if (id > maxSeen) {
             // The slots of (maxSeen, id] still hold the bits of ids that just left the window: clear them.
             final long jump = id - maxSeen; // maxSeen >= 0 and id <= Long.MAX_VALUE: cannot overflow
+            // jump == 1 (ids arriving in order, the usual case) needs no clearing: the one slot is set below.
             if (jump >= windowSize) {
                 Arrays.fill(words, 0L);
-            } else {
+            } else if (jump > 1L) {
                 final int from = (int) ((maxSeen + 1L) & slotMask); // maxSeen < id, so +1 cannot overflow
                 final int to = from + (int) jump; // exclusive, may run past the end and wrap
                 if (to <= windowSize) {
