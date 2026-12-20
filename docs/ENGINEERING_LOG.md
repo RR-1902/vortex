@@ -162,4 +162,64 @@ Found while making it run:
   of record.
 - No SLF4J binding was on the classpath, so the Kafka client's own logs were discarded.
 
-<!-- Sections 6+ are appended as each piece of work lands. -->
+## 6. The frontend, twice (2026-12-20 to 21)
+
+**First build.** A static Vite + React + TypeScript site: eight lessons, a playground, a live console, benchmark
+charts and a decision browser. The playground's simulator is a TypeScript port of the Java matching rules and hold
+accounting, tested by mirroring the Java order-book tests and by 40 seeded random runs that assert conservation,
+risk store = ledger, and nothing locked after cancelling everything.
+
+**Redesign.** The owner asked for a far more ambitious design, so the brief changed from restraint to a
+cinematic, dark-first direction. [vortex-web/DESIGN.md](../vortex-web/DESIGN.md) records every design decision as
+choice, alternatives, reason and measurement. The main ones:
+
+- Home is one persistent three.js scene the camera travels through as the page scrolls natively, following a
+  single order from client to ledger. Every object stands for something in the system; the story lives in real
+  DOM text, and the canvas is described rather than relied on.
+- The 3D code is lazy: first-route JavaScript went from 160 kB to 65 kB gzipped while three.js (127 kB) loads only
+  when a 3D view is shown.
+- A quality governor measures frame time and steps down (depth of field, then bloom, then pixel ratio). On the
+  integrated GPU used for testing, 60 fps holds only without bloom, so this is what makes the scene usable there.
+- An audit for generic generated-looking design produced twelve findings, all fixed (card-on-everything, pill
+  navigation, decorative animation unrelated to the simulator, toggle buttons that changed label and state
+  together, reduced motion that only shortened durations, and more).
+- Accessibility was measured, not assumed: axe violations 270 → 0 across 36 route/theme/width combinations,
+  Lighthouse accessibility 100 on every measured page, a scripted keyboard walk of 211 tab stops.
+- The price: Home's Lighthouse performance score fell (72 → 65 mobile) because it now runs a WebGL scene.
+- React Bits components were permitted and considered; none were used, because each effect already existed in a
+  few lines tied to the site's tokens and reduced-motion path, and importing them would have added GSAP, Motion or
+  OGL.
+- Amounts on the Live page are formatted with exact integer arithmetic for any price and quantity scale, and the
+  API client no longer rounds integers above 2^53.
+
+## 7. Verifying the whole thing together (2026-12-21)
+
+After bringing every piece onto one branch:
+
+- **281 JVM tests, 0 failures, 0 skipped**, with every live test against real Kafka, PostgreSQL and Redis; 139
+  frontend tests; clean `npm ci`, build and image builds.
+- **Smoke test 72/72** against the stack built from the final images.
+- **Seen in a browser against the running stack:** the Home scroll world rendering; on the Live page a demo
+  account was created, a sell of 2 at 50.00 filled against resting bids, the book level went from 12 to 10, the
+  tape showed the prints, BTC went 1,000 → 998 and USD 1,000,000.00 → 1,000,100.00, with no console errors.
+- **Load runs** at three target rates ended with every money invariant holding and no request errors.
+
+Mistakes made during verification, kept here because they are how the numbers should be read:
+
+- The first combined test run failed the crash-recovery test. The engine had been killed at offset 511, not
+  halfway. Cause: the test left six output topics to be auto-created, and on a busy machine that outlasted its
+  kill window, so it killed an engine that had barely started and then blamed the snapshot. The test now creates
+  the topics first and stops with a clear message if the engine never reaches the kill point.
+- The first load runs were taken with the matching service still on the smoke test's setting of a snapshot every
+  5 inputs. The engine fell thousands of orders behind. Those runs proved correctness under a badly backed-up
+  engine, but their throughput was discarded and the runs repeated at the default interval, where engine lag was 0.
+- The benchmark machine was not quiet: two unrelated projects were running on it, one using more than a full core,
+  and the broker carried 87 topics from earlier test runs. The recorded numbers say so and are presented as a
+  floor. The matching-core benchmark varied 2.6× across three consecutive runs for the same reason.
+- The gateway was found at 506 MiB of its 512 MiB limit under load; the limit was raised.
+
+What the load runs show about the design: the matching engine kept up with zero lag while settlement built a
+backlog of up to 4,912 events and took 26–36 s to drain. Sustained throughput is bounded by the ledger and by the
+gateway's per-order round trips, exactly as the initial review predicted (finding 7), not by the matching core.
+
+<!-- Sections 8+ are appended as each piece of work lands. -->
