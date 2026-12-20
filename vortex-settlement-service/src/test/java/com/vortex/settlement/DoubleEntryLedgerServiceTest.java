@@ -37,9 +37,6 @@ class DoubleEntryLedgerServiceTest {
         assertEquals(new AccountBalance(200_000L, 0L, 1L), ledger.getBalance(20L, "USD"));
         assertEquals(new AccountBalance(6L, 0L, 3L), ledger.getBalance(20L, "BTC"));
 
-        assertEquals(1, ledger.snapshotOutboxEvents().stream()
-                .filter(e -> "TRADE_SETTLED".equals(e.eventType())).count());
-
         final ReconciliationWorker.ReconciliationReport report = new ReconciliationWorker(ledger).reconcile();
         assertTrue(report.balanced());
         assertEquals(0, report.findings().size());

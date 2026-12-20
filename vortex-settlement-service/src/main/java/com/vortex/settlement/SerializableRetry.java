@@ -4,7 +4,8 @@ import java.sql.SQLException;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * Bounded jittered exponential retry helper for PostgreSQL {@code SERIALIZABLE} transactions.
+ * Bounded jittered exponential retry helper for PostgreSQL transactions. Written for {@code SERIALIZABLE};
+ * the ledger now runs READ COMMITTED with row locks (ADR 0009), where only a deadlock is expected.
  * Retries strictly on transient serialization failure ({@code SQLState 40001}) and deadlock
  * ({@code SQLState 40P01}); all other SQL errors propagate immediately.
  */

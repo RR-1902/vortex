@@ -12,7 +12,7 @@
 
     <artifactId>vortex-settlement-service</artifactId>
     <name>Vortex ACID Settlement Service</name>
-    <description>Double-entry ledger, idempotent Kafka event settlement, outbox, and reconciliation worker</description>
+    <description>Double-entry ledger, idempotent Kafka event settlement and deposits, and reconciliation worker</description>
 
     <dependencies>
         <dependency>

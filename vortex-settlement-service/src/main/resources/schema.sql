@@ -47,18 +47,10 @@ CREATE TABLE IF NOT EXISTS processed_events (
     processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Transactional Outbox for reliable post-commit Redis balance cache synchronization.
-CREATE TABLE IF NOT EXISTS outbox_events (
-    outbox_id BIGSERIAL PRIMARY KEY,
-    aggregate_type VARCHAR(32) NOT NULL,
-    aggregate_id VARCHAR(64) NOT NULL,
-    event_type VARCHAR(32) NOT NULL,
-    payload JSONB NOT NULL,
-    published_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
+-- Removed in ADR 0014: outbox_events was written for every trade and never read (Redis follows the Kafka
+-- event stream instead). Databases created from an earlier version of this file still have it; dropping the
+-- table also drops its index idx_outbox_unpublished.
+DROP TABLE IF EXISTS outbox_events;
 
 -- Remaining unspent hold per order. Placed when the engine logs the order (ORDER_HOLD), reduced by each
 -- trade in the same transaction as the settlement, released to available when the order finishes.
