@@ -126,7 +126,7 @@ main:focus { outline: none; }
 .skip { position: absolute; left: -999px; top: 0; background: var(--accent); color: var(--accent-ink); padding: 0.5rem 0.9rem; z-index: 30; }
 .skip:focus { left: 0.5rem; top: 0.5rem; }
 .site-head { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 92%, transparent); border-bottom: 1px solid var(--line-soft); }
-.site-head--over { --line-strong: #6a74a0; background: rgba(7, 10, 20, 0.82); border-bottom-color: rgba(255, 255, 255, 0.07); color: #eef0fa; --ink: #eef0fa; --ink-2: #a6aed0; --accent: #a3a0ff; --accent-ink: #0a0c1a; --sunk: #04060d; --surface: #0d1222; --line: #2f3960; }
+.site-head--over { --line-strong: #6a74a0; --bg: #070a14; background: #070a14; border-bottom-color: rgba(255, 255, 255, 0.07); color: #eef0fa; --ink: #eef0fa; --ink-2: #a6aed0; --accent: #a3a0ff; --accent-ink: #0a0c1a; --sunk: #04060d; --surface: #0d1222; --line: #2f3960; }
 .site-head__in { max-width: var(--page); margin: 0 auto; padding: 0.55rem var(--gutter); display: flex; align-items: center; gap: 1.25rem; }
 .wordmark { font-family: var(--display); font-weight: 780; font-size: 1.3rem; letter-spacing: -0.04em; color: var(--ink); text-decoration: none; display: flex; align-items: center; gap: 0.45rem; min-height: 2.25rem; }
 .wordmark svg { width: 1.35rem; height: 1.35rem; }
@@ -440,7 +440,10 @@ button.ticket:active { transform: translateY(0) scale(0.97); }
 .story[data-live] .story__poster { opacity: 0; visibility: hidden; transition: opacity 600ms linear, visibility 0s 600ms; }
 .story__scrim { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(90deg, rgba(7, 10, 20, 0.9) 0%, rgba(7, 10, 20, 0.72) 26%, rgba(7, 10, 20, 0) 56%), linear-gradient(0deg, rgba(7, 10, 20, 0.55), rgba(7, 10, 20, 0) 22%); }
 .story__status { position: absolute; left: var(--gutter); bottom: 1rem; margin: 0; font-size: var(--t-micro); color: var(--ink-2); }
-.story__pause { position: absolute; right: 1.25rem; bottom: 1rem; z-index: 2; background: rgba(13, 18, 34, 0.8); }
+.story__pause { position: absolute; right: 0.55rem; bottom: 1rem; z-index: 2; width: 2.5rem; height: 2.5rem; display: grid; place-items: center; border-radius: 50%; border: 1px solid var(--line-strong); background: rgba(13, 18, 34, 0.85); color: var(--ink); cursor: pointer; transition: transform var(--d-fast) var(--e-out); }
+.story__pause:hover { border-color: var(--ink); }
+.story__pause:active { transform: scale(0.94); }
+.story__pause svg { width: 1rem; height: 1rem; }
 /* The copy scrolls over the pinned stage: the track is pulled up by exactly the stage's height. */
 .story__track { position: relative; z-index: 1; pointer-events: none; margin-top: -100vh; margin-top: -100svh; }
 .chapter { display: grid; align-items: center; padding: 5rem max(var(--gutter), calc((100vw - var(--page)) / 2 + var(--gutter))); }
@@ -479,7 +482,7 @@ button.ticket:active { transform: translateY(0) scale(0.97); }
   .chapter { align-items: end; padding: 4rem var(--gutter) 0; }
   .chapter--hero { align-items: end; padding-top: 4rem; }
   /* The copy rides the bottom of the screen for as long as its chapter lasts. */
-  .chapter__copy { position: sticky; bottom: 0; padding-bottom: 7vh; }
+  .chapter__copy { position: sticky; bottom: 0; padding-bottom: 7vh; padding-right: 2.4rem; }
   .chapter__copy h2 { font-size: clamp(1.6rem, 7vw, 2.1rem); }
   .chapter__copy { gap: 0.7rem; }
   .chapter__copy > p { font-size: 0.97rem; line-height: 1.5; }
@@ -488,7 +491,7 @@ button.ticket:active { transform: translateY(0) scale(0.97); }
   .rail button { min-height: 1.5rem; min-width: 1.5rem; justify-content: center; padding: 0; }
   .rail__line { right: calc(0.75rem - 0.5px); }
   .story__status { top: 6.9rem; bottom: auto; }
-  .story__pause { right: auto; left: var(--gutter); bottom: auto; top: 6.6rem; }
+  .story__pause { right: 0.05rem; bottom: auto; top: calc(30% + 6.8rem); }
 }
 
 .home-rest { padding-top: 5rem !important; padding-bottom: 5rem !important; }

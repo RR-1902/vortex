@@ -178,3 +178,16 @@ describe('quality governor on a very slow device', () => {
     expect(g.windows).toBe(1);
   });
 });
+
+describe('quality budgets', () => {
+  it('holds a bloom level at 20 ms a frame but gives up the top level', () => {
+    const top = new QualityGovernor({ start: 0, window: 10, windowMs: 1e9 });
+    for (let i = 0; i < 10; i++) top.sample(23);
+    expect(top.level).toBe(1);
+    const mid = new QualityGovernor({ start: 1, window: 10, windowMs: 1e9, fastMs: 0 });
+    for (let i = 0; i < 100; i++) mid.sample(20.5);
+    expect(mid.level).toBe(1);
+    for (let i = 0; i < 10; i++) mid.sample(30);
+    expect(mid.level).toBe(2);
+  });
+});

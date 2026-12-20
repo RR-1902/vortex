@@ -130,7 +130,7 @@ Post-processing, in order: scene → bloom (threshold 0.82, strength 0.75 to 1.0
 | draw on change | 1 | no | no | stand still; the scene is redrawn only when scroll, the simulator or the window changes |
 
 A level steps down when the mean frame over a window (45 frames, or 1.2 s if that comes first) is above
-21 ms. It tries one level up after four clean windows; a level that proved too slow is never tried again.
+its budget: 21 ms for level 0, 25 ms for the two levels that still have bloom. It tries one level up after four clean windows; a level that proved too slow is never tried again.
 "Draw on change" is entered when the cheapest level still averages over 50 ms, or ten frames in a row take
 over 110 ms.
 
@@ -225,9 +225,25 @@ Each entry: choice → alternatives considered → why → how it was verified.
     Removing the simulated chain needs `modulepreload` links per route at build time, which is a
     `vite.config.ts` change and was out of scope here.
 13. **A pause control for the Home simulator.** Anything that moves by itself for more than five seconds
-    needs one (WCAG 2.2.2). It stops the simulator and the events in flight; scrolling still works.
+    needs one (WCAG 2.2.2). It is the round button under the chapter rail; it stops the simulator and the
+    events in flight, and scrolling still works.
 14. **Fonts: preload the two first-screen files, and metric-matched fallback faces.** Verified: CLS 0 on
     Home, 0 to 0.002 on Playground and the lesson (Lighthouse, both profiles).
+
+15. **No React Bits components.** The owner offered them. Alternatives considered: its text-reveal,
+    cursor and animated-list components. Why not: each effect the design needs already exists here in a few
+    lines of CSS or a few lines of script, tied to the site's tokens and reduced-motion branch; the library's
+    versions lean on GSAP, Motion or OGL, which would add a second animation runtime for no new capability.
+    Nothing was copied from it, so there is no licence to record.
+16. **Each quality level has its own frame budget.** The top level must hold 60 fps (21 ms); the levels with
+    bloom may run at about 40 fps (25 ms) before bloom is dropped, because the grade is most of the look.
+    Verified: at rest the scene now stays on level 1 or 2 on the test machine instead of falling to level 3.
+17. **Live amounts are formatted and parsed as BigInt at the scale of their unit** (`src/live/amounts.ts`):
+    price in 1/priceScale, quantity and base balance in 1/qtyScale, quote balance and a market buy's cap in
+    1/(priceScale × qtyScale). Alternative: keep `number` and `toLocaleString`. Why: quote balances were
+    shown 10^8 times too large for a market with qtyScale 10^8, and balances can exceed 2^53. Verified: 16
+    unit tests, including values above 2^53. Still open: the API client parses JSON into `number`, so a value
+    above 2^53 is already rounded before the page sees it; the page says so when it happens.
 
 ## Measured results
 
@@ -260,8 +276,29 @@ Read honestly: accessibility is up to 100 everywhere and layout shift is gone, b
 performance score did not improve and Home's went down. Home now runs a WebGL scene, and the lazy pages pay
 a simulated extra round trip for their chunk (decision 12).
 
-Frame times and accessibility counts are in the report that accompanied this change and in the commit
-messages; the scripts that produced them are described below.
+Accessibility checks:
+
+| Check | Before | After |
+| :--- | :--- | :--- |
+| axe-core violation nodes, 9 routes × 2 themes × 2 widths (36 runs) | 270 (`heading-order`, `label-content-name-mismatch`, `color-contrast`, `aria-required-children`, `scrollable-region-focusable`) | 0 |
+| Keyboard walk, 7 pages: stops without a visible focus ring, without a name, or covered by another layer | not run | 0 of 211 stops |
+| Focus after navigation; page title | stays on the old link; one title for every page | moves to `<main>`; a title per page |
+| Horizontal overflow at 320, 375, 720 (= 200% zoom of 1440) and 1440 wide, all pages | Benchmarks tables scrolled sideways at 375 | none |
+| Lowest text contrast in the tokens | (not computed) | 4.6:1 (light theme, bid text on its wash); dark theme lowest 6.4:1 |
+
+Frame times (production build; `requestAnimationFrame` intervals; 16.7 ms is the display's refresh):
+
+| What | Result |
+| :--- | :--- |
+| Home, engine chapter, level pinned, 5 s each | level 0: p50 33.3 ms, p95 50.2; level 1: p50 16.9, mean 20.4, p95 33.3; level 2: p50 16.9, mean 20.5, p95 33.6; level 3: p50 16.7, p95 17.1 |
+| Home at rest, governor free, three runs | stays on level 1 or 2 (bloom on): mean 18.8 to 23.4 ms, p50 16.7 to 18.3, p95 33.1 to 37.4 |
+| Home, one 12 s native scroll through the whole story, three runs | mean 18.9 to 21.7 ms, p50 16.7, p95 33.5 to 34.7, worst frame 100 to 600 ms (one stall when a level changes); the governor ended on level 3 each time |
+| Main-thread time per frame inside the scene's callback | 9.6 to 10.1 ms with post-processing, 2.8 ms without |
+| Playground, random flow, 10 s | p50 16.7 ms, p95 16.8, p99 17.0, worst 18.7; 16 React commits in 10 s (one per simulator tick, none per frame); 0 ms of long tasks |
+| Playground, random flow with the 3D tab open, 10 s | p50 16.7 ms, p95 16.9, worst 17.9 |
+
+So on this integrated GPU, with the machine busy, the scene holds 60 fps only without post-processing; with
+bloom it runs at about 50 fps, and depth of field is out of reach. A discrete GPU was not available to test.
 
 ## How things were measured
 
