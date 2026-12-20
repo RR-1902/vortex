@@ -664,18 +664,8 @@ public final class OrderBook {
         clear();
         this.lastProcessedSequence.setRelease(snapshot.lastSequence());
         this.nextTradeId = snapshot.lastTradeId() + 1L;
-        for (final RestingOrderSnapshot o : snapshot.bids()) {
-            if (!addRestingOrder(o.orderId(), o.accountId(), o.side(), o.price(),
-                    o.originalQty(), o.remainingQty(), o.timestampNanos(), snapshot.lastSequence())) {
-                throw new IllegalStateException("Pool exhausted restoring bid order " + o.orderId());
-            }
-        }
-        for (final RestingOrderSnapshot o : snapshot.asks()) {
-            if (!addRestingOrder(o.orderId(), o.accountId(), o.side(), o.price(),
-                    o.originalQty(), o.remainingQty(), o.timestampNanos(), snapshot.lastSequence())) {
-                throw new IllegalStateException("Pool exhausted restoring ask order " + o.orderId());
-            }
-        }
+        restoreSide(snapshot.bids(), snapshot.lastSequence());
+        restoreSide(snapshot.asks(), snapshot.lastSequence());
         final ReplayWindowState window = snapshot.replayWindow();
         if (!window.isEmpty()) {
             replayWindow.restore(window.maxSeen(), window.words());
@@ -691,6 +681,31 @@ public final class OrderBook {
     private void recordRestingIds(final List<RestingOrderSnapshot> orders) {
         for (int i = 0; i < orders.size(); i++) {
             replayWindow.record(orders.get(i).orderId());
+        }
+    }
+
+    /**
+     * A snapshot lists one side best -> worst, FIFO within each price. Levels are re-created worst -> best, so
+     * each one is the new best when it is inserted and the ladder appends it without moving any key; inserting
+     * best -> worst would shift the whole key array for every level (quadratic in depth). Orders within a level
+     * keep their snapshot order, which is their time priority.
+     */
+    private void restoreSide(final List<RestingOrderSnapshot> orders, final long sequence) {
+        int levelEnd = orders.size();
+        while (levelEnd > 0) {
+            final long levelPrice = orders.get(levelEnd - 1).price();
+            int levelStart = levelEnd - 1;
+            while (levelStart > 0 && orders.get(levelStart - 1).price() == levelPrice) {
+                levelStart--;
+            }
+            for (int i = levelStart; i < levelEnd; i++) {
+                final RestingOrderSnapshot o = orders.get(i);
+                if (!addRestingOrder(o.orderId(), o.accountId(), o.side(), o.price(),
+                        o.originalQty(), o.remainingQty(), o.timestampNanos(), sequence)) {
+                    throw new IllegalStateException("Pool exhausted restoring " + o.side() + " order " + o.orderId());
+                }
+            }
+            levelEnd = levelStart;
         }
     }
 
