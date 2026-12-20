@@ -341,6 +341,10 @@ class GatewayHttpApiTest {
         assertError(placeOrder(7L, "k" + keys++, "{\"pad\":\"" + "x".repeat(20_000) + "\"}"), 413, "PAYLOAD_TOO_LARGE");
 
         assertError(send("POST", "/v1/orders", BUY, "Idempotency-Key", "k"), 401, "UNAUTHORIZED");
+        // an anonymous caller is refused before the body is even looked at
+        assertError(send("POST", "/v1/orders", "{}", "Idempotency-Key", "k"), 401, "UNAUTHORIZED");
+        assertError(send("POST", "/v1/orders", "not json"), 401, "UNAUTHORIZED");
+        assertError(send("DELETE", "/v1/orders/abc", null, "Idempotency-Key", "k"), 401, "UNAUTHORIZED");
         assertError(send("POST", "/v1/orders", BUY, "Authorization", token(7L)), 400, "MISSING_IDEMPOTENCY_KEY");
         assertError(placeOrder(7L, "k".repeat(129), BUY), 400, "IDEMPOTENCY_KEY_TOO_LONG");
 

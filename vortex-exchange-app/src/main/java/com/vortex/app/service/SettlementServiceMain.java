@@ -113,7 +113,7 @@ public final class SettlementServiceMain {
                 reconciliation.start(reconcileSeconds);
                 lifecycle.onShutdown("settlement", Duration.ofSeconds(20), consumer::stop);
                 LOG.log(Level.INFO, "settlement service started: group {0}, reconciling every {1} s, ops on port {2}",
-                        group, reconcileSeconds, ops.port());
+                        group, reconcileSeconds, String.valueOf(ops.port()));
                 consumer.run();
             } finally {
                 consumer.close();

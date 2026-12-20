@@ -28,7 +28,22 @@ public final class OpsServer implements AutoCloseable {
     public static final int DEFAULT_PORT = 8082;
     private static final String JSON = "application/json";
 
+    static {
+        enableNoDelay();
+    }
+
     private final HttpServer server;
+
+    /**
+     * The JDK HTTP server writes the response headers and the body separately; with Nagle's algorithm on, the
+     * second write waits for the client's delayed ACK (about 40 ms per request on a kept-alive connection).
+     * The server reads this property once, when its first instance is created.
+     */
+    static void enableNoDelay() {
+        if (System.getProperty("sun.net.httpserver.nodelay") == null) {
+            System.setProperty("sun.net.httpserver.nodelay", "true");
+        }
+    }
 
     public OpsServer(final String host, final int port, final BooleanSupplier healthy, final BooleanSupplier ready,
                      final Supplier<String> metrics) throws IOException {

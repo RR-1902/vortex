@@ -96,6 +96,10 @@ public final class GatewayHttpApi implements AutoCloseable {
         }
     }
 
+    static {
+        OpsServer.enableNoDelay();
+    }
+
     private final Settings settings;
     private final SymbolCatalog catalog;
     private final JwtVerifier jwt;
@@ -240,6 +244,7 @@ public final class GatewayHttpApi implements AutoCloseable {
     // ---- orders ------------------------------------------------------------------------------------------
 
     private Reply submitOrder(final HttpExchange ex) throws IOException, RequestRejected {
+        requireToken(ex);
         final String idemKey = ex.getRequestHeaders().getFirst("Idempotency-Key");
         final OrderCommandMessage cmd = OrderHttp.parseNewOrder(OrderHttp.readBody(ex), idemKey,
                 name -> name == null ? null : catalog.byName(name));
@@ -248,6 +253,7 @@ public final class GatewayHttpApi implements AutoCloseable {
     }
 
     private Reply cancelOrder(final HttpExchange ex, final String idSegment) throws RequestRejected {
+        requireToken(ex);
         final long orderId = OrderHttp.parseOrderId(idSegment);
         final String symbolName = queryParam(ex, "symbol");
         final SymbolConfig symbol;
@@ -299,6 +305,17 @@ public final class GatewayHttpApi implements AutoCloseable {
                     .append(",\"sequence\":").append(o.sequence()).append('}');
         }
         return OrderHttp.json(200, sb.append(']').toString());
+    }
+
+    /**
+     * Refuses a request without a valid token before its body is read or validated, so an anonymous caller
+     * learns nothing from validation messages. The pipeline verifies the token again and applies the
+     * per-account rate limit.
+     */
+    private void requireToken(final HttpExchange ex) throws RequestRejected {
+        if (jwt.verify(ex.getRequestHeaders().getFirst("Authorization"), Instant.now()).isEmpty()) {
+            throw new RequestRejected(401, "UNAUTHORIZED", "a valid, unexpired bearer token is required");
+        }
     }
 
     // ---- reads -------------------------------------------------------------------------------------------
