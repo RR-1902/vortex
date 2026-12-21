@@ -85,7 +85,7 @@ wait_for() { # wait_for <seconds> <command...>
 healthy() { [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$1")" = "200" ]; }
 metric() { curl -s -m 5 "$1" | sed -n 's/^'"$2"'\({[^}]*}\)\{0,1\} \(.*\)$/\2/p' | head -n 1; }
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-psql_q() { MSYS_NO_PATHCONV=1 docker exec "$C_POSTGRES" psql -U "$DB_USER" -d vortex -At -F ' ' -c "$1" 2>> "$OUT/psql.err" | tr -d '\r'; }
+psql_q() { MSYS_NO_PATHCONV=1 docker exec "$C_POSTGRES" psql -U "$DB_USER" -d "${VORTEX_DB_NAME:-vortex}" -At -F ' ' -c "$1" 2>> "$OUT/psql.err" | tr -d '\r'; }
 rcli() { MSYS_NO_PATHCONV=1 docker exec "$C_REDIS" redis-cli "$@" 2>> "$OUT/redis.err" | tr -d '\r'; }
 csv() { printf '%s' "$1" | tr -s ' \n' ',,' | sed 's/^,//; s/,$//'; }
 
