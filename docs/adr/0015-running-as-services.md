@@ -1,6 +1,6 @@
 # ADR 0015: Running as Services — One Image, Fail-Stop Mains, Provisioned Topics
 
-- **Status**: Accepted (extends 0010, 0012, 0013, 0014)
+- **Status**: Accepted (extends 0010, 0012, 0013, 0014; amended by 0017, marked *Amended* in place)
 - **Date**: 2026-12-21
 - **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-exchange-app` (new package `com.vortex.app.service`), `docker-compose.yml`, `Dockerfile`,
@@ -58,12 +58,21 @@ engine from its snapshot, consumers from their committed offsets.
   client's `close()` hangs, so "failed" always becomes "exited".
 
 Start-up is the other half. Services start in any order, so each first connection retries with backoff (0.5 s
-doubling to 10 s) for two minutes, then gives up and exits. `SIGTERM` stops consuming, flushes, commits, saves a
-snapshot (engine) and exits 0.
+doubling to 10 s) for two minutes, then gives up and exits. `SIGTERM` stops consuming, flushes, commits and
+saves a snapshot (engine) before the process ends.
+
+*Amended (ADR 0017):* this said the process "exits 0". It does not: the work above runs inside the JVM's
+shutdown hook, and a JVM that ends because of a signal reports 128 + the signal number, so the exit status
+after `SIGTERM` is **143**. That is a clean stop (compose and Kubernetes treat a container they stopped
+themselves as stopped, whatever the status); a supervisor that restarts on "non-zero" must exclude 143. The
+one job that really exits 0 is `topics`.
 
 Each service serves `GET /health` (the loop is alive), `GET /ready` (connected and caught up) and
 `GET /metrics` (Prometheus text) from a small JDK `HttpServer` (`OpsServer`); the gateway and market data serve
 them on their main port.
+
+*Amended (ADR 0017):* "connected and caught up" was not what `/ready` checked for settlement, risk sync and
+the gateway. What each one means now is listed in the runbook, section 2.
 
 ### 3. Topics are provisioned, and the engine checks the one it depends on
 `TopicProvisionerMain` runs once before the other services (compose: `service_completed_successfully`). It
@@ -166,6 +175,13 @@ This is a demo deployment. It is not production-grade in these ways:
 - **No TLS** in any service; the gateway and the ops ports speak plain HTTP. Terminate TLS in front of them.
 - **No authentication between services** or on Kafka, Redis and the ops ports. Anything on the network can
   publish a deposit to `funds.commands`.
+  *Amended (ADR 0017, H1):* when this was written the compose file published the application ports on
+  loopback and the infrastructure ports (Kafka 9092, PostgreSQL 5432, Redis 6379, Prometheus 9090, Grafana
+  3000) on **all** interfaces, so "anything on the network" included the machine's whole LAN. Every published
+  port is now bound to `127.0.0.1`; inside the compose network nothing changed, and the sentence above still
+  describes it: any container on that network can reach Kafka and Redis without credentials.
+- *Amended (ADR 0017, M1):* Redis runs with `appendonly yes` and `appendfsync always` in compose (it was the
+  image default, `everysec`). ADR 0017 records why and what that does and does not protect against.
 - **One broker, replication factor 1, one Redis, one PostgreSQL** in compose. Losing the broker's disk loses the
   system of record. `min.insync.replicas` only means something from replication factor 3.
 - **Secrets come from environment variables** (`.env`), visible to anyone who can inspect the container.
@@ -180,8 +196,11 @@ This is a demo deployment. It is not production-grade in these ways:
   keys and the order-id sequence cannot; see the runbook.
 - **The reconciliation query scans `accounts` and `ledger_entries`** every pass; it needs an incremental form
   before the ledger is large.
-- **Kafka client logs are discarded**: no SLF4J binding is on the classpath, so only the services' own
-  `System.Logger` lines appear.
+- *Amended (ADR 0017):* this item said "Kafka client logs are discarded: no SLF4J binding is on the
+  classpath". That stopped being true when `slf4j-jdk14` was added to `vortex-exchange-app`: the Kafka,
+  Lettuce and Hikari clients now log through `java.util.logging`, to stderr, next to the services' own
+  `System.Logger` lines, at JUL's default level (INFO and above). What remains open is that nothing
+  configures those levels or formats per service.
 - **`docker kill` is not a crash test of the restart policy**: Docker treats it as a manual stop. The smoke
   test starts the container again itself.
 - **Fractional quantities** need the engine to rescale `price x quantity`, or clients to format quote balances

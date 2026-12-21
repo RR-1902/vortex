@@ -37,6 +37,7 @@ safe**, and the gateway is built around it.
 ### 1. The gateway assigns order ids
 `OrderIdAllocator.next()` returns ids that are global, strictly increasing and never reused: `INCR
 vortex:order-seq` in Redis (shared by every gateway), an `AtomicLong` in the single-node runtime.
+(*Amended:* the Redis sequence is no longer a plain `INCR`; see ADR 0016 section 5 and ADR 0017.)
 *Amended (ADR 0016 §5): the Redis sequence is now `max(current + 1, Redis time in ms × 8)`, computed in
 `order_id.lua`, so that it survives losing the key.* For
 `NEW_ORDER` the pipeline ignores whatever id the client sent; the accepted response carries the assigned id

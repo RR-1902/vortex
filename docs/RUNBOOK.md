@@ -24,11 +24,13 @@ Without Docker, every service is `java -cp '<all jars>' <main class>` with the e
 
 ## 2. Ports and endpoints
 
-Compose publishes the application ports on `127.0.0.1` only.
+Compose publishes every port, application and infrastructure (Kafka 9092, PostgreSQL 5432, Redis 6379,
+Prometheus 9090, Grafana 3000), on `127.0.0.1` only. Kafka and Redis have no authentication: do not change
+that to `0.0.0.0` on a machine that is on a network (ADR 0017, H1).
 
 | Service | Container port | Host | Endpoints |
 | :--- | :--- | :--- | :--- |
-| web (nginx) | 80 | 8088 | the site; `/api/*` to the gateway; `/api/v1/orderbook/*` and `/ws/market-data` to market data |
+| web (nginx) | 80 | 8088 | the site; `/api/*` to the gateway; `/api/v1/orderbook/*` and `/ws/market-data` to market data. `/api/metrics`, `/api/ready` and everything under `/api/v1/admin` answer 404: they are never forwarded |
 | gateway | 8080 | 8080 | the HTTP API; `/health`, `/ready`, `/metrics` |
 | gateway (gRPC) | 9000 | 9000 | `vortex.v1.OrderGatewayService/SubmitOrder` |
 | market-data | 8081 | 8081 | `/v1/orderbook/{symbol}?depth=N`, WebSocket `/ws/v1/orderbook`, `/health`, `/ready`, `/metrics` |
@@ -37,8 +39,19 @@ Compose publishes the application ports on `127.0.0.1` only.
 | risk-sync | 8082 | 8084 | `/health`, `/ready`, `/metrics` |
 
 `/health` is 200 while the service's loop is alive and 503 once it has failed (the process is then about to
-exit). `/ready` is 200 when the service can do its job: the engine has restored its snapshot, market data has
-replayed the book, the gateway's order view follows Kafka and Redis answers.
+exit). `/ready` is 200 when the service can do its job. Exactly:
+
+| Service | `/ready` is 200 when |
+| :--- | :--- |
+| matching | every symbol's engine has restored its snapshot and positioned itself in the log (it is then replaying or live; `vortex_matching_input_lag` says which) |
+| settlement | the consumer holds its two partitions, their start offsets passed the truncation check (6.8), and a poll has returned since. 503 while it is joining the group, after a rebalance took the partitions away, and once it has failed |
+| risk-sync | the same for its one partition |
+| gateway | the order view follows `orders.events`, Redis answers `PING`, **and the order log is writable**: the last order written in the last 10 s succeeded, or, if none was written in that time, a metadata request for `orders.inbound` (cached 5 s) was answered. A gateway that answers every order with 503 is therefore not ready |
+| market-data | the books hold everything that was in the log at start and the diff log is complete. Until then `GET /v1/orderbook/{symbol}` answers `503 BOOK_NOT_READY` (or `BOOK_INCOMPLETE`) with `Retry-After: 1`, and a WebSocket upgrade is refused with 503 |
+
+The compose health checks use `/health`: a container is restarted when its loop has died, not while it is
+catching up. Use `/ready` for anything that routes traffic (a load balancer in front of several gateways or
+market-data instances).
 
 ## 3. Environment reference
 
@@ -49,7 +62,7 @@ Every service fails at start-up, naming the variable, if a value is missing or m
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
 | `VORTEX_KAFKA_BOOTSTRAP` | `localhost:9092` | Kafka bootstrap servers (`kafka:29092` inside compose) |
-| `VORTEX_SYMBOLS` | `BTC-USD:1:BTC:USD:100:100000000` (compose: `BTC-USD:1:BTC:USD:100:1`) | `symbol:symbolId:base:quote:priceScale:qtyScale`, comma-separated. **Must be identical in every service.** See "Units" in ADR 0015 before choosing a `qtyScale` other than 1 |
+| `VORTEX_SYMBOLS` | `BTC-USD:1:BTC:USD:100:100000000` (compose: `BTC-USD:1:BTC:USD:100:1`) | `symbol:symbolId:base:quote:priceScale:qtyScale`, comma-separated. **Must be identical in every service** (the `topics` job included). See "Units" in ADR 0015 before choosing a `qtyScale` other than 1. Refused at start: an asset that would have two different units across symbols (a base asset's unit is `1/qtyScale`, a quote asset's is `1/(priceScale x qtyScale)`; all symbols share one balance per asset), and two symbols that hash to the same partition of `orders.inbound` (the message names a partition count that separates them) |
 | `VORTEX_TOPIC_SUFFIX` | empty | appended to every topic name (an isolated topic set). Identical in every service |
 | `VORTEX_OPS_HOST` / `VORTEX_OPS_PORT` | `0.0.0.0` / `8082` | where matching, settlement and risk-sync serve `/health`, `/ready`, `/metrics` |
 
@@ -77,6 +90,9 @@ Every service fails at start-up, naming the variable, if a value is missing or m
 | `VORTEX_DB_URL` | `jdbc:postgresql://127.0.0.1:5432/vortex` | ledger database |
 | `VORTEX_DB_USER` / `VORTEX_DB_PASSWORD` | `vortex` / required | credentials |
 | `VORTEX_DB_POOL_SIZE` | `4` | connections |
+| `VORTEX_DB_SOCKET_TIMEOUT_SECONDS` | `60` | a read from PostgreSQL that blocks longer fails (hung connection). `0` = no limit |
+| `VORTEX_DB_STATEMENT_TIMEOUT_MS` | `30000` | the server cancels a statement that runs longer. Must be below the socket timeout |
+| `VORTEX_DB_LOCK_TIMEOUT_MS` | `10000` | the server gives up waiting for a row lock (someone's open transaction). Must not exceed the statement timeout. See 6.9 |
 | `VORTEX_REDIS_URL` | `redis://127.0.0.1:6379` | risk store (credited after each deposit commits; read by reconciliation) |
 | `VORTEX_RECONCILE_SECONDS` | `30` | reconciliation period |
 | `VORTEX_RECONCILE_LOOKBACK_SECONDS` | `900` | accounts changed within this window are compared with Redis |
@@ -88,7 +104,7 @@ Every service fails at start-up, naming the variable, if a value is missing or m
 
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
-| `VORTEX_JWT_SECRET` | required, >= 32 bytes | HS256 secret for bearer tokens |
+| `VORTEX_JWT_SECRET` | required, >= 32 bytes | HS256 secret for bearer tokens. Refused: the `.env.example` placeholder or anything containing `change-me`, and a value with fewer than 8 distinct characters. Generate it: `openssl rand -base64 48` |
 | `VORTEX_REDIS_URL` | `redis://127.0.0.1:6379` | rate limits, idempotency keys and intents, order-id sequence, balances and holds |
 | `VORTEX_GATEWAY_HOST` / `VORTEX_GATEWAY_PORT` | `0.0.0.0` / `8080` | HTTP listener |
 | `VORTEX_GRPC_PORT` | `9000` | gRPC listener; `0` = off |
@@ -97,18 +113,30 @@ Every service fails at start-up, naming the variable, if a value is missing or m
 | `VORTEX_DEMO_TOKEN_TTL_SECONDS` | `3600` | life of a demo token |
 | `VORTEX_DEMO_FUNDING_TIMEOUT_MS` | `5000` | how long a demo session waits for its deposit to reach Redis before answering 503 |
 | `VORTEX_DEMO_SESSIONS_PER_MINUTE` | `30` (compose: `60`) | per client address; also limits admin-token attempts |
-| `VORTEX_ADMIN_TOKEN` | unset | enables `POST /v1/admin/deposits` (header `X-Admin-Token`); >= 16 characters |
-| `VORTEX_TRUST_FORWARDED_FOR` | `false` (compose: `true`) | take the client address from `X-Real-IP`. Only when every request comes through your proxy |
+| `VORTEX_ADMIN_TOKEN` | unset | enables `POST /v1/admin/deposits` (header `X-Admin-Token`); >= 16 characters, not a placeholder. Not reachable through the web container (nginx answers 404 for `/api/v1/admin`): call the gateway directly |
+| `VORTEX_ALLOW_DEMO_WITH_ADMIN` | `false` | the gateway refuses to start with demo mode **and** an admin token unless this is `true` |
+| `VORTEX_MAX_DEPOSIT_AMOUNT` | `1000000000000000` (10^15) | the largest amount one deposit may carry; larger is `400 AMOUNT_TOO_LARGE` |
+| `VORTEX_TRUSTED_PROXIES` | empty | CIDR blocks (or single addresses) of the reverse proxies whose `X-Real-IP` header names the client, e.g. `172.28.0.10/32`. From any other peer the header is ignored. Per-address limits count an IPv6 client by its /64. Replaces `VORTEX_TRUST_FORWARDED_FOR`, which the gateway now refuses when `true` |
 | `VORTEX_RATE_LIMIT_PER_SECOND` | `200` | order requests per account per second |
 | `VORTEX_READ_RATE_LIMIT_PER_SECOND` | `50` | balance / order-list reads per account per second |
-| `VORTEX_ORDER_ACK_TIMEOUT_MS` | `5000` | how long an order waits for Kafka's acknowledgement before 503 |
+| `VORTEX_ORDER_ACK_TIMEOUT_MS` | `5000` | how long an order waits for Kafka's acknowledgement before 503. Checked at start together with the next one and `VORTEX_INTENT_STALE_SECONDS` (6.10) |
+| `VORTEX_MAX_ORDER_RATE` | `8000` | order ids per second the deployment is sized for. The engine's replay window (2^20 ids) spans `2^20 / max(this, 8000)` seconds; the gateway refuses to start unless `VORTEX_INTENT_STALE_SECONDS` + 1 s + the ack timeout is shorter |
 | `VORTEX_IDEMPOTENCY_TTL_SECONDS` | `86400` | how long a finished request's response is replayed for its key |
 | `VORTEX_INTENT_STALE_SECONDS` | `30` | age at which the sweeper resumes an unfinished request |
-| `VORTEX_ORDER_VIEW_PER_ACCOUNT` / `VORTEX_ORDER_VIEW_MAX_ACCOUNTS` | `200` / `10000` | bounds of the in-memory "recent orders" view |
-| `VORTEX_ORDER_ID_FLOOR` | `0` | at start, raise the order-id sequence to at least this (never lowers it). See 6.5 |
+| `VORTEX_ORDER_VIEW_PER_ACCOUNT` / `VORTEX_ORDER_VIEW_MAX_ACCOUNTS` | `100` / `2000` | bounds of the in-memory "recent orders" view. Worst case their product times about 200 bytes: 40 MB at the defaults |
+| `VORTEX_ORDER_ID_FLOOR` | `0` | at start, raise the order-id sequence to at least this (never lowers it). Rarely needed now: see 6.5 |
 
 **market-data** (`MarketDataServiceMain`): `VORTEX_MD_HOST` (`0.0.0.0`), `VORTEX_MD_PORT` (`8081`),
-`VORTEX_MD_WORKERS`.
+`VORTEX_MD_WORKERS`, `VORTEX_MD_MAX_CONNECTIONS` (`10000`; more are closed on accept),
+`VORTEX_MD_HANDSHAKE_TIMEOUT_SECONDS` (`10`; a connection that sends no complete request in that time is
+closed), `VORTEX_MD_IDLE_TIMEOUT_SECONDS` (`60`; a silent subscriber is pinged after this and closed after
+twice this without an answer).
+
+**HTTP servers of the other services** (JDK `HttpServer`): a request must arrive within 30 s, a response must
+finish within 120 s, an idle kept-alive connection is closed after 30 s and at most 4,096 connections are
+open per server. These are JVM system properties set at start-up; override them in `JAVA_OPTS`
+(`-Dsun.net.httpserver.maxReqTime=...`, `-Dsun.net.httpserver.maxRspTime=...`,
+`-Djdk.httpserver.maxConnections=...`). There is no per-address connection limit.
 
 **loadgen** (`LoadGeneratorMain`): see section 5.
 
@@ -128,13 +156,19 @@ Every service fails at start-up, naming the variable, if a value is missing or m
 | `vortex_ledger_drift_accounts` | settlement | balances that are not the sum of their ledger entries. **Must be 0.** Any other value is a ledger bug or a manual edit |
 | `vortex_risk_ledger_mismatch_accounts` | settlement | balances that differ between PostgreSQL and Redis and have not moved for 3 passes. **Must be 0.** Details at `/reconciliation` and in the log at ERROR |
 | `vortex_reconcile_passes_total`, `vortex_reconcile_errors_total`, `vortex_reconcile_last_pass_timestamp_seconds` | settlement | reconciliation is running. A stale timestamp means the two gauges above are stale too |
-| `vortex_risk_sync_events_applied_total`, `vortex_risk_sync_consumer_lag`, `vortex_risk_sync_failures_total` | risk-sync | as for settlement. While this lags, Redis shows holds that are already spent, so accounts can place less than they own, never more |
+| `vortex_risk_sync_events_applied_total`, `vortex_risk_sync_consumer_lag`, `vortex_risk_sync_failures_total` | risk-sync | as for settlement. While this lags, Redis shows holds that are already spent, so accounts can place less than they own, never more. A failure here is often a trade gap: see 6.7 |
+| `vortex_risk_sync_trades_already_applied_total` | risk-sync | trades skipped because Redis had them already. Rises after a risk-sync or engine restart (redelivery, replay); a steady rise otherwise means something republishes old trades |
 | `vortex_gateway_http_requests_total{route,status}` | gateway | traffic and errors by route. 503 on `POST /v1/orders` means Kafka or Redis is unreachable |
 | `vortex_gateway_pending_intents` | gateway | requests accepted but not finished. Returns to 0 within `VORTEX_INTENT_STALE_SECONDS`; if it stays up see 6.4 |
+| `vortex_gateway_order_id_rate_per_second`, `vortex_gateway_order_id_max_rate_per_second` | gateway | order ids consumed per second of Redis time over the last ~10 s, all gateways together, and `VORTEX_MAX_ORDER_RATE`. 8000 is the clock's own rate. **Alert when the first exceeds the second**: see 6.10 |
+| `vortex_gateway_order_id_lead`, `vortex_gateway_replay_window_remaining_seconds`, `vortex_gateway_latest_publish_seconds` | gateway | how far the id sequence is ahead of the clock, how long an id allocated now stays inside the engine's replay window, and how late this gateway may publish. **Alert when `remaining` is not comfortably above `latest_publish`** |
+| `vortex_gateway_order_id_warnings_total` | gateway | the gateway logged a WARN about either of the two |
+| `vortex_gateway_order_log_ready` | gateway | 1 if the order log took the last recent write (or answers the probe); 0 makes `/ready` 503 |
 | `vortex_gateway_intents_resumed_total`, `..._recovered_total`, `..._resume_failures_total`, `vortex_gateway_intent_sweep_errors_total` | gateway | the recovery sweeper at work. Non-zero `resumed` after a gateway crash or a Kafka outage is expected |
 | `vortex_gateway_demo_sessions_total`, `vortex_gateway_deposits_published_total` | gateway | funds entering through this gateway |
 | `vortex_gateway_order_view_accounts`, `vortex_gateway_order_view_events_total` | gateway | the in-memory order view; resets to 0 on restart by design |
 | `vortex_market_data_caught_up`, `..._diffs_applied_total`, `..._connected_clients`, `..._broadcast_messages_total` | market-data | 1 when the books are current; WebSocket fan-out |
+| `vortex_market_data_open_connections`, `..._connections_rejected_total`, `..._connections_timed_out_total`, `..._subscribers_refused_total` | market-data | open TCP connections; connections closed for exceeding `VORTEX_MD_MAX_CONNECTIONS`; closed for sending no request or not answering a ping; upgrades refused with 503 because the book was not ready |
 
 Prometheus (`observability/prometheus.yml`) scrapes all five services by compose service name; the Grafana
 dashboard `Vortex Exchange Overview` uses exactly these names.
@@ -189,8 +223,13 @@ The offset was not committed and the event will be delivered again on restart; i
 ```
 
 `docker compose logs settlement | grep 'stopped at'` gives the event type, its id, the topic-partition and the
-offset. The stack trace under it gives the cause. Read the record itself with
-`kafka-console-consumer.sh --topic settlement.events --partition 0 --offset 91244 --max-messages 1`.
+offset. The stack trace under it gives the cause. Read the record itself (it is binary; this shows that it
+exists and how large it is) with
+
+```sh
+docker exec vortex-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:29092 \
+  --topic settlement.events --partition 0 --offset 91244 --max-messages 1
+```
 
 **Then:**
 - *The cause is the environment* (database down, disk full, a constraint from a half-applied migration): fix
@@ -198,6 +237,11 @@ offset. The stack trace under it gives the cause. Read the record itself with
 - *The cause is the event* (a hold the account cannot cover, an unknown symbol id): something upstream is
   wrong. Check that every service has the same `VORTEX_SYMBOLS`, that `settlement.events` has one partition,
   and that the deposit which should have funded the account is in `funds.commands`.
+- *The cause is `AccountLimitExceededException`* on a `FUNDS_DEPOSIT`: the deposit would take the account's
+  available + locked above 2,305,843,009,213,693,951 (`Long.MAX_VALUE / 4`, the most any store holds for one
+  account). The gateway refuses deposits above `VORTEX_MAX_DEPOSIT_AMOUNT`, so this record was written to
+  `funds.commands` by something else, or the account really has received that much. It is an event that can
+  never be applied: decide it as below.
 
 **Never skip it** by moving the consumer group's offset past the event. Every later event for that account
 builds on it: the hold's trades would spend funds the ledger never locked, the release would release nothing,
@@ -232,30 +276,44 @@ and recreated, or the service points at the wrong cluster. Do not delete the sna
 
 ### 6.3 Redis is lost
 **What was in it:** available and locked balances (`bal:*`), one hold per open order (`hold:*`), order-id
-tombstones, applied-trade and credited-deposit markers, idempotency keys with their intents, rate-limit
-windows, and two counters: the order-id sequence (`vortex:order-seq`) and the demo account sequence.
+tombstones (`ordseen:*`), the per-symbol mark of the last trade applied (`risk:last-trade`), the
+credited-deposit markers (`credited:*`), what each admin deposit's event id was first used for
+(`deposit-id:*`), idempotency keys with their intents, rate-limit windows, and two sequences: order ids
+(`vortex:order-seq`) and demo account ids (`vortex:demo-account-seq`).
 
-**What that means:** the gateway accepts nothing useful (every account reads as empty), and when it does, the
-order-id sequence starts again at 1 (see 6.5). Open orders are still in the book and still locked in the
-ledger, but Redis has no hold for them.
+**What that means:** the gateway accepts nothing useful (every account reads as empty). Open orders are still
+in the book and still locked in the ledger, but Redis has no hold for them. The two sequences are not the
+problem they used to be: both follow the clock and restart above every id they issued before (6.5).
+
+**A partial loss is the more likely case, and it is loud.** Redis runs with `appendfsync always` in compose, so
+an acknowledged write is on disk before the script that made it returns. With a weaker setting (`everysec`,
+the Redis default), or after a restore from a backup, Redis can be *behind* the Kafka offsets its consumers
+have committed: the risk-sync group has committed past trades whose effects Redis no longer has. The next
+trade then finds the symbol's mark more than one id behind and risk-sync stops with a `TRADE GAP` (6.7); it
+does not carry on with wrong balances. `appendfsync always` protects against a process or host crash. It does
+not protect against losing the volume, restoring an old copy, or `FLUSHALL`.
 
 **How to think about rebuilding.** The ledger is the authority for money:
 - `accounts(available, locked)` is exactly what `bal:<account>:<asset>` must be once the two consumers have
   caught up.
 - `order_holds(order_id, account_id, asset, remaining)` is what each `hold:<orderId>` must be.
 
-So a rebuild is: stop the gateway; let settlement drain (`vortex_settlement_consumer_lag` = 0); write `bal:*`
-from `accounts` and `hold:*` from `order_holds`; set `vortex:order-seq` above every order id ever issued
-(`VORTEX_ORDER_ID_FLOOR`, 6.5); reset the risk-sync group's offset to the end of `settlement.events` (its
-events are already reflected in the ledger you copied from); start the gateway.
+So a rebuild is: stop the gateway and risk-sync; let settlement drain (`vortex_settlement_consumer_lag` = 0);
+write `bal:*` from `accounts` and `hold:*` from `order_holds`; leave the two sequences alone (they heal
+themselves; `VORTEX_ORDER_ID_FLOOR` is only for the cases in 6.5); reset the risk-sync group's offset to the
+end of `settlement.events` (its events are already reflected in the ledger you copied from); start risk-sync
+and the gateway. `risk:last-trade` is empty after this, and that is right: a symbol without a mark accepts
+whatever trade comes first and counts on from there.
 
 **Be clear about what this does not restore:** idempotency keys (a client retrying an old request with its old
-key will create a second order), the applied-trade markers (do not replay `settlement.events` into Redis after
-copying balances, or trades apply twice), and requests that were mid-flight.
+key will create a second order), the trade marks and deposit markers (do not replay `settlement.events` or
+`funds.commands` into Redis after copying balances, or trades and deposits apply twice), the deposit event-id
+bindings (a reused event id is again accepted and silently dropped by the ledger), and requests that were
+mid-flight.
 
 **There is no tool for this yet.** The steps above are a procedure to script and rehearse, not something that
-has been run. Until it exists, protect Redis like a database: AOF with `appendfsync everysec` or stronger, a
-replica, backups.
+has been run. Until it exists, protect Redis like a database: AOF with `appendfsync always`, a replica,
+backups of the volume.
 
 ### 6.4 Intents stuck pending
 **Looks like:** `vortex_gateway_pending_intents` stays above 0; `vortex_gateway_intent_resume_failures_total`
@@ -273,48 +331,200 @@ itself. It cannot while the thing it needs is down:
 - Neither rising and the gauge still up: a gateway was stopped and no other is running the sweeper. Start one.
 
 Do not delete intents from Redis (`idem:pending`) by hand: an intent that reserved funds and is deleted leaves
-a hold that nothing will ever release. They expire by themselves after 24 hours, which is also the longest
-funds can stay reserved for a request that can never finish.
+a hold that nothing will ever release.
 
-### 6.5 The order-id sequence must never go backwards
-Order ids come from `INCR vortex:order-seq` in Redis. Holds, hold tombstones, ledger event ids
-(`sym-<id>-hold-<orderId>`, `...-release-<orderId>`) and the engine's replay window are all keyed by order id.
-If the counter is reset (Redis lost, flushed, restored from an old backup) new orders get ids that were used
-before, and:
+**What 24 hours does and does not bound.** An intent expires 24 hours after it was claimed, finished or not.
+That is how long the *intent* lives, not how long funds stay reserved:
 
-- the ledger treats their hold and release events as already processed and skips them;
-- the engine rejects them as `DUPLICATE_ORDER_ID` or `STALE_ORDER_ID`, so the orders die, or worse are matched
-  with no hold recorded in the ledger.
+- An intent that is resumed successfully within those 24 hours ends in an order (its hold then follows the
+  order) or in a rejection (no hold). This is every intent on a system whose Kafka and Redis come back.
+- An intent that reaches its 24 hours **unfinished** can no longer be resumed by anyone, and if funds were
+  reserved for it, **their hold has no expiry**: `hold:<orderId>` stays, the account's `locked` stays, and no
+  order exists that could ever release it. Nothing bounds that but a person. It takes every resume attempt
+  failing for 24 hours (the sweeper tries each pending intent roughly every `VORTEX_INTENT_STALE_SECONDS`), so
+  in practice it means the order log or Redis was unreachable from every gateway for a day.
 
-**Before starting a gateway on a Redis that might be behind,** find the highest id ever issued and set the
-floor above it:
+So alert long before: `vortex_gateway_pending_intents > 0` for more than a few minutes, or
+`increase(vortex_gateway_intent_resume_failures_total[10m]) > 0` together with it, is an incident with a
+23-hour deadline. There is no metric yet for "a hold older than a day whose order was never logged"; it would
+have to compare `hold:*` with `orders.inbound`, and is the right next gauge to add. Until then a missed
+deadline shows up afterwards as an account whose Redis `locked` exceeds what the ledger has locked for it
+(the ledger never saw an `ORDER_HOLD` for an order that was never logged): a confirmed entry in
+`vortex_risk_ledger_mismatch_accounts`, but only once the ledger touches that account again, because
+reconciliation compares accounts the ledger changed recently. The repair is to release that hold by hand (`release_balance.lua` on
+`hold:<orderId>`), after checking in `orders.inbound` that the order was never logged.
+
+### 6.5 The order-id sequence, and when it can still repeat an id
+Order ids come from `order_id.lua` on the key `vortex:order-seq`: `next = max(current + 1, floor)`, where the
+floor follows Redis' own clock at 8,000 ids per second (one id every 125 microseconds). While the key exists
+this is a counter; if the key is lost, flushed or restored from an old backup, the next id is "now", which is
+above everything issued earlier. Ids are 14-digit numbers that jump with the clock; gaps are normal. (Before
+ADR 0016 this was `INCR`, which restarted at 1. That is no longer true.)
+
+Holds, hold tombstones, ledger event ids (`sym-<id>-hold-<orderId>`, `...-release-<orderId>`) and the engine's
+replay window are all keyed by order id, so an id issued twice is still serious: the ledger treats the second
+order's hold and release events as already processed, and the engine rejects it as `DUPLICATE_ORDER_ID` or
+`STALE_ORDER_ID`. The floor prevents that **provided**:
+
+- between the last id issued before the loss and the first allocation after it, at least as much time passes
+  as the sequence was ahead of the clock (`vortex_gateway_order_id_lead` ids, at 125 microseconds each; 0 when
+  ids were issued more slowly than 8,000 a second) plus one step of 125 microseconds. Any real loss (a
+  restart, a restore, a failover) takes far longer; and
+- the Redis server's clock did not go backwards across the loss (a failover to a replica with a slower clock
+  counts).
+
+The cases that are **not** covered, and for which `VORTEX_ORDER_ID_FLOOR` still exists:
+
+- the sequence was far ahead of the clock when the key was lost (a sustained rate above 8,000 ids per second:
+  `vortex_gateway_order_id_lead` was large), and the gateway comes back within that lead;
+- the new Redis' clock is behind the old one's.
+
+**In those cases, before starting a gateway,** find the highest id ever issued and set the floor above it:
 
 ```sql
 SELECT GREATEST((SELECT COALESCE(MAX(order_id), 0) FROM order_holds),
                 (SELECT COALESCE(MAX(GREATEST(buy_order_id, sell_order_id)), 0) FROM trades));
 ```
 
-`order_holds` only keeps open orders, so also check the end of `orders.inbound` if in doubt, and add a generous
+`order_holds` only keeps open orders, so also check the end of `orders.inbound` if in doubt, and add a
 margin; ids only need to be unique and increasing, not dense. Then start the gateway with
 `VORTEX_ORDER_ID_FLOOR=<that number>`. It raises the sequence if it is lower and never lowers it, so it is safe
-to leave set.
+to leave set. Raising it far above the clock shortens the replay window in time until the clock has caught up
+(6.10): add a margin of thousands, not of billions.
+
+The demo account sequence (`vortex:demo-account-seq`) works the same way at one id per millisecond: demo
+account ids are milliseconds since 1970, or one more than the last.
 
 ### 6.6 The Kafka log is lost but PostgreSQL survives
-The compose broker keeps its log inside the container: recreating the container deletes it. PostgreSQL and
-Redis have volumes and keep everything.
+The compose broker keeps its log in the `kafka_data` volume; PostgreSQL and Redis have volumes too. Recreating
+a container loses nothing. The log is lost only with its volume (`docker compose down -v`,
+`docker volume rm`, a dead disk).
 
+- The settlement and risk-sync services refuse to start if their groups' offsets survived somewhere while the
+  topics are new and empty: the committed offset is beyond the end of the log (`OffsetAheadOfLogException`,
+  6.8). In a single-broker compose stack the offsets live in the same volume and are lost with the log, so do
+  not count on this.
 - If the engine's snapshot volume survived, the engine refuses to start (`SnapshotAheadOfLogException`). Good.
-- If the snapshot is gone too, the engine starts from an empty log and numbers its trades from 1 again
-  (`(symbolId << 40) | n`). The ledger and Redis have already processed `sym-<id>-trade-<n>` and **skip the
-  new trades as duplicates**: orders show FILLED, balances do not move, holds are never released. Nothing
-  fails loudly. Reconciliation will not see it either, because both stores skip the same events.
+- If the snapshot is gone too, everything starts: the engine from an empty log, numbering its trades from 1
+  again (`(symbolId << 40) | n`). The ledger and Redis have already processed trade ids `1..n` and **skip the
+  new trades as duplicates**. For each such trade neither side is debited or credited, in either store. The
+  orders still end (FILLED, or CANCELLED later), and that terminal event **does release their holds**, in
+  both stores: the funds come back to the accounts as if the orders had never traded. So nothing stays
+  locked; what is wrong is that orders show FILLED and no money moved. Nothing fails loudly, and
+  reconciliation does not see it, because both stores skipped the same events and still agree.
 
 So after losing a symbol's log: do not restart that symbol on the same `symbolId` against the same ledger.
 Either restore the log, or retire the symbol id and configure a new one in `VORTEX_SYMBOLS` (every service),
 after releasing the old symbol's open holds as in 6.2 step 4. For a throwaway local stack, `docker compose
 --profile app down -v` removes all three stores together, which is consistent.
 
-### 6.7 Quick checks
+### 6.7 Risk sync stopped on a trade gap
+**Looks like:** risk-sync restarts every few seconds; `vortex_risk_sync_failures_total` is 1 before each exit;
+one ERROR line:
+
+```
+Risk sync consumer stopped at settlement.events-0 offset 88213: TRADE GAP in the risk store for symbol id 1:
+the last trade applied is 1099511631875 and the next one delivered is 1099511631877; trades
+1099511631876..1099511631876 (1) never arrived. Trade 1099511631877 was NOT applied. ...
+```
+
+**Why it stops:** a symbol's trades are numbered consecutively and Redis keeps the last id it applied. A trade
+further ahead than "last + 1" means trades in between never reached Redis. If it were applied, the mark would
+move past them and they would be skipped as "already applied" when they do arrive: wrong balances, silently,
+for ever. So it is refused and the consumer stops at it, without committing.
+
+**Which of the three causes:**
+
+1. *The trades are not in `settlement.events`.* The engine lost output between two records. A failed send
+   cannot cause this any more (the engine aborts its producer at the first failure, ADR 0017 M3), which
+   leaves broker-side loss: an unclean leader election, a truncated or recreated topic. Check whether the
+   missing trade ids are in the ledger (`SELECT trade_id FROM trades WHERE trade_id BETWEEN ... AND ...`). If
+   the ledger has them, it is cause 2 or 3. If it does not, the ledger is missing them too (it does not check
+   for gaps) and this is an incident for both stores: restart the matching service, which replays from its
+   last snapshot and publishes the trades after it again. They land *after* the gap record in the log, so
+   rewind risk-sync as in cause 2 once they are there; if the missing trades are older than the engine's last
+   snapshot they are gone from every source but the input log, and the engine has to be restarted without its
+   snapshot (it then replays `orders.inbound` from offset 0 and publishes everything again).
+2. *Redis is behind the consumer's offset* (it lost acknowledged writes in a crash without `appendfsync
+   always`, or was restored from a backup). The trades are in the log, before the committed offset. Stop
+   risk-sync and move its group back to an offset before the first missing trade (to the beginning is always
+   safe: trades at or below each symbol's mark are skipped, hold releases are idempotent):
+   ```sh
+   docker exec vortex-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server kafka:29092 \
+     --group vortex-risk-sync-settlement.events --topic settlement.events --reset-offsets --to-earliest --execute
+   ```
+   Then start it. A rollback that also lost deposits or reservations is 6.3, not this.
+3. *Somebody moved the group's offset forward.* Move it back, as in 2.
+
+**Never** make it pass by editing `risk:last-trade`, unless you have established that the skipped trades must
+not be applied to Redis (for example because the balances were rebuilt from the ledger, 6.3, in which case
+delete the symbol's field so the next trade becomes its first).
+
+The same ERROR line with `RISK STORE INCONSISTENT` means a hold claims more than its account has locked:
+something wrote to Redis outside the scripts, or it was partly restored. With `above the account limit`, a
+credit would take one account above `Long.MAX_VALUE / 4`. Both are for a person to look at; neither is retried
+into success.
+
+### 6.8 Settlement or risk-sync refuses to start: the topic is truncated
+**Looks like:** the service exits at start with `Refusing to start the settlement consumer on
+settlement.events-0: it has no committed offset, so it must apply the log from offset 0, but the log now begins
+at offset B` (or `it must resume at offset A but the log now begins at offset B`, or `its committed offset A is
+beyond the end of the log`).
+
+**Why:** both consumers run with `auto.offset.reset=none`. The alternatives hide data loss: `earliest` starts
+at whatever record is left, `latest` at the end; every skipped event is a wrong balance. The rules are the
+engine's (6.2): start at the committed offset; with none, start at offset 0, which must still exist.
+
+**Do:** stop the retention that deleted the records (run the `topics` job; find out who changed the topic).
+Restore the topic from a replica or a backup if you can. If you cannot, the stores this consumer feeds are
+missing the deleted events and have to be rebuilt from a source that includes them, and only then may the
+group's offset be set, deliberately and in writing. "Beyond the end of the log" means the topic was lost and
+recreated, or the service points at the wrong cluster: see 6.6.
+
+### 6.9 Settlement crash-loops on "lock timeout" or "statement timeout"
+**Looks like:** `Settlement consumer stopped at ...` with `ERROR: canceling statement due to lock timeout`
+(SQLSTATE 55P03), `... due to statement timeout` (57014) or a socket read timeout; the service restarts and
+stops again at the same event.
+
+**Why:** every ledger connection has a lock timeout (10 s), a statement timeout (30 s) and a socket timeout
+(60 s). Something holds a row lock on `accounts` or `order_holds` (almost always a person's `psql` session with
+an open transaction), or the database is too slow, or the connection is dead. Without the timeouts the consumer
+would wait for ever with `/health` still green; with them it fails where you can see it, and recovers by
+itself once the cause is gone.
+
+**Do:** find the blocker and end it.
+
+```sql
+SELECT pid, usename, state, xact_start, left(query, 80) FROM pg_stat_activity
+ WHERE state LIKE 'idle in transaction%' OR wait_event_type = 'Lock' ORDER BY xact_start;
+SELECT pg_terminate_backend(<pid>);
+```
+
+### 6.10 Orders rejected `STALE_ORDER_ID` after the client was told 202
+**Looks like:** an order in `GET /v1/orders` with `"status":"REJECTED","rejectReason":"STALE_ORDER_ID"` for an
+id the gateway accepted; the gateway log has `ORDER IDS ARE n AHEAD OF THE CLOCK` or `allocated at n per
+second, above the configured maximum`; `vortex_gateway_order_id_warnings_total` rises.
+
+**What happened:** the engine remembers the last 2^20 order ids. Ids advance with the clock at 8,000 a second
+even when nobody trades, so those 2^20 ids are **at most** 131 seconds, and fewer when ids are allocated
+faster than the clock (at 40,000 a second, 26 seconds). The order's command reached the log later than that
+after its id was allocated, behind newer orders: its first publish failed and the retry or the recovery
+sweeper published it too late. The engine refused it and that refusal released its hold, so no funds are
+stuck. The client, however, was answered 202 by the resume that published it. The order view is where it
+learns the truth; that is why the rejection is shown there (unless the view already holds a finished state
+for that id: a late second copy of an order that did run is not news about it).
+
+**It is prevented, not just reported:** the gateway does not start unless stale threshold + 1 s + ack timeout
+fits the window at `VORTEX_MAX_ORDER_RATE`. It can still happen when
+
+- the real rate is above `VORTEX_MAX_ORDER_RATE` (the first WARN): raise the variable to the real rate; the
+  gateway then tells you whether your timeouts still fit, and you shorten them or reduce the load;
+- the order log was unreachable for longer than the window: every order that was waiting is published too
+  late when it returns. Nothing to configure; this is what a two-minute Kafka outage costs.
+
+A client that sees this rejection places the order again, with a new Idempotency-Key.
+
+### 6.11 Quick checks
 
 | Symptom | Look at |
 | :--- | :--- |
@@ -324,3 +534,11 @@ after releasing the old symbol's open holds as in 6.2 step 4. For a throwaway lo
 | `GET /v1/orders` is empty after a gateway restart | expected: the view is in memory and starts at "now" |
 | A service exits at once with `must have exactly 1` | `settlement.events` or `funds.commands` was created with several partitions; it has to be recreated |
 | A service exits at once naming a variable | fix that variable |
+| The gateway exits at once with `VORTEX_TRUST_FORWARDED_FOR=true is no longer supported` | set `VORTEX_TRUSTED_PROXIES` to your proxy's address instead |
+| The gateway exits at once with `VORTEX_DEMO_MODE=true and VORTEX_ADMIN_TOKEN are both set` | unset one, or set `VORTEX_ALLOW_DEMO_WITH_ADMIN=true` on a test stack |
+| Matching or `topics` exits at once with `these symbols share a partition` | two symbols hash to one partition of `orders.inbound`; the message names a partition count that separates them (new deployments only) |
+| A service exits at once with `would be counted in two different units` | `VORTEX_SYMBOLS` gives one asset two units; make the scales agree |
+| `GET /v1/orderbook/...` answers 503 `BOOK_NOT_READY` | market data is still replaying the diff log; `vortex_market_data_caught_up` turns 1 when it is done |
+| Every demo visitor is rate-limited together | they all arrive from the proxy's address: `VORTEX_TRUSTED_PROXIES` does not include it |
+| `POST /v1/admin/deposits` answers 409 `EVENT_ID_REUSED` | that event id was already used for a different account, asset or amount; the first deposit stands |
+| A 503 `GATEWAY_STATE_UNAVAILABLE` on an order | Redis did not answer while the request was being registered. It may still be executed (the sweeper finishes registered requests); retrying with the same Idempotency-Key returns the outcome and cannot execute it twice |
