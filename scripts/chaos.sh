@@ -5,7 +5,8 @@
 #
 #   sh scripts/chaos.sh                      every scenario, in order
 #   sh scripts/chaos.sh s5_kill_postgres     one scenario (any number of names)
-#   sh scripts/chaos.sh list                 the scenario names (the last two only run when named)
+#   sh scripts/chaos.sh list                 the scenario names (the last four only run when named)
+#   sh scripts/chaos.sh s10_lose_redis       Redis emptied (FLUSHALL in vortex-redis) and rebuilt from the ledger
 #   sh scripts/chaos.sh reset                move the app services to a fresh topic suffix + symbol id (clean book)
 #   sh scripts/chaos.sh snapshot_interval 500    recreate matching with that VORTEX_SNAPSHOT_INTERVAL
 #
@@ -51,8 +52,9 @@ OUT="${CHAOS_OUT:-${TMPDIR:-/tmp}/vortex-$RUN}"
 
 SCENARIOS="s0_baseline s1_kill_matching s1b_crash_matching_supervised s2_kill_settlement s3_kill_risk_sync s4_kill_gateway s5_kill_postgres s6_kill_redis s7_kill_kafka s8a_pause_settlement s8b_pause_kafka s9_kill_everything"
 
-# Runnable by name only: s7b takes seven minutes and has not been run yet; probe_loadgen leaves orders behind.
-EXTRA_SCENARIOS="s7b_kill_kafka_long s7c_output_rejected probe_loadgen"
+# Runnable by name only: s7b takes seven minutes and has not been run yet; probe_loadgen leaves orders behind;
+# s10 empties the project's Redis (FLUSHALL) and needs an image that contains the rebuild tool.
+EXTRA_SCENARIOS="s7b_kill_kafka_long s7c_output_rejected probe_loadgen s10_lose_redis"
 
 FAILED=0
 CHECKS=0
@@ -121,6 +123,10 @@ restore_all() {
   done
   for _s in $APP_SERVICES web; do
     _c="$(container_of "$_s")"; [ -n "$_c" ] || continue
+    # s10 emptied Redis and the rebuild has not run: starting these now would trade on empty balances.
+    if [ "${REDIS_LOST:-0}" = "1" ]; then
+      case "$_s" in gateway|settlement|risk-sync) info "restore: NOT starting $_s: Redis was emptied and not rebuilt (run the rebuild first: docs/CHAOS.md, s10)"; continue ;; esac
+    fi
     [ "$(docker inspect -f '{{.State.Paused}}' "$_c" 2>/dev/null)" = "true" ] && { docker unpause "$_c" > /dev/null 2>&1; info "restore: unpaused $_s"; }
     case "$(state_of "$_c")" in running|restarting) ;; *) docker start "$_c" > /dev/null 2>&1; info "restore: started $_s" ;; esac
   done
@@ -700,6 +706,122 @@ probe_loadgen() {
   info "open orders the generator left behind (ledger holds with remaining > 0): $(psql_q "SELECT count(*) FROM order_holds WHERE remaining > 0 AND account_id IN ($(csv "$LG_IDS"))")"
   info "load generator stderr tail: $(grep -v '^$' "$D/loadgen.err" | tail -n 4 | cut -c1-400 | tr '\n' '|')"
   CHAOS_KEEP=1; finish_scenario "$_f0"
+}
+
+# ---- s10: Redis is lost and rebuilt from the ledger ---------------------------------------------------------------
+# Load, then a quiet system: traffic stopped, gateway / settlement / risk-sync stopped. Then this project's Redis
+# loses everything (FLUSHALL, inside the vortex-redis container only), the risk store is rebuilt from the ledger with
+# the rebuild tool (RiskStoreRebuildMain, compose service risk-rebuild), everything is started again, and fresh load
+# trades against the orders that were resting across the loss. The usual independent checks judge the end state.
+redis_is_ours() { # the Redis container is this compose project's own, and nothing else's
+  _n="$(docker inspect -f '{{.Name}}' "$C_REDIS" 2>/dev/null)"
+  _p="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$C_REDIS" 2>/dev/null)"
+  _v="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$C_REDIS" 2>/dev/null)"
+  REDIS_IDENTITY="name $_n, project $_p, service $_v"
+  [ "$_n" = "/vortex-redis" ] && [ -n "$PROJECT" ] && [ "$_p" = "$PROJECT" ] && [ "$_v" = "redis" ]
+}
+# rebuild_run <name> [args...]: the rebuild tool, retried while it only says "not quiet yet" (a stopped consumer's
+# group can take a moment to empty). Sets REBUILD_EXIT; the report is $D/<name>.json.
+rebuild_run() {
+  _rn="$1"; shift; _try=0
+  while :; do
+    $COMPOSE --profile tools run --rm -T risk-rebuild com.vortex.app.service.RiskStoreRebuildMain "$@" < /dev/null > "$D/$_rn.json" 2> "$D/$_rn.err"
+    REBUILD_EXIT=$?
+    _try=$((_try + 1))
+    if [ "$REBUILD_EXIT" = "3" ] && grep -q '"status" : "NOT_QUIET"' "$D/$_rn.json" && [ "$_try" -lt 12 ]; then sleep 5; continue; fi
+    return 0
+  done
+}
+rebuild_summary() { tr -d '\n ' < "$D/$1.json" | sed -n 's/.*"written":\({[^}]*}\).*/\1/p'; }
+s10_lose_redis() {
+  SCN=s10_lose_redis; D="$OUT/$SCN"; mkdir -p "$D"; : > "$D/accts.all"; LG_IDS=""; rm -f "$OUT/stop"
+  _f0="$FAILED"; T0="$(now_utc)"
+  printf '\n== %s  (%s, load: driver before and after the loss)\n' "$SCN" "$T0"
+  if ! wait_for 180 all_ready || ! wait_for 120 drained; then
+    fail "precondition: every service ready and drained" "$(lags)"; finish_scenario "$_f0"; return
+  fi
+  if ! book_empty; then
+    fail "precondition: the book is empty" "$(book | cut -c1-300) -- run: sh scripts/chaos.sh reset"; finish_scenario "$_f0"; return
+  fi
+  if redis_is_ours; then pass "the Redis container is this project's own ($REDIS_IDENTITY)"; else
+    fail "the Redis container is this project's own" "$REDIS_IDENTITY (expected /vortex-redis of project $PROJECT): nothing is flushed"; finish_scenario "$_f0"; return; fi
+  info "restart counts before: $(restart_counts)"
+  sentinels_place || { finish_scenario "$_f0"; return; }
+
+  # 1. Load before the loss. Every unknown outcome is settled now, while the idempotency keys still exist.
+  driver_start 40 || { finish_scenario "$_f0"; return; }
+  driver_wait
+  driver_reconcile
+  settle "before the loss"
+  grep -v -- '-sent-' "$D/final.req" > "$D/final.before"
+  _ids="$(ids_of "$D/accts.all")"; JUDGE_IDS="$_ids"
+  if wait_for 60 stores_agree; then pass "before the loss: Redis = PostgreSQL for all $(printf '%s\n' $_ids | wc -l | tr -d ' ') accounts"; else
+    fail "before the loss: Redis = PostgreSQL" "$(printf '%s' "$REDIS_VIEW" | head -n 4 | tr '\n' ';')"; fi
+  _bal0="$(redis_balances "$_ids")"; _holds0="$(redis_holds "$_ids")"
+  # shellcheck disable=SC2086
+  _hb0="$(redis_hold_sum "$BASE" $_ids)"; _hq0="$(redis_hold_sum "$QUOTE" $_ids)"
+  _open0="$(psql_q "SELECT count(*) FROM order_holds WHERE remaining > 0 AND account_id IN ($(csv "$_ids"))")"
+  info "before the loss: $_holds0 live holds in Redis ($BASE $_hb0, $QUOTE $_hq0), $_open0 open orders in the ledger"
+
+  # 2. A quiet system: no traffic (the driver has finished), nothing that writes to Redis or the ledger.
+  for _s in gateway settlement risk-sync; do
+    if docker stop -t 30 "$(container_of "$_s")" > /dev/null 2>&1; then pass "docker stop of $_s at $(now_utc)"; else fail "docker stop of $_s"; fi
+  done
+  # The tool must exist in the image, see a quiet system and a consistent ledger before anything is destroyed:
+  # a dry run over the intact Redis must answer 4 (every key it would write is still there).
+  rebuild_run rebuild-dry --dry-run
+  if [ "$REBUILD_EXIT" = "4" ]; then pass "dry run before the loss: quiet, ledger consistent, Redis still full (exit 4)"; else
+    fail "dry run before the loss: quiet, ledger consistent, Redis still full (exit 4)" "exit $REBUILD_EXIT: $(tr -d '\n' < "$D/rebuild-dry.json" | cut -c1-600) $(tail -n 3 "$D/rebuild-dry.err" | tr '\n' ' ' | cut -c1-300)"
+    for _s in settlement risk-sync gateway; do start_container "$_s"; done
+    finish_scenario "$_f0"; return
+  fi
+
+  # 3. The loss.
+  REDIS_LOST=1
+  if [ "$(rcli FLUSHALL)" = "OK" ] && [ "$(rcli DBSIZE)" = "0" ]; then pass "FLUSHALL in vortex-redis at $(now_utc): DBSIZE 0"; else
+    fail "FLUSHALL in vortex-redis" "DBSIZE $(rcli DBSIZE)"; fi
+
+  # 4. The rebuild.
+  rebuild_run rebuild
+  if [ "$REBUILD_EXIT" = "0" ]; then pass "the risk store was rebuilt from the ledger (exit 0): $(rebuild_summary rebuild)"; REDIS_LOST=0; else
+    fail "the risk store was rebuilt from the ledger (exit 0)" "exit $REBUILD_EXIT: $(tr -d '\n' < "$D/rebuild.json" | cut -c1-800) $(tail -n 3 "$D/rebuild.err" | tr '\n' ' ' | cut -c1-300)"
+    finish_scenario "$_f0"; return
+  fi
+  info "rebuild report: order id floor $(num "$(tr -d '\n ' < "$D/rebuild.json")" orderIdFloor), warnings $(tr -d '\n' < "$D/rebuild.json" | sed -n 's/.*"warnings" : \(\[[^]]*\]\).*/\1/p' | cut -c1-300)"
+  # The same tool again over its own result: refused without --force (exit 4).
+  rebuild_run rebuild-again
+  check "a second rebuild without --force is refused because Redis is no longer empty (exit 4)" "$REBUILD_EXIT" 4
+
+  # 5. The rebuilt store is what was lost: balances to the unit, live holds by count and by amount.
+  check "rebuilt balances = the balances just before the loss (every account, both assets)" "$(redis_balances "$_ids")" "$_bal0"
+  check "rebuilt live holds = the live holds just before the loss (count)" "$(redis_holds "$_ids")" "$_holds0"
+  # shellcheck disable=SC2086
+  check "rebuilt hold amounts = before the loss ($BASE / $QUOTE)" "$(redis_hold_sum "$BASE" $_ids) $(redis_hold_sum "$QUOTE" $_ids)" "$_hb0 $_hq0"
+
+  # 6. Start everything again; then fresh load, with new accounts, against the orders that rested across the loss.
+  for _s in settlement risk-sync gateway; do start_container "$_s"; done
+  settle "after the rebuild"
+  driver_start 40 || { finish_scenario "$_f0"; return; }
+  driver_wait
+  driver_reconcile
+  cat "$D/final.before" >> "$D/final.req"
+  _dup="$(awk '$3 == "P" && $8 == "202" { if (($9 in k) && k[$9] != $1) print $9, k[$9], $1; k[$9] = $1 }' "$D/final.req")"
+  if [ -z "$_dup" ]; then pass "no order id issued after the rebuild repeats one issued before it"; else
+    fail "no order id issued after the rebuild repeats one issued before it" "$(printf '%s' "$_dup" | head -n 5 | tr '\n' ';')"; fi
+  settle "after the fresh load"
+
+  # 7. The usual verdict, over every account of both phases.
+  JUDGE_IDS="$(ids_of "$D/accts.all")"
+  if wait_for 30 sentinels_in_book; then pass "the 6 sentinel levels are still exactly what market data serves"; else
+    fail "the 6 sentinel levels are still exactly what market data serves" "want$SENT_LEVELS | book: $(book | cut -c1-400)"; fi
+  if wait_for 45 book_vs_ledger; then pass "engine book = market data: asks $MD_ASK $BASE = the ledger's open $BASE holds; bids $MD_BID <= open $QUOTE holds $PG_QUOTE"; else
+    book_vs_ledger; fail "engine book = market data" "market data asks $MD_ASK bids $MD_BID | ledger holds $BASE $PG_BASE $QUOTE $PG_QUOTE"; fi
+  cancel_open
+  settle "after the final cancels"
+  judge "$JUDGE_IDS"
+  driver_judge
+  printf '%s\n' $JUDGE_IDS >> "$OUT/all-accounts"
+  finish_scenario "$_f0"
 }
 
 # ---- maintenance ------------------------------------------------------------------------------------------------

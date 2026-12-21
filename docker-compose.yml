@@ -298,6 +298,23 @@ services:
       VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:-}
     mem_limit: 512m
 
+  # Rebuilds the Redis risk store from the PostgreSQL ledger after Redis was lost (profile "tools"; runbook 6.3).
+  # It refuses to run while settlement or risk-sync is running or behind, while an engine has unprocessed orders,
+  # and when Redis already holds any key it would write (add --force to overwrite; it reports what it overwrote):
+  #   docker compose --profile app --profile tools run --rm risk-rebuild
+  #   docker compose --profile app --profile tools run --rm risk-rebuild com.vortex.app.service.RiskStoreRebuildMain --dry-run
+  risk-rebuild:
+    <<: *vortex-app
+    profiles: ["tools"]
+    restart: "no"
+    command: ["com.vortex.app.service.RiskStoreRebuildMain"]
+    environment:
+      <<: *vortex-env
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
+      VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:?Set VORTEX_DB_PASSWORD in your environment or .env}
+    mem_limit: 768m
+
 volumes:
   kafka_data:
   postgres_data:

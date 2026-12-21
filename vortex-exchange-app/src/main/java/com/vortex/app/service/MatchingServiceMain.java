@@ -57,6 +57,15 @@ public final class MatchingServiceMain {
     private MatchingServiceMain() {
     }
 
+    /**
+     * The consumer group a symbol's engine commits its progress under. The engine resumes from its snapshot, not
+     * from this offset; the offset says how far it has applied the log with its outputs flushed (the risk-store
+     * rebuild requires it to be at the end).
+     */
+    static String groupId(final TopicNames topics, final SymbolConfig symbol) {
+        return "vortex-matching-" + topics.ordersInbound() + "-" + symbol.symbolId();
+    }
+
     /** One symbol's engine and the thread it runs on. */
     private static final class SymbolEngine {
         final SymbolConfig symbol;
@@ -118,8 +127,7 @@ public final class MatchingServiceMain {
             for (final SymbolConfig symbol : catalog.all()) {
                 final KafkaEventPublisher publisher = new KafkaEventPublisher(bootstrap, topics);
                 final KafkaMatchingConsumerLoop loop = Startup.connect("matching consumer for " + symbol.symbol(),
-                        () -> new KafkaMatchingConsumerLoop(bootstrap,
-                                "vortex-matching-" + topics.ordersInbound() + "-" + symbol.symbolId(),
+                        () -> new KafkaMatchingConsumerLoop(bootstrap, groupId(topics, symbol),
                                 topics.ordersInbound(), -1, symbol.symbolId(), symbol.symbol(), snapshots, publisher,
                                 snapshotInterval, orderCapacity, priceLevels));
                 engines.add(new SymbolEngine(symbol, publisher, loop));
