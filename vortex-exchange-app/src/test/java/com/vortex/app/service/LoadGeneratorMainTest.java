@@ -76,6 +76,8 @@ class LoadGeneratorMainTest {
         final AtomicInteger faultsInjected = new AtomicInteger();
         /** Decides per request; the argument is "POST /v1/orders", "DELETE /v1/orders", "GET /v1/balances", ... */
         volatile java.util.function.Function<String, Fault> faults = route -> Fault.NONE;
+        /** Until this {@code System.nanoTime()}, settlement's /metrics cannot be read. */
+        volatile long settlementMetricsDownUntil = Long.MIN_VALUE;
         static final long USD = 100_000_000L;
         static final long BTC = 1_000L;
 
@@ -95,6 +97,10 @@ class LoadGeneratorMainTest {
             final String method = ex.getRequestMethod();
             final String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             final String route = method + " " + (path.startsWith("/v1/orders/") ? "/v1/orders" : path);
+            if (path.equals("/settlement/metrics") && System.nanoTime() < settlementMetricsDownUntil) {
+                ex.close(); // a settlement that is restarting: its metrics cannot be read
+                return;
+            }
             if (path.startsWith("/metrics") || path.equals("/settlement/metrics")) {
                 reply(ex, 200, "vortex_matching_input_lag 0\nvortex_settlement_consumer_lag 0\n"
                         + "vortex_risk_sync_consumer_lag 0\n");
@@ -342,6 +348,33 @@ class LoadGeneratorMainTest {
         assertEquals(0, out.path("invariants").path("ordersWithUnknownOutcome").asInt(-1));
         System.out.printf("[F1] flaky gateway: %d faults injected, %d orders placed, all cancelled; errors %s%n",
                 gateway.faultsInjected.get(), gateway.orderOfKey.size(), out.path("errors"));
+    }
+
+    /**
+     * Chaos run of ADR 0020, s2_kill_settlement: settlement was restarting when the load ended, its lag could not be
+     * read, and the generator declared the run drained from the other two lags, then compared Redis with a ledger
+     * that was still catching up. A configured lag that cannot be read is not zero.
+     */
+    @Test
+    void aLagThatCannotBeReadIsNotDrained() throws Exception {
+        gateway = new FakeGateway();
+        final LoadGeneratorMain lg = generator(Map.of());
+        final long[] firstOrder = {Long.MAX_VALUE};
+        gateway.faults = route -> {
+            if (route.equals("POST /v1/orders") && firstOrder[0] == Long.MAX_VALUE) {
+                firstOrder[0] = System.nanoTime();
+                // the load lasts 2 s from about here; settlement's metrics stay unreadable 2.5 s beyond it
+                gateway.settlementMetricsDownUntil = firstOrder[0] + 4_500_000_000L;
+            }
+            return Fault.NONE;
+        };
+        gateway.settlementMetricsDownUntil = Long.MAX_VALUE; // and from the start until the first order
+        final ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        lg.run(new PrintStream(stdout, true, StandardCharsets.UTF_8));
+        final JsonNode drain = JSON.readTree(stdout.toString(StandardCharsets.UTF_8)).path("drain");
+        assertTrue(drain.path("drained").asBoolean(), drain.toString());
+        assertTrue(drain.path("millisFromLoadEndToZeroLag").asLong() >= 1_500L,
+                "drained only once settlement's lag could be read again: " + drain);
     }
 
     /** The gateway is gone for good when the load stops: the run fails, but says so in its JSON. */
