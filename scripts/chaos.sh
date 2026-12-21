@@ -318,12 +318,14 @@ loadgen_start() { # loadgen_start <measured seconds>
     fail "load generator started" "$(tail -n 3 "$D/loadgen.err" 2>/dev/null | tr '\n' ' ')"; return 1
   fi
   _seq1="$(rcli get vortex:demo-account-seq)"
-  if [ "$(( _seq1 - _seq0 ))" != "$LG_ACCOUNTS" ]; then
-    fail "the load generator's accounts are the $LG_ACCOUNTS demo ids allocated while it started" "sequence went $_seq0 -> $_seq1: someone else is creating demo sessions"; return 1
+  # Demo account ids follow the clock (ADR 0017), so they are not consecutive: take the accounts that were
+  # funded while the generator started, i.e. the ids in (seq0, seq1] that have a balance in Redis.
+  LG_IDS="$(rcli --scan --pattern 'bal:*' | cut -d: -f2 | sort -un | awk -v lo="$_seq0" -v hi="$_seq1" '$1 > lo && $1 <= hi' | tr '\n' ' ')"
+  _n="$(printf '%s' "$LG_IDS" | wc -w | tr -d ' ')"
+  if [ "$_n" != "$LG_ACCOUNTS" ]; then
+    fail "the load generator's accounts are the $LG_ACCOUNTS demo accounts funded while it started" "found $_n accounts with ids in ($_seq0, $_seq1]: someone else is creating demo sessions"; return 1
   fi
-  LG_IDS=""; _a=$((_seq0 + 1))
-  while [ "$_a" -le "$_seq1" ]; do LG_IDS="$LG_IDS $_a"; _a=$((_a + 1)); done
-  info "load generator: $LG_ACCOUNTS accounts ($((_seq0 + 1))..$_seq1), $LG_RATE req/s on $LG_CONNECTIONS connections, 5 s warm-up + $1 s"
+  info "load generator: $LG_ACCOUNTS accounts ($LG_IDS), $LG_RATE req/s on $LG_CONNECTIONS connections, 5 s warm-up + $1 s"
 }
 loadgen_wait() { # loadgen_wait <max seconds>
   _end=$(( $(date +%s) + $1 ))
@@ -766,7 +768,10 @@ if [ -s "$OUT/all-accounts" ]; then
   _p0="$(metric "$SETTLEMENT_OPS/metrics" vortex_reconcile_passes_total)"
   three_passes() { [ "$(( $(metric "$SETTLEMENT_OPS/metrics" vortex_reconcile_passes_total) - _p0 ))" -ge 3 ]; }
   if wait_for 200 three_passes; then recon_check "$(tr '\n' ' ' < "$OUT/all-accounts")"; else fail "three reconciliation passes ran after the last scenario" "vortex_reconcile_passes_total $_p0 -> $(metric "$SETTLEMENT_OPS/metrics" vortex_reconcile_passes_total)"; fi
-  check "vortex_risk_ledger_mismatch_accounts" "$(metric "$SETTLEMENT_OPS/metrics" vortex_risk_ledger_mismatch_accounts)" 0
+  # Exchange-wide this counts every recently touched account, including ones the JVM live tests write to the
+  # ledger only (they share this database), so it is reported, not judged; recon_check above is the verdict
+  # for the accounts this run created.
+  info "vortex_risk_ledger_mismatch_accounts (whole database) = $(metric "$SETTLEMENT_OPS/metrics" vortex_risk_ledger_mismatch_accounts)"
   check "vortex_ledger_drift_accounts" "$(metric "$SETTLEMENT_OPS/metrics" vortex_ledger_drift_accounts)" 0
   if all_ready && drained; then pass "every service is ready and drained"; else fail "every service is ready and drained" "$(lags)"; fi
 fi
