@@ -33,6 +33,8 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
     public static final Duration DEFAULT_ORDER_SEEN_TTL = Duration.ofDays(7);
     /** Hash of per-symbol high-water marks: field = symbol id, value = last applied trade id (19 digits). */
     public static final String LAST_TRADE_KEY = "risk:last-trade";
+    /** Hash of the fingerprint of each symbol's last applied trade (field = symbol id; see {@link BalanceHoldStore#tradeFingerprint}). */
+    public static final String LAST_TRADE_HASH_KEY = "risk:last-trade-hash";
 
     private static final String MAX_BALANCE = String.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
 
@@ -183,9 +185,11 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
                 LAST_TRADE_KEY,
                 holdKey(buyOrderId), holdKey(sellOrderId),
                 balanceKey(buyerAccountId, quoteAsset), balanceKey(sellerAccountId, baseAsset),
-                balanceKey(sellerAccountId, quoteAsset), balanceKey(buyerAccountId, baseAsset)};
+                balanceKey(sellerAccountId, quoteAsset), balanceKey(buyerAccountId, baseAsset), LAST_TRADE_HASH_KEY};
         final String[] args = {String.valueOf(notional), String.valueOf(qty), String.valueOf(symbolId),
-                paddedTradeId(tradeId), paddedTradeId(tradeId - 1L), MAX_BALANCE};
+                paddedTradeId(tradeId), paddedTradeId(tradeId - 1L), MAX_BALANCE,
+                BalanceHoldStore.tradeFingerprint(tradeId, buyOrderId, sellOrderId, buyerAccountId, sellerAccountId,
+                        notional, qty)};
         final List<Object> res = eval(Script.APPLY_TRADE, keys, args);
         final String mark = String.valueOf(res.get(3));
         final long lastApplied = mark.isEmpty() ? 0L : Long.parseLong(mark);
@@ -195,6 +199,8 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
             case 0 -> TradeStatus.ALREADY_APPLIED;
             case 2 -> TradeStatus.GAP;
             case 3 -> TradeStatus.BALANCE_LIMIT_EXCEEDED;
+            case 4 -> TradeStatus.MISMATCH;
+            case 5 -> TradeStatus.INCONSISTENT;
             default -> throw new IllegalStateException("apply_trade.lua returned unknown status " + code);
         };
         return new TradeResult(status, lastApplied);

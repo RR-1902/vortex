@@ -92,8 +92,9 @@ The procedure of [runbook 6.3](RUNBOOK.md), scripted, between two loads:
    *before* the loss, because idempotency keys do not survive it. Wait until drained. Record what Redis says for
    every account (balances, live holds by count and amount) and check it equals the ledger.
 2. `docker stop` (graceful) of gateway, settlement and risk-sync. Matching and market data keep running.
-3. A dry run of the rebuild tool (`docker compose ... run --rm risk-rebuild ... --dry-run`) must answer exit 4:
-   the tool is in the image, the system is quiet, the ledger is consistent and Redis still holds every key. On any
+3. A dry run of the rebuild tool (`docker compose ... run --rm risk-rebuild ... --dry-run`) must refuse because
+   Redis is still full: exit 5 (idempotency keys are there, which the ledger cannot account for) or 4 (only keys
+   it would write). That shows the tool is in the image, the system is quiet and the ledger is consistent. On any
    other answer the scenario starts the services again and stops **without** flushing anything.
 4. Only if the Redis container is this project's own (`/vortex-redis`, the compose project's label, service
    `redis`): `redis-cli FLUSHALL` inside it, then `DBSIZE` must be 0.

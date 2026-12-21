@@ -119,6 +119,72 @@ public final class RedisRebuildTarget implements RebuildTarget, AutoCloseable {
         return n;
     }
 
+    @Override
+    public List<String> foreignState(final java.util.Set<String> plannedHolds,
+                                     final java.util.function.LongPredicate accountInScope, final int limit) {
+        final List<String> out = new ArrayList<>();
+        final var sync = plain.sync();
+        for (final String key : keys("hold:*")) {
+            if (out.size() >= limit) {
+                return out;
+            }
+            if (!plannedHolds.contains(key)) {
+                final Long account = parseAccount(sync.hget(key, "accountId"));
+                if (account == null || accountInScope.test(account)) {
+                    out.add(key + " (account " + account + "): a hold the ledger has no open order for");
+                }
+            }
+        }
+        for (final String key : keys("idem:*")) {
+            if (out.size() >= limit) {
+                return out;
+            }
+            final Long account = accountOfIdempotencyKey(key);
+            if (account != null) {
+                if (accountInScope.test(account)) {
+                    out.add(key + ": an idempotency key (its request may be an intent that would be resumed)");
+                }
+            } else if ("zset".equals(sync.type(key))) {
+                for (final String member : sync.zrange(key, 0, -1)) {
+                    final Long a = accountOfIdempotencyKey(member);
+                    if (a == null || accountInScope.test(a)) {
+                        out.add(key + " lists " + member + ": a pending intent");
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** {@code idem:<account>:<key>} names its account; any other {@code idem:*} key is an index. */
+    static Long accountOfIdempotencyKey(final String key) {
+        final String[] parts = key.split(":", 3);
+        return parts.length == 3 && "idem".equals(parts[0]) ? parseAccount(parts[1]) : null;
+    }
+
+    private static Long parseAccount(final String s) {
+        if (s == null || s.isEmpty() || s.length() > 19 || !s.chars().allMatch(Character::isDigit)) {
+            return null;
+        }
+        try {
+            return Long.parseLong(s);
+        } catch (final NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private List<String> keys(final String pattern) {
+        final List<String> out = new ArrayList<>();
+        ScanCursor cursor = ScanCursor.INITIAL;
+        final ScanArgs args = ScanArgs.Builder.matches(pattern).limit(1_000L);
+        do {
+            final KeyScanCursor<String> page = plain.sync().scan(cursor, args);
+            out.addAll(page.getKeys());
+            cursor = page;
+        } while (!cursor.isFinished());
+        return out;
+    }
+
     private void flushAndAwait(final List<RedisFuture<?>> sent) {
         pipelined.flushCommands();
         final long deadline = System.nanoTime() + batchTimeout.toNanos();

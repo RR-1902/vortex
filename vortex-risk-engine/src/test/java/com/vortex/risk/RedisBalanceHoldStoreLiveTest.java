@@ -51,9 +51,13 @@ class RedisBalanceHoldStoreLiveTest {
                 for (final String event : creditEvents) {
                     connection.sync().del("credited:" + event);
                 }
-                connection.sync().hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(SYMBOL),
-                        String.valueOf(SYMBOL + 1), String.valueOf(SYMBOL + 2), String.valueOf(SYMBOL + 3),
-                        String.valueOf(SYMBOL + 4), String.valueOf(SYMBOL + 5));
+                for (final String key : List.of(RedisBalanceHoldStore.LAST_TRADE_KEY,
+                        RedisBalanceHoldStore.LAST_TRADE_HASH_KEY)) {
+                    connection.sync().hdel(key, String.valueOf(SYMBOL),
+                            String.valueOf(SYMBOL + 1), String.valueOf(SYMBOL + 2), String.valueOf(SYMBOL + 3),
+                            String.valueOf(SYMBOL + 4), String.valueOf(SYMBOL + 5), String.valueOf(SYMBOL + 6),
+                            String.valueOf(SYMBOL + 7));
+                }
             } finally {
                 client.shutdown();
             }
@@ -118,6 +122,40 @@ class RedisBalanceHoldStoreLiveTest {
     void aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten() {
         ReserveSemanticsChecks.aTradeCreditBeyondTheAccountLimitIsRefusedBeforeAnythingIsWritten(store, funds,
                 RUN + 9_200L, SYMBOL + 5);
+    }
+
+    @Test
+    void aDifferentTradeUnderTheMarksIdIsAMismatchNotARedelivery() {
+        ReserveSemanticsChecks.aDifferentTradeUnderTheMarksIdIsAMismatchNotARedelivery(store, funds, RUN + 9_400L,
+                SYMBOL + 6);
+    }
+
+    /**
+     * H2 (third review): a hold that claims more than its account has locked (Redis written outside the scripts,
+     * or partly restored) must stop a trade, as it stops a release, instead of taking {@code locked} below zero.
+     */
+    @Test
+    void aTradeSpendingAHoldItsAccountDoesNotCoverIsRefusedAndWritesNothing() {
+        final long buyer = RUN + 9_501L, seller = RUN + 9_502L, buyOrder = RUN + 9_501L, sellOrder = RUN + 9_502L;
+        funds.fund(buyer, "USD", 1_000L);
+        funds.fund(seller, "BTC", 10L);
+        assertEquals(ReserveStatus.RESERVED, store.reserve(buyOrder, buyer, "USD", 1_000L).status());
+        assertEquals(ReserveStatus.RESERVED, store.reserve(sellOrder, seller, "BTC", 10L).status());
+        final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+        try (var connection = client.connect()) {
+            connection.sync().hincrby("bal:" + buyer + ":USD", "locked", -600L); // the hold says 1,000, locked 400
+        } finally {
+            client.shutdown();
+        }
+        final long t1 = ((long) (SYMBOL + 7) << 40) | 1L;
+        assertEquals(BalanceHoldStore.TradeStatus.INCONSISTENT, store.applyTrade(SYMBOL + 7, t1, buyOrder, sellOrder,
+                buyer, seller, "USD", "BTC", 500L, 5L).status());
+        assertEquals(new BalanceHoldStore.Balance(0L, 400L), store.getBalance(buyer, "USD"), "locked not taken below 0");
+        assertEquals(new BalanceHoldStore.Balance(0L, 0L), store.getBalance(seller, "USD"), "nobody credited");
+        assertEquals(new BalanceHoldStore.Balance(0L, 10L), store.getBalance(seller, "BTC"));
+        // A trade the hold's account does cover still goes through.
+        assertTrue(store.applyTrade(SYMBOL + 7, t1, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 400L, 4L).applied());
+        assertEquals(new BalanceHoldStore.Balance(0L, 0L), store.getBalance(buyer, "USD"));
     }
 
     @Test

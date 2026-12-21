@@ -289,6 +289,40 @@ final class ReserveSemanticsChecks {
                 store.applyTrade(symbol, t1 + 1L, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 1L, 1L));
     }
 
+    /**
+     * H1 (third review): a different trade under the id of the symbol's last applied trade is a trade id used
+     * twice (an engine numbering from 1 again), not a redelivery. It is refused with its own status and moves
+     * nothing; the real redelivery is still ALREADY_APPLIED. {@code symbol} must be unused.
+     */
+    static void aDifferentTradeUnderTheMarksIdIsAMismatchNotARedelivery(final BalanceHoldStore store,
+                                                                       final TestFunds funds, final long base,
+                                                                       final int symbol) {
+        final long buyer = base + 71, seller = base + 72, buyOrder = base + 71, sellOrder = base + 72;
+        funds.fund(buyer, "USD", 1_000L);
+        funds.fund(seller, "BTC", 10L);
+        assertEquals(ReserveStatus.RESERVED, store.reserve(buyOrder, buyer, "USD", 1_000L).status());
+        assertEquals(ReserveStatus.RESERVED, store.reserve(sellOrder, seller, "BTC", 10L).status());
+        final long t1 = ((long) symbol << 40) | 1L;
+        assertTrue(store.applyTrade(symbol, t1, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 100L, 1L).applied());
+        final Balance buyerUsd = store.getBalance(buyer, "USD"), sellerUsd = store.getBalance(seller, "USD");
+
+        assertEquals(new TradeResult(TradeStatus.MISMATCH, t1),
+                store.applyTrade(symbol, t1, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 200L, 2L), "other amounts");
+        assertEquals(TradeStatus.MISMATCH,
+                store.applyTrade(symbol, t1, buyOrder + 1, sellOrder, buyer, seller, "USD", "BTC", 100L, 1L).status(),
+                "another order");
+        assertEquals(TradeStatus.MISMATCH,
+                store.applyTrade(symbol, t1, buyOrder, sellOrder, seller, buyer, "USD", "BTC", 100L, 1L).status(),
+                "other accounts");
+        assertEquals(buyerUsd, store.getBalance(buyer, "USD"), "a mismatch moves nothing");
+        assertEquals(sellerUsd, store.getBalance(seller, "USD"));
+        assertEquals(TradeStatus.ALREADY_APPLIED,
+                store.applyTrade(symbol, t1, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 100L, 1L).status(),
+                "the same trade again is a redelivery");
+        assertTrue(store.applyTrade(symbol, t1 + 1, buyOrder, sellOrder, buyer, seller, "USD", "BTC", 100L, 1L).applied(),
+                "and the next trade still follows");
+    }
+
     /** A deposit above the limit throws, credits nothing, and can be delivered again once there is room. */
     static java.util.List<String> aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable(
             final BalanceHoldStore store, final TestFunds funds, final long base) {

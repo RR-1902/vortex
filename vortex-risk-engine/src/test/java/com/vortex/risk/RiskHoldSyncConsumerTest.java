@@ -115,6 +115,33 @@ class RiskHoldSyncConsumerTest {
         assertEquals(5L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset());
     }
 
+    /** H1 (third review): another trade under the last trade's id is a trade id issued twice: stop, uncommitted. */
+    @Test
+    void aDifferentTradeUnderTheLastTradesIdStopsTheConsumer() {
+        fundAndHold();
+        final long id = ((long) BTC_USD.symbolId() << 40) | 1L;
+        final byte[] reissued = VortexWireCodec.encodeTradeExecuted(new TradeExecutedMessage("sym-1-trade-" + id, id,
+                BTC_USD.symbolId(), BUY_ORDER, SELL_ORDER, BUYER, SELLER, SELL_ORDER, BUY_ORDER, 100L, 3L, "BUY", 1L, 1L));
+        deliver(trade(1), reissued);
+        final RiskHoldSyncConsumer consumer = run(store, 2);
+        final TradeMismatchException e = assertInstanceOf(TradeMismatchException.class, consumer.failure());
+        assertTrue(e.getMessage().contains("TRADE ID REUSED"), e.getMessage());
+        assertEquals(1L, consumer.appliedCount());
+        assertEquals(new Balance(0L, 900L), store.getBalance(BUYER, "USD"), "the reissued trade moved nothing");
+        assertNull(kafka.committed(Set.of(EVENTS)).get(EVENTS));
+    }
+
+    /** Below the mark is counted on its own (a replay, or trade ids issued again before they reach the mark). */
+    @Test
+    void tradesBelowTheMarkAreCountedApartFromRedeliveriesOfTheMark() {
+        fundAndHold();
+        deliver(trade(1), trade(2), trade(2), trade(1), trade(3));
+        final RiskHoldSyncConsumer consumer = run(store, 5);
+        assertNull(consumer.failure());
+        assertEquals(2L, consumer.tradesAlreadyAppliedCount());
+        assertEquals(1L, consumer.tradesBelowMarkCount(), "trade 1 after trade 2");
+    }
+
     /** A release the store reports as inconsistent must stop the consumer, not be swallowed. */
     @Test
     void aHoldThatContradictsItsAccountStopsTheConsumer() {

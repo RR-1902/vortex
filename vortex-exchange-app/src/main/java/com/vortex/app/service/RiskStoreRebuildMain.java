@@ -45,15 +45,20 @@ import java.util.stream.Collectors;
  *
  * <p><b>Refuses to overwrite</b>: if Redis already holds any key the rebuild would write, it lists them and
  * exits 4, unless {@code --force}; then it writes and reports each key it overwrote and how many held a
- * different value. Re-running with {@code --force} over a completed rebuild changes nothing.
+ * different value. {@code --force} exists to run the rebuild again over its own result (an interrupted run);
+ * doing so changes nothing. It is not a way around emptying Redis.
  *
  * <p><b>Refuses an inconsistent ledger</b> (exit 2), before writing anything: an account whose {@code locked}
  * is not the sum of its open holds, holds without an account row, drift between balances and ledger entries,
  * or amounts Redis cannot hold ({@link RebuildPlan}).
  *
+ * <p><b>Refuses state the ledger cannot account for</b> (exit 5), {@code --force} or not: a {@code hold:*} key
+ * with no open order in the ledger, an idempotency key, a pending intent. They are what a Redis restored from an
+ * old backup brings back, and a store rebuilt over them shows money the ledger lacks or reserves twice.
+ *
  * <p>Prints one JSON report on stdout (logs on stderr). Exit status: 0 written (or checked, with
  * {@code --dry-run}), 1 an error (unreachable dependency, ...), 2 inconsistent ledger, 3 not quiet, 4 Redis
- * not empty, 64 bad arguments.
+ * not empty, 5 Redis holds state the ledger cannot account for, 64 bad arguments.
  *
  * <p>Arguments (or environment): {@code --force} ({@code VORTEX_REBUILD_FORCE=true}), {@code --dry-run}
  * ({@code VORTEX_REBUILD_DRY_RUN=true}), {@code --batch-size N} ({@code VORTEX_REBUILD_BATCH_SIZE}, default
@@ -68,6 +73,7 @@ public final class RiskStoreRebuildMain {
     static final int LEDGER_INCONSISTENT = 2;
     static final int NOT_QUIET = 3;
     static final int REDIS_NOT_EMPTY = 4;
+    static final int FOREIGN_STATE = 5;
     static final int USAGE = 64;
     private static final int LISTED = 50;
     private static final Logger LOG = System.getLogger(RiskStoreRebuildMain.class.getName());
@@ -198,15 +204,10 @@ public final class RiskStoreRebuildMain {
                 if (result.status() == RiskStoreRebuild.Status.WRITTEN) {
                     // Keys the ledger did not produce: idempotency keys and intents, rate-limit windows, holds of
                     // requests that never reached the log. After a FLUSHALL there are none.
+                    // Checked before writing (FOREIGN_STATE); counted again afterwards for the report.
                     final ObjectNode left = report.putObject("redisKeysNotFromTheLedger");
-                    final long holdKeys = redis.count("hold:*");
-                    left.put("holdKeysBeyondThePlan", Math.max(0L, holdKeys - result.counts().holds()));
+                    left.put("holdKeysBeyondThePlan", Math.max(0L, redis.count("hold:*") - result.counts().holds()));
                     left.put("idempotencyKeys", redis.count("idem:*"));
-                    if (holdKeys > result.counts().holds()) {
-                        LOG.log(Level.WARNING, "Redis holds {0} hold:* keys that the ledger does not know (it was not "
-                                + "empty before the rebuild): each claims locked funds the rebuilt balance does not "
-                                + "have. See runbook 6.3.", holdKeys - result.counts().holds());
-                    }
                 }
             }
             for (final String w : result.warnings()) {
@@ -240,9 +241,17 @@ public final class RiskStoreRebuildMain {
                 case LEDGER_INCONSISTENT -> LEDGER_INCONSISTENT;
                 case TARGET_NOT_EMPTY -> {
                     LOG.log(Level.ERROR, "Redis already holds {0} of the keys the rebuild would write (first: {1}). "
-                            + "Nothing was written. Delete them, or run with --force to overwrite them.",
+                            + "Nothing was written. Empty Redis first (runbook 6.3, step 4). --force is only for "
+                            + "running the rebuild again over its own result (runbook 6.3).",
                             result.present().size(), result.present().keySet().iterator().next());
                     yield REDIS_NOT_EMPTY;
+                }
+                case FOREIGN_STATE -> {
+                    LOG.log(Level.ERROR, "Redis holds {0} item(s) the ledger cannot account for (first: {1}): holds "
+                            + "with no open order in the ledger, idempotency keys or pending intents. A store "
+                            + "rebuilt over them is wrong, so nothing was written, --force or not. Empty Redis "
+                            + "first (runbook 6.3, step 4).", result.foreign().size(), result.foreign().get(0));
+                    yield FOREIGN_STATE;
                 }
             };
         }
@@ -256,6 +265,7 @@ public final class RiskStoreRebuildMain {
         counts.put("orderIdTombstones", r.counts().tombstones());
         counts.put("orderIdTombstonesAlreadyExpired", r.counts().tombstonesExpired());
         counts.put("tradeMarks", r.counts().marks());
+        counts.put("tradeMarkFingerprints", r.counts().markFingerprints());
         counts.put("depositMarkers", r.counts().deposits());
         counts.put("sequenceFloors", r.counts().floors());
         report.put("orderIdFloor", r.orderIdFloor());
@@ -267,6 +277,8 @@ public final class RiskStoreRebuildMain {
         present.put("withADifferentValue", r.changed());
         final ObjectNode first = present.putObject("first" + LISTED);
         r.present().entrySet().stream().limit(LISTED).forEach(e -> first.put(e.getKey(), e.getValue()));
+        report.put("foreignStateItems", r.foreign().size());
+        strings(report.putArray("foreignState"), r.foreign().stream().limit(LISTED).toList());
     }
 
     private static ObjectNode offsets(final Map<TopicPartition, Long> ends) {

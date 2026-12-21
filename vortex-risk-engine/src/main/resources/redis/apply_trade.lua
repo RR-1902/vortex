@@ -24,18 +24,25 @@
 -- ARGV[5]: the id before it (trade id - 1) in the same form. "mark + 1 == id" is checked as "mark == id - 1",
 --          a string equality, so no arithmetic on ids happens here.
 -- ARGV[6]: the most an account may hold of one asset, available + locked (canonical decimal string)
+-- KEYS[8]: fingerprints of each symbol's last applied trade, a hash: field = symbol id (e.g. "risk:last-trade-hash")
+-- ARGV[7]: this trade's fingerprint (orders, accounts, notional, quantity; computed by the caller)
 -- Returns: {status, spentFromBuyHold, spentFromSellHold, mark}
 --   status 1: applied.
 --   status 0: not above the symbol's mark: already applied (a redelivery or a replay). Nothing written.
 --   status 2: a GAP: above mark + 1. Nothing written. mark = the symbol's current mark.
 --   status 3: a credit would take an account above ARGV[6] (or out of the 64-bit range). Nothing written.
+--   status 4: the trade id IS the mark but the trade is a different one (its fingerprint differs from the one
+--             stored with the mark): a trade id used twice, i.e. an engine numbering its trades from 1 again. A
+--             redelivery or a replay carries the same trade. Nothing written.
+--   status 5: STORE INCONSISTENT: a hold would spend more than its account has locked. Nothing written.
 --   The amounts are decimal STRINGS; mark is the stored 19-digit string ("" when the symbol has none).
 -- No amounts are compared as Lua numbers and none is returned as one: see reserve_balance.lua.
 local function canonical(s)
     return type(s) == 'string' and #s <= 19 and string.match(s, '^[1-9]%d*$') ~= nil
 end
 
-if not canonical(ARGV[1]) or not canonical(ARGV[2]) or not canonical(ARGV[6]) then
+if not canonical(ARGV[1]) or not canonical(ARGV[2]) or not canonical(ARGV[6])
+        or type(ARGV[7]) ~= 'string' or #ARGV[7] == 0 then
     return redis.error_reply('apply_trade: notional, quantity and balance limit must be canonical positive integers')
 end
 for _, id in ipairs({ARGV[4], ARGV[5]}) do
@@ -61,6 +68,13 @@ end
 local last = redis.call('HGET', KEYS[1], ARGV[3])
 if last then
     if not above(ARGV[4], last) then
+        -- Only the last trade's fingerprint is kept, so only a trade under exactly the mark can be checked.
+        if ARGV[4] == last then
+            local seen = redis.call('HGET', KEYS[8], ARGV[3])
+            if seen and seen ~= ARGV[7] then
+                return {4, '0', '0', last}
+            end
+        end
         return {0, '0', '0', last}
     end
     if last ~= ARGV[5] then
@@ -101,6 +115,38 @@ end
 if exceeds(KEYS[6], ARGV[1]) or exceeds(KEYS[7], ARGV[2]) then
     return {3, '0', '0', last or ''}
 end
+
+-- What a hold will spend (the smaller of the hold and the trade), decided without comparing amounts as numbers
+-- and without leaving a trace: take, look at the sign, put back.
+local function takeOf(holdKey, amount)
+    local held = redis.call('HGET', holdKey, 'amount')
+    if not held then
+        return nil
+    end
+    local left = redis.call('HINCRBY', holdKey, 'amount', '-' .. amount)
+    redis.call('HINCRBY', holdKey, 'amount', amount)
+    if left < 0 then
+        return held
+    end
+    return amount
+end
+-- Does the account have at least `take` locked? The same sign test, undone at once.
+local function covered(balKey, take)
+    if not take then
+        return true
+    end
+    if redis.call('HEXISTS', balKey, 'locked') == 0 then
+        return false -- a hold, and nothing locked at all: inconsistent (and nothing is created to find that out)
+    end
+    local r = redis.call('HINCRBY', balKey, 'locked', '-' .. take)
+    redis.call('HINCRBY', balKey, 'locked', take)
+    return r >= 0
+end
+-- A hold that claims more than its account has locked is a store that was written outside these scripts or
+-- partly restored. Spending it would take locked below zero; release_balance.lua refuses the same (status -2).
+if not covered(KEYS[4], takeOf(KEYS[2], ARGV[1])) or not covered(KEYS[5], takeOf(KEYS[3], ARGV[2])) then
+    return {5, '0', '0', last or ''}
+end
 redis.call('HINCRBY', KEYS[6], 'available', ARGV[1])
 redis.call('HINCRBY', KEYS[7], 'available', ARGV[2])
 
@@ -128,4 +174,5 @@ end
 local spentBuy = spend(KEYS[2], KEYS[4], ARGV[1])
 local spentSell = spend(KEYS[3], KEYS[5], ARGV[2])
 redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+redis.call('HSET', KEYS[8], ARGV[3], ARGV[7])
 return {1, spentBuy, spentSell, ARGV[4]}

@@ -72,4 +72,9 @@ class InMemoryReserveSemanticsTest {
     void aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable() {
         ReserveSemanticsChecks.aDepositBeyondTheAccountLimitIsRefusedAndStaysDeliverable(store, funds, 11_000L);
     }
+
+    @Test
+    void aDifferentTradeUnderTheMarksIdIsAMismatchNotARedelivery() {
+        ReserveSemanticsChecks.aDifferentTradeUnderTheMarksIdIsAMismatchNotARedelivery(store, funds, 12_000L, 13);
+    }
 }

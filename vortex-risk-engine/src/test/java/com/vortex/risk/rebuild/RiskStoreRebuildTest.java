@@ -85,6 +85,24 @@ class RiskStoreRebuildTest {
         }
 
         @Override
+        @SuppressWarnings("unchecked")
+        public List<String> foreignState(final java.util.Set<String> plannedHolds,
+                                         final java.util.function.LongPredicate accountInScope, final int limit) {
+            final List<String> out = new ArrayList<>();
+            for (final Map.Entry<String, Object> e : new TreeMap<>(keys).entrySet()) {
+                if (e.getKey().startsWith("hold:") && !plannedHolds.contains(e.getKey())
+                        && accountInScope.test(Long.parseLong(((Map<String, String>) e.getValue()).get("accountId")))) {
+                    out.add(e.getKey());
+                }
+                final Long a = RedisRebuildTarget.accountOfIdempotencyKey(e.getKey());
+                if (a != null && accountInScope.test(a)) {
+                    out.add(e.getKey());
+                }
+            }
+            return out;
+        }
+
+        @Override
         public long count(final String pattern) {
             final String prefix = pattern.replace("*", "");
             return keys.keySet().stream().filter(k -> k.startsWith(prefix)).count();
@@ -174,6 +192,35 @@ class RiskStoreRebuildTest {
         assertEquals(Status.LEDGER_INCONSISTENT, r.status());
         assertEquals(1, r.inconsistencies().size(), r.inconsistencies().toString());
         assertTrue(redis.keys.isEmpty());
+    }
+
+    /**
+     * H2 (third review): a hold the ledger has no open order for, or any idempotency state, makes the rebuilt
+     * store wrong whatever is overwritten: refused, with or without force, and nothing is written.
+     */
+    @Test
+    void stateTheLedgerCannotAccountForIsRefusedEvenWhenForced() {
+        for (final boolean force : new boolean[]{false, true}) {
+            final FakeRedis staleHold = new FakeRedis();
+            staleHold.keys.put("hold:77", new TreeMap<>(Map.of("accountId", "1", "asset", "USD", "amount", "40",
+                    "original", "40")));
+            final Report r = RiskStoreRebuild.run(ledger(), SETTINGS, staleHold, new Options(force, false, 100));
+            assertEquals(Status.FOREIGN_STATE, r.status());
+            assertEquals(List.of("hold:77"), r.foreign());
+            assertTrue(staleHold.batchSizes.isEmpty(), "nothing written");
+
+            final FakeRedis intent = new FakeRedis();
+            intent.keys.put("idem:2:k-1", "I2|99|0|x|y");
+            assertEquals(Status.FOREIGN_STATE,
+                    RiskStoreRebuild.run(ledger(), SETTINGS, intent, new Options(force, false, 100)).status());
+        }
+        // Another account's state is not this rebuild's business when it rebuilds only some accounts.
+        final FakeRedis shared = new FakeRedis();
+        shared.keys.put("hold:77", new TreeMap<>(Map.of("accountId", "9", "asset", "USD", "amount", "40",
+                "original", "40")));
+        shared.keys.put("idem:9:k-1", "D2|-|202|ACCEPTED:5");
+        assertEquals(Status.WRITTEN, RiskStoreRebuild.run(ledger(), SETTINGS, shared, new Options(false, false, 100),
+                a -> a == 1L || a == 2L).status());
     }
 
     @Test

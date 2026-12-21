@@ -75,7 +75,7 @@ class RebuildPlanTest {
                 new StringWrite("credited:dep-1", "1", 0L),
                 new FloorWrite("vortex:order-seq", 12L),
                 new FloorWrite("vortex:demo-account-seq", 2L)), plan.writes());
-        assertEquals(new RebuildPlan.Counts(4, 2, 2, 0, 1, 2, 2), plan.counts());
+        assertEquals(new RebuildPlan.Counts(4, 2, 2, 0, 1, 0, 2, 2), plan.counts());
         assertEquals(12L, plan.orderIdFloor());
         assertTrue(plan.warnings().isEmpty(), plan.warnings().toString());
     }
@@ -174,6 +174,16 @@ class RebuildPlanTest {
         // symbol 1 still gets its mark (risk sync continues after it); 2 and 3 have no trade of their own: no mark
         assertEquals(List.of(new HashFieldWrite("risk:last-trade", "1", "0000001099511627783")), plan.writes());
         assertTrue(plan.writes().stream().noneMatch(w -> w instanceof FloorWrite), "no order id seen: no floor");
+    }
+
+    /** H1 (third review): the mark is rebuilt with its trade's fingerprint, so risk sync can still check it. */
+    @Test
+    void theMarkCarriesTheFingerprintOfItsTrade() {
+        final String fp = com.vortex.risk.BalanceHoldStore.tradeFingerprint(TRADE_7, 21L, 22L, 1L, 2L, 300L, 3L);
+        final LedgerState s = new LedgerState(List.of(), List.of(), Map.of(1, new SymbolTrades(1, TRADE_7, 7, 0, fp)),
+                List.of(), 0L, 0L, List.of());
+        assertEquals(List.of(new HashFieldWrite("risk:last-trade", "1", "0000001099511627783"),
+                new HashFieldWrite("risk:last-trade-hash", "1", fp)), RebuildPlan.of(s, SETTINGS).writes());
     }
 
     @Test

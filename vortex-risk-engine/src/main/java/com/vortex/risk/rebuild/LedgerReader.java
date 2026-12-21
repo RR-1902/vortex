@@ -60,8 +60,16 @@ public final class LedgerReader {
             + "COUNT(*) FILTER (WHERE (trade_id >> 40) = symbol_id), "
             + "COUNT(*) FILTER (WHERE (trade_id >> 40) <> symbol_id) "
             + "FROM trades WHERE symbol_id = ANY (?) GROUP BY symbol_id";
-    private static final String DEPOSITS_SQL =
-            "SELECT event_id FROM processed_events WHERE event_type = 'DEPOSIT'%s ORDER BY event_id";
+    /**
+     * Applied deposits. The ledger keys them {@code deposit:<eventId>} (ADR 0018, third review M1); a deposit applied
+     * before that namespace existed is keyed by its bare event id. Either way the Redis marker is
+     * {@code credited:<eventId>}, so the prefix is taken off here.
+     */
+    private static final String LAST_TRADE_SQL = "SELECT buy_order_id, sell_order_id, buyer_account_id, "
+            + "seller_account_id, price, quantity FROM trades WHERE trade_id = ?";
+    private static final String DEPOSITS_SQL = "SELECT CASE WHEN starts_with(event_id, 'deposit:') "
+            + "THEN substr(event_id, 9) ELSE event_id END AS id FROM processed_events "
+            + "WHERE event_type = 'DEPOSIT'%s ORDER BY id";
     /**
      * The highest order id anywhere in the ledger: hold rows, both order columns of trades, and the order ids
      * inside the hold and release event ids ({@code sym-<symbolId>-hold-<orderId>},
@@ -159,12 +167,35 @@ public final class LedgerReader {
             }
         }
 
+        // The highest trade's content, so the rebuilt mark carries its fingerprint (risk sync compares a trade
+        // delivered under the mark's id with it: a trade id issued twice stops there).
+        for (final Map.Entry<Integer, LedgerState.SymbolTrades> e : new HashMap<>(symbols).entrySet()) {
+            final LedgerState.SymbolTrades t = e.getValue();
+            if (t.highestTradeId() <= 0L) {
+                continue;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(LAST_TRADE_SQL)) {
+                ps.setLong(1, t.highestTradeId());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        final long qty = rs.getBigDecimal(6).longValueExact();
+                        final long notional = rs.getBigDecimal(5).multiply(rs.getBigDecimal(6)).longValueExact();
+                        symbols.put(e.getKey(), new LedgerState.SymbolTrades(t.symbolId(), t.highestTradeId(),
+                                t.trades(), t.foreignIds(), com.vortex.risk.BalanceHoldStore.tradeFingerprint(
+                                        t.highestTradeId(), rs.getLong(1), rs.getLong(2), rs.getLong(3),
+                                        rs.getLong(4), notional, qty)));
+                    }
+                }
+            }
+        }
+
         final List<String> deposits = new ArrayList<>();
         final boolean prefixed = scope.depositEventPrefix() != null;
         try (PreparedStatement ps = conn.prepareStatement(String.format(DEPOSITS_SQL,
-                prefixed ? " AND starts_with(event_id, ?)" : ""))) {
+                prefixed ? " AND (starts_with(event_id, 'deposit:' || ?) OR starts_with(event_id, ?))" : ""))) {
             if (prefixed) {
                 ps.setString(1, scope.depositEventPrefix());
+                ps.setString(2, scope.depositEventPrefix());
             }
             ps.setFetchSize(5_000);
             try (ResultSet rs = ps.executeQuery()) {

@@ -58,6 +58,8 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong applied = new AtomicLong();
     private final AtomicLong tradesAlreadyApplied = new AtomicLong();
+    private final AtomicLong tradesBelowMark = new AtomicLong();
+    private volatile long lastBelowMarkWarning;
     private volatile Throwable failure;
     private volatile boolean polled;
 
@@ -142,7 +144,17 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
                 switch (result.status()) {
                     case APPLIED -> {
                     }
-                    case ALREADY_APPLIED -> tradesAlreadyApplied.incrementAndGet(); // a redelivery or a replay
+                    case ALREADY_APPLIED -> {
+                        tradesAlreadyApplied.incrementAndGet(); // a redelivery or a replay
+                        if (t.tradeId() < result.lastAppliedTradeId()) {
+                            belowMark(t, result.lastAppliedTradeId());
+                        }
+                    }
+                    case MISMATCH -> throw new TradeMismatchException(t.symbolId(), t.tradeId());
+                    case INCONSISTENT -> throw new RiskStoreInconsistentException("RISK STORE INCONSISTENT: trade "
+                            + t.eventId() + " was NOT applied: a hold of order " + t.buyOrderId() + " or "
+                            + t.sellOrderId() + " would spend more than its account has locked (Redis was written "
+                            + "outside the scripts, or partly restored)");
                     case GAP -> throw new TradeGapException(t.symbolId(), result.lastAppliedTradeId(), t.tradeId());
                     case BALANCE_LIMIT_EXCEEDED -> throw new BalanceLimitExceededException("trade " + t.eventId()
                             + " was NOT applied to the risk store: crediting " + t.quantity() + " "
@@ -163,6 +175,30 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
                 // holds are placed by the gateway; book diffs are market data
             }
         }
+    }
+
+    /**
+     * A trade id below the symbol's mark is skipped. That is what a replay looks like (the engine re-emits from its
+     * snapshot), and also what a trade-id regression looks like until it reaches the mark, where the fingerprint
+     * check stops it. Below the mark the two cannot be told apart from here, so it is counted and logged (at most
+     * once a minute) with how far below the mark it is; the ledger, which compares every trade it has, stops at
+     * the first one of a regression (LedgerEventMismatchException).
+     */
+    private void belowMark(final TradeExecutedMessage t, final long mark) {
+        tradesBelowMark.incrementAndGet();
+        final long now = System.nanoTime();
+        if (now - lastBelowMarkWarning > 60_000_000_000L || lastBelowMarkWarning == 0L) {
+            lastBelowMarkWarning = now;
+            LOG.log(Level.WARNING, "trade " + t.tradeId() + " of symbol " + t.symbolId() + " is " + (mark - t.tradeId())
+                    + " ids below the last trade applied (" + mark + ") and was skipped as already applied. Expected "
+                    + "after an engine restart (a replay); if the engine did not restart, its trade ids are being "
+                    + "issued again (runbook 6.12). " + tradesBelowMark.get() + " such trades so far.");
+        }
+    }
+
+    /** Trades skipped because their id is below the symbol's mark (not equal to it): see {@link #belowMark}. */
+    public long tradesBelowMarkCount() {
+        return tradesBelowMark.get();
     }
 
     public long appliedCount() {
