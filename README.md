@@ -112,6 +112,16 @@ The compose file is a **local demo stack**: demo mode is on, ports are published
 
 Full data, with the environment and test behind every number, is in [docs/benchmarks/results.json](docs/benchmarks/results.json) and charted on the site's Benchmarks page. Two machines, never mixed:
 
+**Quiet run, final code, 2026-12-21.** A 24-thread Windows host ("zangetsu"), everything in containers, this project capped at 8 CPUs and about 6 GB, with the machine's other project paused for the run. These are the headline numbers.
+
+| What | Result | Test |
+| :--- | :--- | :--- |
+| Matching core alone (median of 5) | **4.64M orders/s** (4.39–4.83M); Disruptor peak 5.24M/s (5.03–6.03M) | `MatchingEngineBenchmark` |
+| End to end at 200 requests/s | 200 requests/s achieved, 102 new orders/s; HTTP p50 54 ms, p99 74 ms; drained in 27 s; every money invariant held | `LoadGeneratorMain` |
+| End to end, sustained ceiling (targets 1,000 and 2,000/s) | **516–553 requests/s, 258–277 new orders/s**; HTTP p50 59–60 ms, p99 87–205 ms; engine lag 0; risk sync up to 51,468 events behind, drained in 88–90 s; every money invariant held, 0 errors | `LoadGeneratorMain` |
+
+Where the time goes: the matching core is four orders of magnitude faster than the exchange around it. The ceiling is the gateway's per-request latency (about 55–60 ms even at low load: rate limit, idempotency claim, order id and reserve are separate Redis writes, each fsynced because Redis runs with `appendfsync always`, plus the durable Kafka write) and, behind it, risk sync applying one fsynced script per event. `appendfsync always` was chosen in [ADR 0017](docs/adr/0017-second-review-fixes.md) so that no acknowledged hold or credit can be lost on a host crash; this is its measured price.
+
 **A. Hardening branch, 2026-12-21.** Intel i5-10210U (4 cores), 16 GB, Windows 10, everything in containers, on a laptop that was also running two unrelated projects. These show the system is correct under load on a small, busy machine; they are a floor, not its capacity.
 
 | What | Result | Test |

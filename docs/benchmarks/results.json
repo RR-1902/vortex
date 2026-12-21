@@ -1,6 +1,16 @@
 {
   "environments": [
     {
+      "id": "zangetsu-quiet",
+      "cpu": "24 hardware threads (Windows host 'zangetsu')",
+      "ramGb": null,
+      "os": "Windows, Docker Desktop on WSL2",
+      "java": "25 (eclipse-temurin:25-jdk / 25-jre containers)",
+      "docker": "Docker 29.10.2, 16 GB to Docker; this project capped at 8 CPUs / ~6 GB (Kafka 2, PostgreSQL 1.5, Redis 0.5, each service 0.5-1 CPU)",
+      "date": "2026-12-21",
+      "notes": "Quiet window: the other project on the machine paused its only container for the duration. Everything in containers on one host; load generator and services share it. Final code of the hardening branch (commit 6f1ea5c). Redis runs with appendfsync always."
+    },
+    {
       "id": "i5-1345u-laptop",
       "cpu": "Intel Core i5-1345U (10 cores / 12 threads)",
       "ramGb": 32,
@@ -22,6 +32,104 @@
     }
   ],
   "results": [
+    {
+      "id": "matching-raw-quiet",
+      "group": "matching",
+      "name": "Raw order book throughput, single thread (median of 5)",
+      "unit": "ops/s",
+      "value": 4643042,
+      "min": 4391362,
+      "max": 4829746,
+      "runs": 5,
+      "environment": "zangetsu-quiet",
+      "test": "MatchingEngineBenchmark (container capped at 4 CPUs)",
+      "notes": "The matching core alone; not the exchange's throughput.",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "matching-disruptor-quiet",
+      "group": "matching",
+      "name": "Disruptor peak throughput (median of 5)",
+      "unit": "ops/s",
+      "value": 5244754,
+      "min": 5028408,
+      "max": 6032776,
+      "runs": 5,
+      "environment": "zangetsu-quiet",
+      "test": "MatchingEngineBenchmark",
+      "notes": "",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "e2e-quiet-200",
+      "group": "e2e",
+      "name": "Through the running services at a target of 200 requests/s: requests/s achieved",
+      "unit": "ops/s",
+      "value": 199.82,
+      "min": null,
+      "max": null,
+      "runs": 1,
+      "environment": "zangetsu-quiet",
+      "test": "LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s",
+      "notes": "102.31 new orders/s; HTTP p50 53.58 ms, p99 73.99 ms; engine lag 0; risk-sync lag at load end 15 events, settlement 30; drained in 27.2 s; every money invariant held, 0 errors.",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "e2e-quiet-500",
+      "group": "e2e",
+      "name": "Through the running services at a target of 500 requests/s: requests/s achieved",
+      "unit": "ops/s",
+      "value": 429.15,
+      "min": null,
+      "max": null,
+      "runs": 1,
+      "environment": "zangetsu-quiet",
+      "test": "LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s",
+      "notes": "215.02 new orders/s; HTTP p50 61.08 ms, p99 240.91 ms; engine lag 0; risk-sync lag at load end 40343 events, settlement 0; drained in 78.7 s; every money invariant held, 0 errors.",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "e2e-quiet-1000",
+      "group": "e2e",
+      "name": "Through the running services at a target of 1000 requests/s: requests/s achieved",
+      "unit": "ops/s",
+      "value": 553.06,
+      "min": null,
+      "max": null,
+      "runs": 1,
+      "environment": "zangetsu-quiet",
+      "test": "LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s",
+      "notes": "276.95 new orders/s; HTTP p50 58.59 ms, p99 86.51 ms; engine lag 0; risk-sync lag at load end 51468 events, settlement 0; drained in 88.2 s; every money invariant held, 0 errors.",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "e2e-quiet-2000",
+      "group": "e2e",
+      "name": "Through the running services at a target of 2000 requests/s: requests/s achieved",
+      "unit": "ops/s",
+      "value": 515.91,
+      "min": null,
+      "max": null,
+      "runs": 1,
+      "environment": "zangetsu-quiet",
+      "test": "LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s",
+      "notes": "258.15 new orders/s; HTTP p50 59.9 ms, p99 205.0 ms; engine lag 0; risk-sync lag at load end 49248 events, settlement 13; drained in 89.7 s; every money invariant held, 0 errors.",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
+    {
+      "id": "e2e-quiet-ceiling",
+      "group": "e2e",
+      "name": "Sustained ceiling through the running services (closed loop, 32 connections)",
+      "unit": "ops/s",
+      "value": null,
+      "min": 515.91,
+      "max": 553.06,
+      "runs": 2,
+      "environment": "zangetsu-quiet",
+      "test": "LoadGeneratorMain at targets 1000 and 2000",
+      "notes": "About 260-277 new orders/s. Bound by per-request latency (p50 about 59 ms on every run, even at 200/s) and, behind it, by risk sync, which fell up to 51,468 events behind. Both are dominated by Redis fsync-per-write (appendfsync always).",
+      "source": "hardening branch, quiet run on zangetsu, 2026-12-21"
+    },
     {
       "id": "e2e-services-requests",
       "group": "e2e",
