@@ -104,6 +104,10 @@ class LoadGeneratorMainTest {
                 reply(ex, 200, "{\"passes\":3,\"riskLedgerMismatch\":[],\"ledgerDrift\":[]}");
                 return;
             }
+            if (route.equals("POST /v1/orders")) { // every attempt that reached the gateway, answered or not
+                attemptsOfKey.computeIfAbsent(ex.getRequestHeaders().getFirst("Idempotency-Key"),
+                        k -> new AtomicInteger()).incrementAndGet();
+            }
             final Fault fault = faults.apply(route);
             if (fault != Fault.NONE) {
                 faultsInjected.incrementAndGet();
@@ -128,7 +132,6 @@ class LoadGeneratorMainTest {
                 }
                 case "POST /v1/orders" -> {
                     final String key = ex.getRequestHeaders().getFirst("Idempotency-Key");
-                    attemptsOfKey.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet();
                     final String first = bodyOfKey.putIfAbsent(key, body);
                     if (first != null && !first.equals(body)) {
                         mismatchedRetries.incrementAndGet();
