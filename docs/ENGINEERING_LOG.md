@@ -272,4 +272,59 @@ found through a separate config directory until it is listed there; the second b
 and its error output had been discarded; the third because port 5432 was already taken on that machine.
 Nothing ran uncapped in between: each attempt stopped before starting a container.
 
-<!-- Sections 9+ are appended as each piece of work lands. -->
+## 9. Real fault injection (2026-12-21)
+
+Until now the failure handling had been tested with mocks: Kafka's `MockProducer`, a simulated PostgreSQL
+restart. [`scripts/chaos.sh`](../scripts/chaos.sh) kills real components of a running stack under load and
+judges each scenario independently of the load generator ([docs/CHAOS.md](CHAOS.md) has every result):
+
+- **Scenarios:** kill the matching engine (SIGKILL, and a JVM crash left to the restart policy), settlement, risk
+  sync, the gateway, PostgreSQL, Redis and Kafka; pause settlement and Kafka; kill every container at once; make
+  the engine's output topic refuse every record; wipe Redis and rebuild it from the ledger.
+- **First run: 308 checks, 0 failed.** No invariant was violated anywhere.
+- **What it found that the tests had not:**
+  - the load generator forgot orders when the gateway died;
+  - the gateway made clients wait many seconds in an outage instead of answering 503;
+  - a broker outage cannot reach the engine's fail-stop on a single-broker stack, because the gateway cannot log
+    orders either, so the check was wrong. The new `s7c_output_rejected` exercises the fail-stop against a real
+    broker for the first time: the engine stopped 8 times without a snapshot or offset commit, was restarted each
+    time, and replayed exactly.
+- **On the second-review code:**
+  - a restarted Redis came back on a new address, and settlement's client, whose DNS answers are cached for
+    Docker's 600 s TTL, kept using the old one for 7 minutes while reconciliation stalled silently;
+  - the web container's fixed address was handed to another container while everything was down.
+  - Fix: fixed addresses for dependencies, with dynamic allocation kept out of their range, and a code-level fix
+    (JVM resolver, short DNS cache, readiness that includes Redis and reconciliation freshness) so production does
+    not depend on the pins.
+- **Mistakes of my own the runs exposed:**
+  - the chaos script assumed consecutive demo account ids after the fixes made them follow the clock;
+  - the smoke test's unfundable order had become too large to be about money;
+  - the first Redis-rebuild run used the database the JVM tests share, and the rebuild rightly refused it.
+
+## 10. The Redis rebuild, bounded waits, and a third review (2026-12-21)
+
+- **Rebuilding Redis from the ledger** ([ADR 0018](adr/0018-risk-store-rebuild-fail-fast-and-load-generator.md)):
+  - A lost risk store used to be unrecoverable. `RiskStoreRebuildMain` reads the ledger in one consistent
+    snapshot and writes exactly the keys the Lua scripts read.
+  - It refuses while anything is live (consumer groups with members or lag, an engine behind its log) and when
+    the ledger is inconsistent with itself, and writes nothing in those cases.
+  - The runbook states what the ledger genuinely cannot restore.
+  - Proven end to end by `s10_lose_redis`.
+- **Bounded waits.** With the broker unreachable the gateway now answers 503 in about 1.5 s (it used to hold for
+  the 60 s default), and with Redis silent in about 0.4 s. Tests show a request whose Redis reply was lost after
+  the script ran is still finished exactly once.
+- **A third independent review** of the second-review fixes and the unmerged rebuild found two high and four
+  medium issues ([ADR 0019](adr/0019-third-review-fixes.md)):
+  - **H1:** a restarted trade-id sequence was silently accepted by both stores. Orders filled, no money moved,
+    reconciliation was blind.
+  - **H2:** the rebuild could be pushed, by its own advice, into keeping stale holds.
+  - **Medium:** a deposit id could collide with an engine event id; a recreated topic went unnoticed; the DNS
+    issue was still present in code; the drift query would eventually always time out.
+  - All fixed with tests. For the ones that could run against the old code, the record shows what they reported
+    before the fix (for example `status=APPLIED, locked=-100` for a trade spending a hold its account did not
+    cover).
+
+**State at the end of this section:** 442 JVM tests, 0 failures, 0 skipped with live infrastructure; 148
+frontend tests; smoke test 72/72; every chaos scenario passes.
+
+<!-- Sections 11+ are appended as each piece of work lands. -->

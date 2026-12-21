@@ -38,9 +38,12 @@ Every row is a test that failed before its fix existed.
 | A trade can only spend its own order's hold | Settlement is strict: both hold rows must exist and cover the trade, or it stops | `PostgresSettlementLiveTest` |
 | Each settlement event is applied once | `processed_events` key in the same transaction; batched disk flush verified before Kafka offsets move | `SettlementEventConsumerTest`, `PostgresSettlementLiveTest` |
 | The ledger and the risk store agree | One totally ordered settlement stream (single partition) read by both; reconciliation loop in the settlement service | `DistributedExchangeLiveTest`, `LoadGeneratorMain` invariants, `scripts/smoke.sh` |
+| Losing Redis is recoverable | `RiskStoreRebuildMain` rebuilds balances, holds, tombstones, trade marks, deposit markers and id floors from the ledger, refusing while anything is live or Redis holds foreign state ([ADR 0018](docs/adr/0018-risk-store-rebuild-fail-fast-and-load-generator.md)) | `RiskStoreRebuildLiveTest`, `scripts/chaos.sh s10_lose_redis` |
+| A duplicate event that is not identical stops the system instead of being dropped | The ledger compares a redelivered trade, hold or deposit with what it stored; the risk store fingerprints each symbol's last trade ([ADR 0019](docs/adr/0019-third-review-fixes.md)) | `PostgresSettlementLiveTest`, `RedisBalanceHoldStoreLiveTest` |
+| Every component can die under load without losing, creating or double-spending money | Fail-stop processes, idempotent consumers, write-ahead intents, snapshot + replay | `scripts/chaos.sh` (14 scenarios, [docs/CHAOS.md](docs/CHAOS.md)) |
 | A token authenticates only its own account | JWT parsed with a real JSON parser, algorithm pinned, signature checked before any claim is read | `JwtVerifierTest` |
 
-Test totals on the current code: **281 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **139 frontend tests**.
+Test totals on the current code: **442 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 14 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
 
 ## Architecture
 
@@ -136,10 +139,10 @@ How to read these: the matching core is three to four orders of magnitude faster
 ## What is not production-grade
 
 - **Single instances everywhere.** One broker with replication factor 1, one Redis, one PostgreSQL. No failover has been built or tested.
-- **Redis is not rebuildable yet.** If Redis is lost, holds and balances are gone; the ledger has the truth but there is no tool that rebuilds the risk store from it ([runbook 6.3](docs/RUNBOOK.md)).
+- **A lost Redis is rebuilt from the ledger by a tool**, not replicated: the exchange is stopped while it runs ([runbook 6.3](docs/RUNBOOK.md)). What the ledger cannot know is lost with Redis: idempotency keys and pending intents, rate-limit windows, and holds for orders that never reached the log (those funds are simply available again, which is correct).
 - **No TLS and no authentication between services.** The gateway speaks plain HTTP and gRPC; secrets come from environment variables.
 - **The gRPC endpoint uses a custom binary codec**, not protobuf, so `vortex.proto` is not what is on the wire.
-- **Not fault-injected against real infrastructure failures:** the fail-stop on a lost Kafka send and the settlement durability barrier are tested with simulated failures, not by killing a real broker or PostgreSQL mid-run.
+- **Fault injection covers process and container failures, not the host.** `scripts/chaos.sh` kills or pauses every component under load, makes the engine's output topic refuse records, and wipes Redis; it does not lose disk caches (fsync behaviour of the Redis AOF, Kafka log and PostgreSQL WAL is not tested), partition the network, or exercise more than one broker.
 - **`orderbook.diffs` grows without bound** (the book view is rebuilt from it); compaction keyed by price level is the fix.
 - **Snapshots are taken on the matching thread.**
 - **Order-id sequence assumes under 8,000 ids/s on average**, and a command re-published more than about two minutes behind newer orders is rejected as stale (its hold is released; nothing is lost).
