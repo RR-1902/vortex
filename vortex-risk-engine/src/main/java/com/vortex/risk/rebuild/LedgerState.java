@@ -70,8 +70,15 @@ public record LedgerState(List<AccountBalance> accounts, List<OpenHold> openHold
      * @param trades         how many such trades the ledger has
      * @param foreignIds     trades recorded under this symbol id whose id does not carry it (written by
      *                       something other than the engine); ignored for the mark
+     * @param lastTradeFingerprint {@code BalanceHoldStore.tradeFingerprint} of the highest trade, or {@code null}
      */
-    public record SymbolTrades(int symbolId, long highestTradeId, long trades, long foreignIds) {
+    public record SymbolTrades(int symbolId, long highestTradeId, long trades, long foreignIds,
+                               String lastTradeFingerprint) {
+        /** Without the last trade's fingerprint (it is then not written, and risk sync cannot check the mark's id). */
+        public SymbolTrades(final int symbolId, final long highestTradeId, final long trades, final long foreignIds) {
+            this(symbolId, highestTradeId, trades, foreignIds, null);
+        }
+
         /** The {@code n} of the highest trade: how many trades the engine has made for this symbol. */
         public long highestNumber() {
             return highestTradeId & ((1L << 40) - 1L);

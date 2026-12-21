@@ -24,6 +24,7 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
     private final ConcurrentHashMap<Long, HoldRecord> holds = new ConcurrentHashMap<>();
     /** Highest trade id applied per symbol id: the mirror of the Redis {@code risk:last-trade} hash. */
     private final ConcurrentHashMap<Integer, Long> lastTradeBySymbol = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, String> lastTradeFingerprint = new ConcurrentHashMap<>();
     private final java.util.Set<String> creditedEvents = ConcurrentHashMap.newKeySet();
     /**
      * Mirror of the Redis {@code ordseen:<orderId>} tombstones. Never pruned, so it grows by one entry per order
@@ -115,6 +116,15 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
      * A trade spent part of the order's hold: the funds leave the account, so {@code locked} drops and
      * {@code available} does not change. Takes at most what the hold has. Caller holds {@link #lock}.
      */
+    /** Mirror of apply_trade.lua's check: the hold's account has at least what the hold will spend locked. */
+    private boolean covered(final long orderId, final long amount) {
+        final HoldRecord hold = holds.get(orderId);
+        if (hold == null) {
+            return true;
+        }
+        return balances.getOrDefault(hold.key(), new Balance(0L, 0L)).locked() >= Math.min(amount, hold.amount());
+    }
+
     private void spend(final long orderId, final long amount) {
         final HoldRecord hold = holds.get(orderId);
         if (hold == null) {
@@ -144,7 +154,13 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
         synchronized (lock) {
             final Long last = lastTradeBySymbol.get(symbolId);
             final long mark = last == null ? 0L : last;
+            final String fingerprint = BalanceHoldStore.tradeFingerprint(tradeId, buyOrderId, sellOrderId,
+                    buyerAccountId, sellerAccountId, notional, qty);
             if (last != null && tradeId <= last) {
+                final String seen = lastTradeFingerprint.get(symbolId);
+                if (tradeId == last && seen != null && !seen.equals(fingerprint)) {
+                    return new TradeResult(TradeStatus.MISMATCH, mark);
+                }
                 return new TradeResult(TradeStatus.ALREADY_APPLIED, mark);
             }
             if (last != null && tradeId != last + 1L) {
@@ -153,11 +169,15 @@ public final class AtomicInMemoryBalanceHoldStore implements BalanceHoldStore {
             if (exceedsLimit(sellerAccountId, quoteAsset, notional) || exceedsLimit(buyerAccountId, baseAsset, qty)) {
                 return new TradeResult(TradeStatus.BALANCE_LIMIT_EXCEEDED, mark);
             }
+            if (!covered(buyOrderId, notional) || !covered(sellOrderId, qty)) {
+                return new TradeResult(TradeStatus.INCONSISTENT, mark);
+            }
             credit(sellerAccountId, quoteAsset, notional);
             credit(buyerAccountId, baseAsset, qty);
             spend(buyOrderId, notional);
             spend(sellOrderId, qty);
             lastTradeBySymbol.put(symbolId, tradeId);
+            lastTradeFingerprint.put(symbolId, fingerprint);
             return new TradeResult(TradeStatus.APPLIED, tradeId);
         }
     }

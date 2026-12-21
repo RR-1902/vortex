@@ -53,7 +53,35 @@ public interface BalanceHoldStore {
          * A credit would take an account above {@link com.vortex.contracts.AmountLimits#MAX_ACCOUNT_BALANCE}.
          * <b>Not applied.</b> The caller must stop.
          */
-        BALANCE_LIMIT_EXCEEDED
+        BALANCE_LIMIT_EXCEEDED,
+        /**
+         * The trade id is the symbol's mark but the trade is a different one: a trade id used twice (an engine
+         * numbering its trades from 1 again). <b>Not applied.</b> The caller must stop: {@link TradeMismatchException}.
+         */
+        MISMATCH,
+        /**
+         * One of the trade's holds claims more than its account has locked. <b>Not applied.</b> The caller must
+         * stop: {@link RiskStoreInconsistentException}.
+         */
+        INCONSISTENT
+    }
+
+    /**
+     * What identifies a trade's content, to tell a redelivery (the same trade under the same id) from a trade id
+     * used twice: SHA-256, hex, over the orders, accounts, notional and quantity. The Redis store keeps it with
+     * each symbol's mark; the rebuild computes it from the ledger's row.
+     */
+    static String tradeFingerprint(final long tradeId, final long buyOrderId, final long sellOrderId,
+                                   final long buyerAccountId, final long sellerAccountId, final long notional,
+                                   final long qty) {
+        try {
+            final byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest((tradeId + "|" + buyOrderId
+                    + "|" + sellOrderId + "|" + buyerAccountId + "|" + sellerAccountId + "|" + notional + "|" + qty)
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            return java.util.HexFormat.of().formatHex(d);
+        } catch (final java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is missing from this JVM", e);
+        }
     }
 
     /**

@@ -52,6 +52,8 @@ import java.util.TreeMap;
 public final class RebuildPlan {
     /** Hash of per-symbol trade marks, as {@link RedisBalanceHoldStore} names it. */
     public static final String LAST_TRADE_KEY = RedisBalanceHoldStore.LAST_TRADE_KEY;
+    /** Fingerprint of each symbol's last trade, beside the mark (see {@code apply_trade.lua}, status 4). */
+    public static final String LAST_TRADE_HASH_KEY = RedisBalanceHoldStore.LAST_TRADE_HASH_KEY;
 
     /** One key (or one hash field) to write. */
     public sealed interface Write permits HashWrite, StringWrite, HashFieldWrite, FloorWrite {
@@ -140,10 +142,10 @@ public final class RebuildPlan {
     }
 
     /** How many writes of each kind, for the summary. */
-    public record Counts(int balances, int holds, int tombstones, int tombstonesExpired, int marks, int deposits,
-                         int floors) {
+    public record Counts(int balances, int holds, int tombstones, int tombstonesExpired, int marks,
+                         int markFingerprints, int deposits, int floors) {
         public int total() {
-            return balances + holds + tombstones + marks + deposits + floors;
+            return balances + holds + tombstones + marks + markFingerprints + deposits + floors;
         }
     }
 
@@ -286,6 +288,7 @@ public final class RebuildPlan {
 
         // One mark per configured symbol that has traded: the next trade risk sync applies is exactly the one after.
         int marks = 0;
+        int fingerprints = 0;
         for (final LedgerState.SymbolTrades t : new TreeMap<>(ledger.symbols()).values()) {
             if (t.foreignIds() > 0L) {
                 warnings.add("symbol " + t.symbolId() + ": " + t.foreignIds() + " trades in the ledger have ids that "
@@ -306,6 +309,10 @@ public final class RebuildPlan {
                         + t.highestTradeId());
             }
             writes.add(new HashFieldWrite(LAST_TRADE_KEY, String.valueOf(t.symbolId()), padded(t.highestTradeId())));
+            if (t.lastTradeFingerprint() != null) {
+                writes.add(new HashFieldWrite(LAST_TRADE_HASH_KEY, String.valueOf(t.symbolId()), t.lastTradeFingerprint()));
+                fingerprints++;
+            }
             marks++;
         }
 
@@ -329,7 +336,7 @@ public final class RebuildPlan {
             floors++;
         }
         return new RebuildPlan(writes, bad, warnings, new Counts(balances, holdWrites.size() - tombstones,
-                tombstones, expired, marks, ledger.depositEventIds().size(), floors), orderFloor);
+                tombstones, expired, marks, fingerprints, ledger.depositEventIds().size(), floors), orderFloor);
     }
 
     private static boolean fitsLong(final BigDecimal v) {

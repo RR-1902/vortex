@@ -768,10 +768,11 @@ s10_lose_redis() {
     if docker stop -t 30 "$(container_of "$_s")" > /dev/null 2>&1; then pass "docker stop of $_s at $(now_utc)"; else fail "docker stop of $_s"; fi
   done
   # The tool must exist in the image, see a quiet system and a consistent ledger before anything is destroyed:
-  # a dry run over the intact Redis must answer 4 (every key it would write is still there).
+  # a dry run over the intact Redis must refuse because Redis is not empty: exit 5 (idempotency keys, which the
+  # ledger cannot account for, are there) or 4 (only keys it would write itself). 1, 2 or 3 stop the scenario.
   rebuild_run rebuild-dry --dry-run
-  if [ "$REBUILD_EXIT" = "4" ]; then pass "dry run before the loss: quiet, ledger consistent, Redis still full (exit 4)"; else
-    fail "dry run before the loss: quiet, ledger consistent, Redis still full (exit 4)" "exit $REBUILD_EXIT: $(tr -d '\n' < "$D/rebuild-dry.json" | cut -c1-600) $(tail -n 3 "$D/rebuild-dry.err" | tr '\n' ' ' | cut -c1-300)"
+  if [ "$REBUILD_EXIT" = "5" ] || [ "$REBUILD_EXIT" = "4" ]; then pass "dry run before the loss: quiet, ledger consistent, Redis still full (exit $REBUILD_EXIT)"; else
+    fail "dry run before the loss: quiet, ledger consistent, Redis still full (exit 4 or 5)" "exit $REBUILD_EXIT: $(tr -d '\n' < "$D/rebuild-dry.json" | cut -c1-600) $(tail -n 3 "$D/rebuild-dry.err" | tr '\n' ' ' | cut -c1-300)"
     for _s in settlement risk-sync gateway; do start_container "$_s"; done
     finish_scenario "$_f0"; return
   fi

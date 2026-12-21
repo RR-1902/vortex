@@ -21,4 +21,14 @@ public interface RebuildTarget {
 
     /** How many keys match {@code pattern} (a Redis glob), for the report. */
     long count(String pattern);
+
+    /**
+     * State in the target that the ledger cannot account for, for accounts in scope, one line each (at most
+     * {@code limit}): a {@code hold:*} key that is not among {@code plannedHolds}, an idempotency key
+     * ({@code idem:<account>:*}), and a request in a pending-intent index ({@code idem:pending*}). Rebuilding over
+     * any of it is unsafe: a stale hold claims locked funds the rebuilt balance does not have, and a surviving
+     * intent would be resumed and reserve a second time.
+     */
+    List<String> foreignState(java.util.Set<String> plannedHolds, java.util.function.LongPredicate accountInScope,
+                              int limit);
 }

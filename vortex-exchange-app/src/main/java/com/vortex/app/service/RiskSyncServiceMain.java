@@ -84,6 +84,10 @@ public final class RiskSyncServiceMain {
                             .counter("vortex_risk_sync_trades_already_applied_total",
                                     "Trades the risk store had applied before (redeliveries and engine replays); "
                                             + "they are skipped.", consumer.tradesAlreadyAppliedCount())
+                            .counter("vortex_risk_sync_trades_below_mark_total",
+                                    "Of those, trades whose id was below the symbol's last applied trade (a replay after "
+                                            + "an engine restart, or trade ids issued again: runbook 6.12).",
+                                    consumer.tradesBelowMarkCount())
                             .counter("vortex_risk_sync_failures_total",
                                     "1 once the consumer has stopped on an error (the process then exits).",
                                     consumer.failure() == null ? 0 : 1)

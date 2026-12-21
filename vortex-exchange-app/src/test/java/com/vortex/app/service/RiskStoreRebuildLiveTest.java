@@ -223,6 +223,9 @@ class RiskStoreRebuildLiveTest {
                     assertEquals("1", raw.get("credited:" + d), d);
                 }
                 final String mark = raw.hget(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(sym.symbolId()));
+                final String markFingerprint = raw.hget(RedisBalanceHoldStore.LAST_TRADE_HASH_KEY,
+                        String.valueOf(sym.symbolId()));
+                assertTrue(markFingerprint != null, "risk sync stores the last trade's fingerprint beside the mark");
                 assertTrue(mark != null && !holds.isEmpty(), "mark " + mark + ", " + holds.size() + " live holds");
                 for (final long a : accounts) {
                     final long[] pg = ledgerBalance(ds, a, "USD");
@@ -238,6 +241,14 @@ class RiskStoreRebuildLiveTest {
                 depositIds.forEach(d -> lost.add("credited:" + d));
                 raw.del(lost.toArray(new String[0]));
                 raw.hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(sym.symbolId()));
+                raw.hdel(RedisBalanceHoldStore.LAST_TRADE_HASH_KEY, String.valueOf(sym.symbolId()));
+                // A real loss takes the idempotency keys too, and the rebuild refuses while any of this scope's exist.
+                final List<String> idem = raw.keys("idem:*");
+                final List<String> ours = idem.stream().filter(k -> accounts.stream()
+                        .anyMatch(a -> k.startsWith("idem:" + a + ":"))).toList();
+                if (!ours.isEmpty()) {
+                    raw.del(ours.toArray(new String[0]));
+                }
 
                 // 5. Rebuild exactly this run's scope from the ledger. The floor goes to a private key: the shared
                 // order-id sequence must not be touched by a test.
@@ -252,16 +263,16 @@ class RiskStoreRebuildLiveTest {
                 assertEquals(depositIds.size(), state.depositEventIds().size());
                 final RiskStoreRebuild.Report report;
                 try (RedisRebuildTarget target = new RedisRebuildTarget(REDIS_URL, Duration.ofSeconds(60))) {
-                    report = RiskStoreRebuild.run(state, settings, target, new RiskStoreRebuild.Options(false, false, 7));
+                    report = RiskStoreRebuild.run(state, settings, target, new RiskStoreRebuild.Options(false, false, 7), accounts::contains);
                     assertEquals(RiskStoreRebuild.Status.WRITTEN, report.status(), report.inconsistencies().toString());
                     assertTrue(report.present().isEmpty(), "nothing of this scope was left in Redis");
 
                     // Run again: refused without --force, and with it changes nothing.
                     final RiskStoreRebuild.Report again = RiskStoreRebuild.run(state, settings, target,
-                            new RiskStoreRebuild.Options(false, false, 7));
+                            new RiskStoreRebuild.Options(false, false, 7), accounts::contains);
                     assertEquals(RiskStoreRebuild.Status.TARGET_NOT_EMPTY, again.status());
                     final RiskStoreRebuild.Report forced = RiskStoreRebuild.run(state, settings, target,
-                            new RiskStoreRebuild.Options(true, false, 7));
+                            new RiskStoreRebuild.Options(true, false, 7), accounts::contains);
                     assertEquals(RiskStoreRebuild.Status.WRITTEN, forced.status());
                     assertEquals(report.counts().total() - report.counts().floors(), forced.present().size());
                     assertEquals(0, forced.changed(), "a second rebuild over the first changes nothing: "
@@ -297,6 +308,8 @@ class RiskStoreRebuildLiveTest {
                     assertEquals(-1L, raw.ttl("credited:" + d), "deposit markers are permanent");
                 }
                 assertEquals(mark, raw.hget(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(sym.symbolId())));
+                assertEquals(markFingerprint, raw.hget(RedisBalanceHoldStore.LAST_TRADE_HASH_KEY,
+                        String.valueOf(sym.symbolId())), "the rebuilt fingerprint is the one risk sync computed");
                 assertTrue(Long.parseLong(raw.get(privateSequence)) >= acceptedOrders.stream().mapToLong(x -> x).max()
                         .orElseThrow(), "the order-id floor is above every id this run's orders got");
 
@@ -353,6 +366,7 @@ class RiskStoreRebuildLiveTest {
                 markers.add("rbtest:" + run + ":order-seq");
                 raw.del(markers.toArray(new String[0]));
                 raw.hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(sym.symbolId()));
+                raw.hdel(RedisBalanceHoldStore.LAST_TRADE_HASH_KEY, String.valueOf(sym.symbolId()));
             }
         } finally {
             rawClient.shutdown();
