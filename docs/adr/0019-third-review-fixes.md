@@ -169,8 +169,31 @@ and risk sync.
 
 ## Verification
 
-Not run yet: the test machine was not available while this was written. Compiled (`test-compile`, whole reactor)
-on the development laptop. The table says what each test checks and how it relates to the code before the fix.
+Run on zangetsu at commit `043b959` (suite totals in ADR 0018: **442 run, 0 failures, 71 skipped** without
+`VORTEX_LIVE`, **442 run, 0 failures, 0 skipped** with it). Two of the new live tests failed on the first run, for
+reasons in the tests, not the code: `PostgresSettlementLiveTest` did not apply the schema (the shared database
+predated the `deposits` table), and its new tests used account ids inside another test's range; both fixed.
+
+"Before" is what the test reported against the code before the fixes (commit `f54ec36`), run on zangetsu on the
+same infrastructure. Where the test needs an API the fix adds, a copy written against the old API was run (named
+`BeforeFix*`, kept out of the repository); its assertion is the same.
+
+| # | Test | Before the fix (observed) |
+| :--- | :--- | :--- |
+| H1 ledger | trade / hold under an applied event id | `Expected java.lang.RuntimeException to be thrown, but nothing was thrown` (both: the old ledger returned `DUPLICATE_IGNORED` / `false`) |
+| H1 risk | another trade under the mark's id | `expected: not equal but was: <ALREADY_APPLIED>` |
+| H2 | a trade over a hold its account does not cover (live Redis) | `TradeResult[status=APPLIED, ...]`, buyer USD `Balance[available=0, locked=-100]` |
+| M1 | a deposit whose id is an engine event id, then the real trade | `expected: <SETTLED> but was: <DUPLICATE_IGNORED>`: the ledger skipped the real trade |
+| M1 | gateway: a deposit id of 97 characters (and the engine prefixes) | `expected: <400> but was: <202>` |
+| M1 | `FundsDepositMessage` with a 121-character id | `Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown` |
+| L1 | a failed write for one symbol, then a write for another | `ETH-USD's partition just refused a write ==> expected: <false> but was: <true>` |
+| L2 | 17 s with the broker not answering | `still ready ==> expected: <false> but was: <true>` |
+| L4 | a trade credit above the account limit (live ledger) | `Expected AccountLimitExceededException to be thrown, but nothing was thrown` |
+| L4 | `SymbolCatalog.parse("BTC-USD:1:BTC:USD:100000000:100000000")` | `Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown` |
+| Minor | placeholder database password | `Expected java.lang.IllegalStateException to be thrown, but nothing was thrown` |
+| H1(c), M2, M3, M4, L3 | `TradeNumberingCheckTest`, `TopicIdentityTest`, `RedisConnectionSettingsTest.clientsResolveNamesThroughTheJvm`, the drift tests, `settleThroughFoldsInOnlyCommandsKnownToBeComplete` | not run before: new classes or methods; they pass now |
+
+The table below lists the committed tests per finding.
 
 | # | Test | Before the fix |
 | :--- | :--- | :--- |
@@ -190,7 +213,7 @@ on the development laptop. The table says what each test checks and how it relat
 
 ## Risks & open items
 
-- **Not yet run** (above). The live tests and s10 in particular.
+- **s10 has not been run** (left to the owner); everything else above was run.
 - **Below the mark a regression is only counted in Redis**; the ledger stops at its first trade.
 - **`deposit-id:*` bindings** are still not rebuilt (ADR 0018 open item).
 - **The topic-id record of risk sync is lost with Redis** and taken on trust on the next start.

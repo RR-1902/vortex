@@ -218,7 +218,29 @@ machine shared with other work. No timing below is a benchmark.
 | 2 | `RedisTimeoutLiveTest` (live, through a proxy that holds Redis's replies): a claim and a reserve time out *after* their scripts ran and are finished once, with the intent's order id and one hold; the late reply is discarded and the connection stays in step; a silent Redis costs one command timeout, a gone Redis nothing, an unreachable broker at most the ack timeout | the bound tests would wait 60 s | see below |
 | 3 | `LoadGeneratorMainTest` (4) against a fake gateway that loses answers before and after executing, answers 503 after executing, and goes down when the load ends | F1's evidence: 107 orders forgotten, `nothingLeftLocked:false`; exit 2 without JSON when the gateway was down at the end. The tests need seams the old class did not have, so they were not run against it | |
 
-Suite totals and measured bounds: filled in below after the runs.
+Suite totals (surefire: run / failures / errors / skipped) at commit `043b959`, on zangetsu against the compose
+Kafka, PostgreSQL 18.7 and Redis 7.4.8 of project `vortex`:
+
+| Run | contracts | matching | risk | settlement | gateway | market data | app | Total |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `sh scripts/mvn-docker.sh test` | 22/0/0/0 | 69/0/0/2 | 75/0/0/27 | 56/0/0/25 | 67/0/0/15 | 23/0/0/0 | 130/0/0/2 | **442 run, 0 failures, 71 skipped** |
+| `VORTEX_LIVE=1 sh scripts/mvn-docker.sh test` | 22/0/0/0 | 69/0/0/0 | 75/0/0/0 | 56/0/0/0 | 67/0/0/0 | 23/0/0/0 | 130/0/0/0 | **442 run, 0 failures, 0 skipped** |
+
+Measured in those runs (a shared machine; these are bounds, not benchmarks):
+
+| What | Result |
+| :--- | :--- |
+| Order log unreachable (ack timeout 1.5 s) | `KafkaOrderPublisherTest`: first write 1,815 / 1,973 ms (the producer's first metadata attempt), second 1,501 ms; through the pipeline (`RedisTimeoutLiveTest`) 503 after 1,523 ms |
+| Redis answering nothing (command timeout 400 ms) | 503 after 401 ms |
+| Redis gone (command timeout 5 s, commands refused while disconnected) | 503 after 1 ms |
+| A claim / a reserve whose reply came after the timeout | 503 after 411 / 417 ms; each finished exactly once with the intent's order id and one hold |
+| A Redis that accepts and never answers (timeouts 1 s) | given up on after 1,049 and 2,840 ms (two runs) |
+| Load generator through a flaky gateway | 104 and 105 faults injected, 114 and 115 orders placed, every one cancelled, JSON printed, PASS |
+| Rebuild (`RiskStoreRebuildLiveTest`) | 24 balances, 129 holds, 129 tombstones, 1 mark, 24 deposit markers in 45 batches of 7, from 246 trades and 456 accepted orders; every key equal to what was lost; then a trade against a rebuilt hold and every order cancelled, stores equal |
+
+The same code before the fix, with the bound tests rewritten against its API (`assertTimeoutPreemptively`):
+the unreachable broker held the write for the whole 15 s limit (it would have waited `max.block.ms` = 60 s), and
+the silent Redis for the whole 20 s limit (Lettuce's default 60 s).
 
 ## Risks & open items
 
