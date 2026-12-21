@@ -85,6 +85,7 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong applied = new AtomicLong();
     private volatile Throwable failure;
+    private final com.vortex.contracts.kafka.KafkaContact contact;
     /** The record being applied and what it decoded to; only read when reporting a failure. */
     private ConsumerRecord<String, byte[]> currentRecord;
     private String currentEvent;
@@ -116,6 +117,16 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
                             final SettlementLedger ledger, final SettlementLedger durableLedger,
                             final Map<Integer, SymbolConfig> symbols,
                             final FundsCreditSink creditSink, final Runnable onFailure) {
+        this(consumer, topics, ledger, durableLedger, symbols, creditSink, onFailure, System::nanoTime);
+    }
+
+    /** For tests: with a clock, to show that readiness follows contact with Kafka. */
+    SettlementEventConsumer(final Consumer<String, byte[]> consumer, final TopicNames topics,
+                            final SettlementLedger ledger, final SettlementLedger durableLedger,
+                            final Map<Integer, SymbolConfig> symbols,
+                            final FundsCreditSink creditSink, final Runnable onFailure,
+                            final java.util.function.LongSupplier nanoClock) {
+        this.contact = new com.vortex.contracts.kafka.KafkaContact(consumer, nanoClock);
         this.consumer = Objects.requireNonNull(consumer, "consumer must not be null");
         this.offsets = new StrictOffsets(consumer, "settlement consumer");
         this.settlementTopic = topics.settlementEvents();
@@ -149,6 +160,7 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
             while (running.get()) {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
                 polled = offsets.assigned();
+                contact.afterPoll(polled, !records.isEmpty());
                 for (final ConsumerRecord<String, byte[]> rec : records) {
                     currentRecord = rec;
                     currentEvent = "undecoded event";
@@ -178,7 +190,7 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
      * assignment.
      */
     public boolean ready() {
-        return polled && offsets.assigned() && failure == null;
+        return polled && offsets.assigned() && failure == null && contact.recent();
     }
 
     private void fail(final RuntimeException e) {

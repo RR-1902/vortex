@@ -6,6 +6,7 @@ import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.contracts.VortexWireCodec;
+import com.vortex.contracts.kafka.KafkaContact;
 import com.vortex.contracts.kafka.StrictOffsets;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -62,6 +63,7 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
     private volatile long lastBelowMarkWarning;
     private volatile Throwable failure;
     private volatile boolean polled;
+    private final KafkaContact contact;
 
     public RiskHoldSyncConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
                                 final BalanceHoldStore store, final Map<Integer, SymbolConfig> symbols) {
@@ -71,6 +73,14 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
     /** For tests: any {@link Consumer}, e.g. Kafka's {@code MockConsumer}. */
     RiskHoldSyncConsumer(final Consumer<String, byte[]> consumer, final TopicNames topics,
                          final BalanceHoldStore store, final Map<Integer, SymbolConfig> symbols) {
+        this(consumer, topics, store, symbols, System::nanoTime);
+    }
+
+    /** For tests: with a clock, to show that readiness follows contact with Kafka. */
+    RiskHoldSyncConsumer(final Consumer<String, byte[]> consumer, final TopicNames topics,
+                         final BalanceHoldStore store, final Map<Integer, SymbolConfig> symbols,
+                         final java.util.function.LongSupplier nanoClock) {
+        this.contact = new KafkaContact(consumer, nanoClock);
         this.consumer = consumer;
         this.offsets = new StrictOffsets(consumer, "risk sync consumer");
         this.topic = topics.settlementEvents();
@@ -100,6 +110,7 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
             while (running.get()) {
                 final ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(50));
                 polled = offsets.assigned();
+                contact.afterPoll(polled, !records.isEmpty());
                 for (final ConsumerRecord<String, byte[]> rec : records) {
                     current = rec;
                     apply(rec.value());
@@ -220,7 +231,7 @@ public final class RiskHoldSyncConsumer implements Runnable, AutoCloseable {
      * the assignment.
      */
     public boolean ready() {
-        return polled && offsets.assigned() && failure == null;
+        return polled && offsets.assigned() && failure == null && contact.recent();
     }
 
     public void stop() {

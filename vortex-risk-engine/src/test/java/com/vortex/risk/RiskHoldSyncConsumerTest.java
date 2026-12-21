@@ -213,4 +213,55 @@ class RiskHoldSyncConsumerTest {
                     quoteAsset, baseAsset, notional, qty);
         }
     }
+
+    /**
+     * L2 (third review): empty polls do not keep the consumer ready. With the broker unreachable its probe times out
+     * and readiness lapses after the contact window; when the broker answers again it is ready again.
+     */
+    @Test
+    void readinessLapsesWhenTheBrokerStopsAnsweringAndReturnsWhenItAnswers() throws Exception {
+        final java.util.concurrent.atomic.AtomicBoolean unreachable = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1L);
+        final MockConsumer<String, byte[]> broker = new MockConsumer<>("none") {
+            @Override
+            public synchronized Map<TopicPartition, Long> endOffsets(final java.util.Collection<TopicPartition> p,
+                                                                     final Duration timeout) {
+                if (unreachable.get()) {
+                    throw new org.apache.kafka.common.errors.TimeoutException("broker unreachable");
+                }
+                return super.endOffsets(p, timeout);
+            }
+        };
+        broker.schedulePollTask(() -> {
+            broker.updateBeginningOffsets(Map.of(EVENTS, 0L));
+            broker.updateEndOffsets(Map.of(EVENTS, 1L));
+            broker.rebalance(List.of(EVENTS));
+            broker.seek(EVENTS, 0L);
+            broker.addRecord(new ConsumerRecord<>(EVENTS.topic(), 0, 0, "BTC-USD", cancelled(BUY_ORDER, BUYER)));
+        });
+        final RiskHoldSyncConsumer consumer = new RiskHoldSyncConsumer(broker, TOPICS, store,
+                Map.of(BTC_USD.symbolId(), BTC_USD), clock::get);
+        final Thread loop = new Thread(consumer, "risk-sync-contact-test");
+        loop.start();
+        try {
+            assertTimeoutPreemptively(LIMIT, () -> {
+                while (!consumer.ready()) {
+                    Thread.sleep(2L);
+                }
+                unreachable.set(true);
+                clock.addAndGet(Duration.ofSeconds(20).toNanos());
+                Thread.sleep(200L); // polls keep returning nothing
+                assertFalse(consumer.ready(), "20 s without an answer from the broker: not ready");
+                unreachable.set(false);
+                clock.addAndGet(Duration.ofSeconds(6).toNanos()); // the next probe is due
+                while (!consumer.ready()) {
+                    Thread.sleep(2L);
+                }
+            });
+            assertNull(consumer.failure());
+        } finally {
+            consumer.stop();
+            loop.join(10_000L);
+        }
+    }
 }
