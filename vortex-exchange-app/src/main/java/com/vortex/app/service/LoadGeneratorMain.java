@@ -705,20 +705,35 @@ public final class LoadGeneratorMain {
         return n;
     }
 
-    /** Polls the three lags until all are zero on two consecutive reads, or the timeout. */
+    /**
+     * Polls the three lags until all are zero on two consecutive reads, or the timeout. A lag whose URL is
+     * configured but cannot be read (the service is restarting, its metrics are not up yet) is not zero: drained
+     * means every configured service said 0. Only a lag with no URL configured is left out.
+     */
     private ObjectNode drain(final long loadEndNanos) throws InterruptedException {
         final ObjectNode n = JSON.createObjectNode();
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(cfg.drainTimeoutSeconds());
+        final java.util.Set<String> configured = new java.util.HashSet<>();
+        if (cfg.matchingMetrics() != null) {
+            configured.add("engineInputLag");
+        }
+        if (cfg.settlement() != null) {
+            configured.add("settlementLag");
+        }
+        if (cfg.riskSyncMetrics() != null) {
+            configured.add("riskSyncLag");
+        }
         int zeroReads = 0;
         ObjectNode last = lags();
         while (System.nanoTime() < deadline) {
             last = lags();
             boolean zero = true;
-            boolean any = false;
-            for (final JsonNode v : last) {
-                if (!v.isNull()) {
-                    any = true;
-                    zero &= v.asDouble() == 0d;
+            boolean any = !configured.isEmpty();
+            for (final var e : last.properties()) {
+                if (e.getValue().isNull()) {
+                    zero &= !configured.contains(e.getKey()); // configured but unreadable: not drained yet
+                } else {
+                    zero &= e.getValue().asDouble() == 0d;
                 }
             }
             if (!any) {
