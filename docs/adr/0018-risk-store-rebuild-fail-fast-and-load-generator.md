@@ -147,7 +147,8 @@ The causes suspected in CHAOS.md were the causes:
   deposit credit and reconciliation) keep Lettuce's 60 s / 10 s, now stated, and keep queueing while reconnecting:
   nobody waits on them, and a Redis restart shorter than a minute is ridden out without a fail-stop restart.
 - **The rest of the path.** An order makes at most six Redis round trips (rate limit, key lookup, order id, claim,
-  reserve, completion), each now bounded; the gateway's `/ready` ping uses a client with the same settings; the
+  reserve, completion), each now bounded (*amended, ADR 0020: two, the one-step admission and the completion,
+  which is no longer waited for*); the gateway's `/ready` ping uses a client with the same settings; the
   readiness probe and lag reads were bounded already (two seconds, ADR 0017 L14); the demo session's wait for its
   funding is `VORTEX_DEMO_FUNDING_TIMEOUT_MS`. So a request costs at most one command timeout when Redis answers
   nothing (the first step fails), nothing when Redis is gone (refused), at most the ack timeout when the broker is
