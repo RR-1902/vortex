@@ -1,5 +1,9 @@
 package com.vortex.gateway;
 
+import com.vortex.risk.BalanceHoldStore.ReserveResult;
+import com.vortex.risk.LuaScripts;
+import com.vortex.risk.PreTradeRiskService.HoldRequest;
+import com.vortex.risk.RedisBalanceHoldStore;
 import com.vortex.risk.RedisConnectionSettings;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
@@ -28,16 +32,22 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
     public static final String DEFAULT_ORDER_SEQUENCE_KEY = "vortex:order-seq";
 
     private enum Script {
-        CLAIM("/redis/idempotency.lua"),
-        COMPLETE("/redis/idempotency_complete.lua"),
-        STALE("/redis/idempotency_stale.lua"),
-        RATE_LIMIT("/redis/rate_limit.lua"),
-        ORDER_ID("/redis/order_id.lua");
+        CLAIM(loadResource("/redis/idempotency.lua")),
+        COMPLETE(loadResource("/redis/idempotency_complete.lua")),
+        STALE(loadResource("/redis/idempotency_stale.lua")),
+        RATE_LIMIT(loadResource("/redis/rate_limit.lua")),
+        ORDER_ID(loadResource("/redis/order_id.lua")),
+        /** admit_order.lua with the four scripts it combines, unchanged, as its functions (ADR 0020). */
+        ADMIT(LuaScripts.withFunctions(loadResource("/redis/admit_order.lua"),
+                LuaScripts.function("rate_limit", "/redis/rate_limit.lua"),
+                LuaScripts.function("order_id", "/redis/order_id.lua"),
+                LuaScripts.function("claim", "/redis/idempotency.lua"),
+                LuaScripts.function("reserve_balance", "/redis/reserve_balance.lua")));
 
         private final String source;
 
-        Script(final String resource) {
-            this.source = loadResource(resource);
+        Script(final String source) {
+            this.source = source;
         }
     }
 
@@ -164,6 +174,56 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
         final List<Object> res = eval(Script.ORDER_ID, ScriptOutputType.MULTI, new String[]{key},
                 new String[]{String.valueOf(idsPerMillisecond)});
         return new SequenceValue(Long.parseLong(String.valueOf(res.get(0))), Long.parseLong(String.valueOf(res.get(1))));
+    }
+
+    /**
+     * What {@code admit_order.lua} answered.
+     *
+     * @param code     0 rate limited, 2 the key exists ({@code payload} is what it holds), 1 claimed ({@code payload}
+     *                 is the intent written)
+     * @param sequence the order id allocated and the floor, for a claimed new order; otherwise {@code null}
+     * @param reserve  what the reserve decided, for a claimed new order whose reserve ran; otherwise {@code null}
+     */
+    public record AdmitReply(int code, String payload, SequenceValue sequence, ReserveResult reserve,
+                             String reserveError) {
+    }
+
+    /**
+     * The gateway's admission in one script: rate limit, key lookup, order id (new orders), claim with the intent,
+     * reserve (new orders with a hold). See {@code admit_order.lua} and {@link RedisOrderAdmission}.
+     *
+     * @param intent for a new order the intent after its id ({@code "|cap|fingerprint|command"}), else the intent
+     * @param hold   what to reserve for a new order, or {@code null} to leave the reserve to the resume
+     */
+    public AdmitReply admit(final String rateKey, final long windowMillis, final int maxRequests,
+                            final String idempotencyKey, final boolean newOrder, final String intent,
+                            final Duration intentTtl, final long accountId, final HoldRequest hold,
+                            final Duration orderSeenTtl, final long nowMillis) {
+        final String balanceKey = hold == null ? idempotencyKey : "bal:" + accountId + ":" + hold.asset();
+        final String[] keys = {rateKey, idempotencyKey, pendingIndexKey, orderSequenceKey, balanceKey};
+        final String[] args = {
+                String.valueOf(nowMillis), String.valueOf(windowMillis), String.valueOf(maxRequests),
+                nowMillis + "-" + UUID.randomUUID(),
+                newOrder ? "N" : "C", intent, ttlSeconds(intentTtl),
+                String.valueOf(RedisOrderIdAllocator.IDS_PER_MILLISECOND),
+                hold == null ? "0" : "1", hold == null ? "0" : String.valueOf(hold.amount()),
+                hold == null ? "" : hold.asset(), String.valueOf(accountId), ttlSeconds(orderSeenTtl)};
+        final List<Object> res = eval(Script.ADMIT, ScriptOutputType.MULTI, keys, args);
+        final int code = Integer.parseInt(String.valueOf(res.get(0)));
+        if (code != 1) {
+            return new AdmitReply(code, res.size() > 1 ? String.valueOf(res.get(1)) : null, null, null, null);
+        }
+        final String id = String.valueOf(res.get(2));
+        final SequenceValue sequence = id.isEmpty() ? null
+                : new SequenceValue(Long.parseLong(id), Long.parseLong(String.valueOf(res.get(3))));
+        if (res.size() == 4) {
+            return new AdmitReply(1, String.valueOf(res.get(1)), sequence, null, null);
+        }
+        if ("E".equals(String.valueOf(res.get(4)))) {
+            return new AdmitReply(1, String.valueOf(res.get(1)), sequence, null, String.valueOf(res.get(5)));
+        }
+        return new AdmitReply(1, String.valueOf(res.get(1)), sequence,
+                RedisBalanceHoldStore.reserveResult(res.get(4), res.get(5), res.get(6)), null);
     }
 
     /** What {@code key} holds in the idempotency store, without claiming it. */

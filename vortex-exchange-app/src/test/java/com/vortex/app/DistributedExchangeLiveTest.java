@@ -7,9 +7,9 @@ import com.vortex.gateway.ApiGatewayPipeline;
 import com.vortex.gateway.JwtVerifier;
 import com.vortex.gateway.KafkaOrderPublisher;
 import com.vortex.gateway.PendingIntentRecovery;
+import com.vortex.gateway.RedisOrderAdmission;
 import com.vortex.gateway.RedisOrderIdAllocator;
 import com.vortex.gateway.RedisPerimeterClient;
-import com.vortex.gateway.RedisRateLimiter;
 import com.vortex.marketdata.L2OrderBookView;
 import com.vortex.marketdata.MarketDataKafkaConsumer;
 import com.vortex.matching.book.OrderIdReplayWindow;
@@ -135,14 +135,16 @@ class DistributedExchangeLiveTest {
             final JwtVerifier jwt = new JwtVerifier(JWT_SECRET);
             // Every NEW_ORDER exactly as it went onto the log, so a second copy can be put there later.
             final List<OrderCommandMessage> loggedNewOrders = java.util.Collections.synchronizedList(new ArrayList<>());
+            // The deployed admission: rate limit, claim, order id and reserve in one script (ADR 0020).
             final ApiGatewayPipeline gateway = new ApiGatewayPipeline(jwt,
-                    new RedisRateLimiter(perimeter, 1_000_000, 1_000L), perimeter, new RedisOrderIdAllocator(perimeter),
+                    new RedisOrderAdmission(perimeter, 1_000_000, 1_000L, new RedisOrderIdAllocator(perimeter),
+                            redis.orderSeenTtl()), perimeter,
                     new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), cmd -> {
                         orderLog.accept(cmd);
                         if ("NEW_ORDER".equals(cmd.commandType())) {
                             loggedNewOrders.add(cmd);
                         }
-                    }, Duration.ofMinutes(5));
+                    }, Duration.ofMinutes(5), ApiGatewayPipeline.DEFAULT_INTENT_TTL);
             // Order ids advance with the clock (8 per millisecond), so the engine's replay window is also a span
             // of wall time; the sweeper must be able to re-publish an abandoned order well inside it.
             final Duration staleAfter = Duration.ofSeconds(30), sweepPeriod = Duration.ofSeconds(1);
