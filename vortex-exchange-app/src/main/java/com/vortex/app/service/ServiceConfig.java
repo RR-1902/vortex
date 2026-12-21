@@ -4,6 +4,7 @@ import com.vortex.contracts.SymbolCatalog;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.config.CommonConfig;
 import com.vortex.contracts.config.Env;
+import com.vortex.risk.RedisConnectionSettings;
 import com.vortex.settlement.PostgresDataSources;
 
 import java.nio.charset.StandardCharsets;
@@ -27,6 +28,8 @@ import java.util.regex.Pattern;
 public final class ServiceConfig {
     public static final String KAFKA = CommonConfig.KAFKA;
     public static final String REDIS = "VORTEX_REDIS_URL";
+    public static final String REDIS_COMMAND_TIMEOUT = "VORTEX_REDIS_COMMAND_TIMEOUT_MS";
+    public static final String REDIS_CONNECT_TIMEOUT = "VORTEX_REDIS_CONNECT_TIMEOUT_MS";
     public static final String SYMBOLS = CommonConfig.SYMBOLS;
     public static final String TOPIC_SUFFIX = CommonConfig.TOPIC_SUFFIX;
     public static final String JWT_SECRET = "VORTEX_JWT_SECRET";
@@ -75,6 +78,19 @@ public final class ServiceConfig {
             throw new IllegalStateException(REDIS + " must start with redis:// or rediss://");
         }
         return url;
+    }
+
+    /**
+     * The Redis client's timeouts: {@code VORTEX_REDIS_COMMAND_TIMEOUT_MS} and
+     * {@code VORTEX_REDIS_CONNECT_TIMEOUT_MS}, each a positive number of milliseconds, defaulting to
+     * {@code defaults} (the gateway passes {@link RedisConnectionSettings#REQUEST_PATH}: 2000 / 2000; the
+     * consumers {@link RedisConnectionSettings#BACKGROUND}: 60000 / 10000). Whether commands are refused while
+     * disconnected is the service's choice, not a setting.
+     */
+    public static RedisConnectionSettings redisConnection(final Env env, final RedisConnectionSettings defaults) {
+        final long command = positiveLong(env, REDIS_COMMAND_TIMEOUT, defaults.commandTimeout().toMillis());
+        final long connect = positiveLong(env, REDIS_CONNECT_TIMEOUT, defaults.connectTimeout().toMillis());
+        return defaults.withTimeouts(Duration.ofMillis(connect), Duration.ofMillis(command));
     }
 
     public static SymbolCatalog symbols(final Env env) {

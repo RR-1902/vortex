@@ -16,6 +16,7 @@ import com.vortex.gateway.VortexGrpcServer;
 import com.vortex.gateway.VortexTracer;
 import com.vortex.risk.PreTradeRiskService;
 import com.vortex.risk.RedisBalanceHoldStore;
+import com.vortex.risk.RedisConnectionSettings;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -55,7 +56,13 @@ import java.util.concurrent.CountDownLatch;
  * deployment is sized for, default 8000): the three are checked together against the engine's replay window
  * ({@link #timing}), {@code VORTEX_IDEMPOTENCY_TTL_SECONDS} (default 86400),
  * {@code VORTEX_ORDER_VIEW_PER_ACCOUNT} (default 100), {@code VORTEX_ORDER_VIEW_MAX_ACCOUNTS} (default 2000),
- * {@code VORTEX_ORDER_ID_FLOOR} (default 0: leave the order id sequence alone).
+ * {@code VORTEX_ORDER_ID_FLOOR} (default 0: leave the order id sequence alone),
+ * {@code VORTEX_REDIS_COMMAND_TIMEOUT_MS} / {@code VORTEX_REDIS_CONNECT_TIMEOUT_MS} (default 2000 / 2000).
+ *
+ * <p><b>Bounded waits.</b> No request waits for an unbounded time on a dependency: every Redis command at most
+ * the command timeout (commands are refused at once while the connection is down), every Kafka write at most
+ * the ack timeout ({@link KafkaOrderPublisher}, {@link FundsCommandPublisher}), a demo session's wait for its
+ * funding at most {@code VORTEX_DEMO_FUNDING_TIMEOUT_MS}, the readiness probe two seconds ({@link KafkaLag}).
  *
  * <p>{@code /ready} is 200 when the order view follows Kafka, Redis answers and the order log is writable
  * ({@link OrderLogReadiness}).
@@ -140,12 +147,22 @@ public final class GatewayServiceMain {
             }
         }
 
+        // A client waits on every Redis command here: short timeouts, and nothing queued while disconnected, so
+        // an outage is answered 503 at once instead of after a minute (ADR 0018).
+        final RedisConnectionSettings redisSettings =
+                ServiceConfig.redisConnection(env, RedisConnectionSettings.REQUEST_PATH);
+        LOG.log(Level.INFO, "redis: command timeout {0} ms, connect timeout {1} ms, commands refused while "
+                        + "disconnected; order log: every write answered within {2} ms",
+                String.valueOf(redisSettings.commandTimeout().toMillis()),
+                String.valueOf(redisSettings.connectTimeout().toMillis()),
+                String.valueOf(Math.max(1_000L, ackTimeout.toMillis())));
+
         final CountDownLatch done = new CountDownLatch(1);
-        try (RedisPerimeterClient perimeter =
-                     Startup.connect("redis (perimeter)", () -> new RedisPerimeterClient(redisUrl));
-             RedisBalanceHoldStore holds =
-                     Startup.connect("redis (risk store)", () -> new RedisBalanceHoldStore(redisUrl));
-             RedisScripts redis = Startup.connect("redis (counters)", () -> new RedisScripts(redisUrl));
+        try (RedisPerimeterClient perimeter = Startup.connect("redis (perimeter)",
+                     () -> new RedisPerimeterClient(redisUrl, redisSettings));
+             RedisBalanceHoldStore holds = Startup.connect("redis (risk store)",
+                     () -> new RedisBalanceHoldStore(redisUrl, redisSettings));
+             RedisScripts redis = Startup.connect("redis (counters)", () -> new RedisScripts(redisUrl, redisSettings));
              Admin admin = TopicProvisionerMain.admin(bootstrap)) {
             TopicProvisionerMain.awaitTopics(admin,
                     List.of(topics.ordersInbound(), topics.fundsCommands(), topics.ordersEvents()));
@@ -391,8 +408,9 @@ public final class GatewayServiceMain {
         private final RedisClient client;
         private final StatefulRedisConnection<String, String> connection;
 
-        RedisScripts(final String redisUrl) {
-            this.client = RedisClient.create(redisUrl);
+        RedisScripts(final String redisUrl, final RedisConnectionSettings settings) {
+            // The same timeouts as the request path: /ready pings through this connection and must not hang.
+            this.client = settings.newClient(redisUrl);
             try {
                 this.connection = client.connect();
             } catch (final RuntimeException e) {

@@ -1,5 +1,6 @@
 package com.vortex.gateway;
 
+import com.vortex.risk.RedisConnectionSettings;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
@@ -59,13 +60,35 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
      *                         store at different keys is not
      */
     public RedisPerimeterClient(final String redisUri, final String pendingIndexKey, final String orderSequenceKey) {
+        this(redisUri, pendingIndexKey, orderSequenceKey, RedisConnectionSettings.BACKGROUND);
+    }
+
+    /** The deployment's default keys, with explicit timeouts (the gateway service uses this). */
+    public RedisPerimeterClient(final String redisUri, final RedisConnectionSettings settings) {
+        this(redisUri, DEFAULT_PENDING_INDEX_KEY, DEFAULT_ORDER_SEQUENCE_KEY, settings);
+    }
+
+    /**
+     * @param settings how long a command may take and what happens while disconnected. Every script here is
+     *                 safe to have run when its caller saw a timeout: a claim that ran left its intent, which the
+     *                 retry or the sweeper resumes; a rate-limit entry or an order id that was taken and never
+     *                 used costs nothing (see {@link ApiGatewayPipeline} and {@link RedisConnectionSettings})
+     */
+    public RedisPerimeterClient(final String redisUri, final String pendingIndexKey, final String orderSequenceKey,
+                                final RedisConnectionSettings settings) {
         this.pendingIndexKey = pendingIndexKey;
         this.orderSequenceKey = orderSequenceKey;
-        this.client = RedisClient.create(redisUri);
-        this.connection = client.connect();
-        this.commands = connection.sync();
-        for (final Script s : Script.values()) {
-            shas[s.ordinal()] = commands.scriptLoad(s.source);
+        this.client = settings.newClient(redisUri);
+        try {
+            this.connection = client.connect();
+            this.commands = connection.sync();
+            for (final Script s : Script.values()) {
+                shas[s.ordinal()] = commands.scriptLoad(s.source);
+            }
+        } catch (final RuntimeException e) {
+            // A failed start is retried by the caller (Startup.connect): do not leak a client's threads per attempt.
+            client.shutdown();
+            throw e;
         }
     }
 

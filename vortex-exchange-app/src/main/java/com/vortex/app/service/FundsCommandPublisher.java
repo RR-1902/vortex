@@ -3,15 +3,14 @@ package com.vortex.app.service;
 import com.vortex.contracts.FundsDepositMessage;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.VortexWireCodec;
+import com.vortex.gateway.KafkaOrderPublisher;
 import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.serialization.ByteArraySerializer;
-import org.apache.kafka.common.serialization.StringSerializer;
+import org.apache.kafka.clients.producer.RecordMetadata;
 
 import java.time.Duration;
-import java.util.Properties;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -36,29 +35,27 @@ public final class FundsCommandPublisher implements AutoCloseable {
     private final String topic;
     private final long timeoutMillis;
 
+    /**
+     * Same producer settings as the order log ({@link KafkaOrderPublisher#producerConfig}): every wait inside
+     * the producer, {@code max.block.ms} included, is the ack timeout, so {@link #publish} returns or throws
+     * within it (at least one second) even while the broker is unreachable.
+     */
     public FundsCommandPublisher(final String bootstrapServers, final TopicNames topics, final Duration ackTimeout) {
-        final Properties props = new Properties();
-        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
-        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
-        props.put(ProducerConfig.ACKS_CONFIG, "all");
-        props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
-        props.put(ProducerConfig.LINGER_MS_CONFIG, "0");
-        props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, String.valueOf(Math.max(1_000L, ackTimeout.toMillis())));
-        props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, String.valueOf(Math.max(1_000L, ackTimeout.toMillis())));
-        this.producer = new KafkaProducer<>(props);
+        this.producer = new KafkaProducer<>(KafkaOrderPublisher.producerConfig(bootstrapServers, ackTimeout));
         this.topic = topics.fundsCommands();
-        this.timeoutMillis = ackTimeout.toMillis();
+        this.timeoutMillis = Math.max(1_000L, ackTimeout.toMillis());
     }
 
     public void publish(final FundsDepositMessage deposit) {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         try {
-            producer.send(new ProducerRecord<>(topic, String.valueOf(deposit.accountId()),
-                    VortexWireCodec.encodeFundsDeposit(deposit))).get(timeoutMillis, TimeUnit.MILLISECONDS);
+            final Future<RecordMetadata> ack = producer.send(new ProducerRecord<>(topic,
+                    String.valueOf(deposit.accountId()), VortexWireCodec.encodeFundsDeposit(deposit)));
+            ack.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted while logging deposit " + deposit.eventId(), e);
-        } catch (final ExecutionException | TimeoutException e) {
+        } catch (final ExecutionException | TimeoutException | RuntimeException e) {
             throw new IllegalStateException("funds log write failed for deposit " + deposit.eventId(), e);
         }
     }

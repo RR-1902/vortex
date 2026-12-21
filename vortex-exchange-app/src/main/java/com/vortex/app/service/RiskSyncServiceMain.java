@@ -4,6 +4,7 @@ import com.vortex.contracts.SymbolCatalog;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.config.Env;
 import com.vortex.risk.RedisBalanceHoldStore;
+import com.vortex.risk.RedisConnectionSettings;
 import com.vortex.risk.RiskHoldSyncConsumer;
 import org.apache.kafka.clients.admin.Admin;
 
@@ -25,12 +26,18 @@ import java.util.List;
  * <p>{@code /ready} is 200 only while the consumer holds its partition and has polled since it got it.
  *
  * <p>Environment: {@code VORTEX_KAFKA_BOOTSTRAP}, {@code VORTEX_SYMBOLS}, {@code VORTEX_TOPIC_SUFFIX},
- * {@code VORTEX_REDIS_URL}, {@code VORTEX_OPS_HOST} / {@code VORTEX_OPS_PORT}.
+ * {@code VORTEX_REDIS_URL}, {@code VORTEX_REDIS_COMMAND_TIMEOUT_MS} / {@code VORTEX_REDIS_CONNECT_TIMEOUT_MS}
+ * (default 60000 / 10000), {@code VORTEX_OPS_HOST} / {@code VORTEX_OPS_PORT}.
  */
 public final class RiskSyncServiceMain {
     private static final Logger LOG = System.getLogger(RiskSyncServiceMain.class.getName());
 
     private RiskSyncServiceMain() {
+    }
+
+    /** The risk-sync consumer group of a deployment (the rebuild checks that it is stopped and caught up). */
+    static String groupId(final TopicNames topics) {
+        return "vortex-risk-sync-" + topics.settlementEvents();
     }
 
     public static void main(final String[] args) {
@@ -51,11 +58,15 @@ public final class RiskSyncServiceMain {
         final SymbolCatalog catalog = ServiceConfig.symbols(env);
         final TopicNames topics = ServiceConfig.topics(env);
         final String redisUrl = ServiceConfig.redisUrl(env);
+        // Nobody waits on these commands: ride out a short Redis restart instead of fail-stopping on it. A command
+        // that times out stops the consumer uncommitted; every script it runs is idempotent on redelivery.
+        final RedisConnectionSettings redisSettings =
+                ServiceConfig.redisConnection(env, RedisConnectionSettings.BACKGROUND);
         final String opsHost = env.get(OpsServer.HOST_VAR, "0.0.0.0");
         final int opsPort = ServiceConfig.port(env, OpsServer.PORT_VAR, OpsServer.DEFAULT_PORT, true);
-        final String group = "vortex-risk-sync-" + topics.settlementEvents();
+        final String group = groupId(topics);
 
-        try (RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl));
+        try (RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl, redisSettings));
              Admin admin = TopicProvisionerMain.admin(bootstrap)) {
             TopicProvisionerMain.awaitTopics(admin, List.of(topics.settlementEvents()));
             TopicProvisioner.requireSinglePartition(admin, List.of(topics.settlementEvents()));
