@@ -177,7 +177,7 @@ services:
     command: ["com.vortex.app.service.SettlementServiceMain"]
     environment:
       <<: *vortex-env
-      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/${VORTEX_DB_NAME:-vortex}
       VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
       VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:?Set VORTEX_DB_PASSWORD in your environment or .env}
       VORTEX_RECONCILE_SECONDS: ${VORTEX_RECONCILE_SECONDS:-30}
@@ -293,7 +293,7 @@ services:
       VORTEX_LOAD_SYMBOL: ${VORTEX_LOAD_SYMBOL:-}
       VORTEX_LOAD_MID_PRICE: ${VORTEX_LOAD_MID_PRICE:-10000}
       # Optional: with these the generator also checks every account against the PostgreSQL ledger.
-      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/${VORTEX_DB_NAME:-vortex}
       VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
       VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:-}
     mem_limit: 512m
@@ -310,7 +310,7 @@ services:
     command: ["com.vortex.app.service.RiskStoreRebuildMain"]
     environment:
       <<: *vortex-env
-      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/vortex
+      VORTEX_DB_URL: jdbc:postgresql://postgres:5432/${VORTEX_DB_NAME:-vortex}
       VORTEX_DB_USER: ${VORTEX_DB_USER:-vortex}
       VORTEX_DB_PASSWORD: ${VORTEX_DB_PASSWORD:?Set VORTEX_DB_PASSWORD in your environment or .env}
     mem_limit: 768m
