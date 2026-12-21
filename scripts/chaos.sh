@@ -52,7 +52,7 @@ OUT="${CHAOS_OUT:-${TMPDIR:-/tmp}/vortex-$RUN}"
 SCENARIOS="s0_baseline s1_kill_matching s1b_crash_matching_supervised s2_kill_settlement s3_kill_risk_sync s4_kill_gateway s5_kill_postgres s6_kill_redis s7_kill_kafka s8a_pause_settlement s8b_pause_kafka s9_kill_everything"
 
 # Runnable by name only: s7b takes seven minutes and has not been run yet; probe_loadgen leaves orders behind.
-EXTRA_SCENARIOS="s7b_kill_kafka_long probe_loadgen"
+EXTRA_SCENARIOS="s7b_kill_kafka_long s7c_output_rejected probe_loadgen"
 
 FAILED=0
 CHECKS=0
@@ -597,6 +597,18 @@ fault_kill_kafka_long() {
   fault_kill_service
 }
 post_none() { :; }
+# The engine's output topic starts refusing every record (a non-retriable error, unlike a broker outage, which
+# the producer rides out by retrying for its delivery timeout). Input keeps flowing. The engine must stop rather
+# than snapshot or commit past what it could not write, crash-loop visibly while the topic refuses, and after
+# the topic is fixed replay from its snapshot and re-emit the same event ids, so the ledger ends up exact.
+kafka_cfg() { _topic="$1"; shift; MSYS_NO_PATHCONV=1 docker exec "$C_KAFKA" /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name "$_topic" "$@" > /dev/null 2>&1; }
+fault_output_rejected() {
+  M_RESTARTS_BEFORE="$(restarts_of "$(container_of matching)")"
+  _t="settlement.events${VORTEX_TOPIC_SUFFIX:+.$VORTEX_TOPIC_SUFFIX}"
+  if kafka_cfg "$_t" --alter --add-config max.message.bytes=16; then pass "$_t now refuses every record (max.message.bytes=16) at $(now_utc)"; else fail "set max.message.bytes on $_t"; fi
+  sleep "$FAULT_DOWN"
+  if kafka_cfg "$_t" --alter --delete-config max.message.bytes; then pass "$_t accepts records again after $FAULT_DOWN s"; else fail "restore max.message.bytes on $_t"; fi
+}
 
 # ---- one scenario -----------------------------------------------------------------------------------------------
 # scenario <name> <loadgen|driver> <load seconds> <seconds before the fault> <fault function> <post function>
@@ -667,6 +679,7 @@ s5_kill_postgres()   { FAULT_SERVICE=postgres; FAULT_DOWN=20; scenario s5_kill_p
 s6_kill_redis()      { FAULT_SERVICE=redis; FAULT_DOWN=20; scenario s6_kill_redis driver 100 20 fault_kill_service post_none; }
 s7_kill_kafka()      { FAULT_SERVICE=kafka; FAULT_DOWN=30; scenario s7_kill_kafka driver 120 20 fault_kill_service post_none; }
 # Longer than the engine producer's delivery timeout (Kafka's default, 120 s): its sends fail, not just wait.
+s7c_output_rejected() { FAULT_DOWN=45; scenario s7c_output_rejected driver 150 20 fault_output_rejected post_failstop; }
 s7b_kill_kafka_long() { FAULT_SERVICE=kafka; FAULT_DOWN=150; scenario s7b_kill_kafka_long driver 260 20 fault_kill_kafka_long post_failstop; }
 s8a_pause_settlement() { FAULT_SERVICE=settlement; FAULT_DOWN=30; scenario s8a_pause_settlement loadgen 70 12 fault_pause post_none; }
 s8b_pause_kafka()    { FAULT_SERVICE=kafka; FAULT_DOWN=15; scenario s8b_pause_kafka driver 90 20 fault_pause post_none; }
