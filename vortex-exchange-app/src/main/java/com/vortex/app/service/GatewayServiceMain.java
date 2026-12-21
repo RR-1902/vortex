@@ -180,9 +180,14 @@ public final class GatewayServiceMain {
                 // Readiness follows the order log: the last real write if there was one in the last 10 s,
                 // otherwise a metadata probe (at most one broker round trip every 5 s).
                 final KafkaLag broker = new KafkaLag(admin);
+                // Each symbol's own partition: the one its orders are written to and its engine reads.
+                final int inboundPartitions = Startup.connect("partitions of " + topics.ordersInbound(),
+                        () -> TopicProvisioner.partitionCount(admin, topics.ordersInbound()));
                 final OrderLogReadiness orderLogReady = new OrderLogReadiness(orderLog,
-                        () -> !Double.isNaN(broker.endOffset(topics.ordersInbound(), 0)),
-                        Duration.ofSeconds(10), Duration.ofSeconds(5));
+                        symbol -> !Double.isNaN(broker.endOffset(topics.ordersInbound(),
+                                com.vortex.matching.eventsource.KafkaMatchingConsumerLoop.partitionFor(symbol,
+                                        inboundPartitions))),
+                        catalog.asNameMap().keySet(), Duration.ofSeconds(10), Duration.ofSeconds(5));
                 final RedisOrderIdAllocator orderIds = new RedisOrderIdAllocator(perimeter, timing.maxOrderRate(),
                         timing.latestPublish(), REPLAY_WINDOW_IDS);
                 final ApiGatewayPipeline pipeline = new ApiGatewayPipeline(jwt,
