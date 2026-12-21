@@ -271,8 +271,8 @@ class PostgresSettlementLiveTest {
      */
     @Test
     void aTradeEventIdAppliedBeforeForADifferentTradeStopsInsteadOfBeingSkipped() throws SQLException {
-        final long buyer = RUN + 101, seller = RUN + 102, other = RUN + 103;
-        final TradeExecutedMessage trade = trade(RUN + 101, buyer, seller, 100L, 2L);
+        final long buyer = RUN + 900_101, seller = RUN + 900_102, other = RUN + 900_103;
+        final TradeExecutedMessage trade = trade(RUN + 900_101, buyer, seller, 100L, 2L);
         repo.deposit("reg-dep-u-" + buyer, buyer, "USD", 1_000L);
         repo.deposit("reg-dep-b-" + seller, seller, "BTC", 5L);
         repo.placeHold("reg-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 200L);
@@ -299,7 +299,7 @@ class PostgresSettlementLiveTest {
     /** The same for an ORDER_HOLD: a redelivery is a no-op, another hold under the same event id stops. */
     @Test
     void aHoldEventAppliedBeforeForADifferentHoldStops() throws SQLException {
-        final long acct = RUN + 104, order = (RUN + 104) * 2;
+        final long acct = RUN + 900_104, order = (RUN + 900_104) * 2;
         repo.deposit("regh-dep-" + acct, acct, "USD", 1_000L);
         assertTrue(repo.placeHold("regh-" + acct, order, acct, "USD", 300L));
         assertFalse(repo.placeHold("regh-" + acct, order, acct, "USD", 300L));
@@ -316,8 +316,8 @@ class PostgresSettlementLiveTest {
      */
     @Test
     void depositIdsAreNamespacedAndARedeliveryIsComparedWithTheFirst() throws SQLException {
-        final long buyer = RUN + 105, seller = RUN + 106;
-        final TradeExecutedMessage trade = trade(RUN + 105, buyer, seller, 100L, 1L);
+        final long buyer = RUN + 900_105, seller = RUN + 900_106;
+        final TradeExecutedMessage trade = trade(RUN + 900_105, buyer, seller, 100L, 1L);
         repo.deposit("ns-dep-u-" + buyer, buyer, "USD", 100L);
         repo.deposit("ns-dep-b-" + seller, seller, "BTC", 1L);
         repo.placeHold("ns-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 100L);
@@ -338,7 +338,7 @@ class PostgresSettlementLiveTest {
         assertBalance(buyer, "USD", 50, 0);
 
         // A deposit applied before the namespace existed (bare key) is still recognised as applied.
-        final long legacy = RUN + 107;
+        final long legacy = RUN + 900_107;
         execute("INSERT INTO processed_events (event_id, event_type) VALUES ('legacy-dep-" + legacy + "', 'DEPOSIT')");
         assertFalse(repo.deposit("legacy-dep-" + legacy, legacy, "USD", 10L), "applied before, under the bare key");
     }
@@ -347,8 +347,8 @@ class PostgresSettlementLiveTest {
     @Test
     void aTradeThatWouldTakeAnAccountAboveTheLimitIsRefusedAndWritesNothing() throws SQLException {
         final long max = com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE;
-        final long buyer = RUN + 108, seller = RUN + 109;
-        final TradeExecutedMessage trade = trade(RUN + 108, buyer, seller, 100L, 1L);
+        final long buyer = RUN + 900_108, seller = RUN + 900_109;
+        final TradeExecutedMessage trade = trade(RUN + 900_108, buyer, seller, 100L, 1L);
         repo.deposit("cap-dep-u-" + buyer, buyer, "USD", 100L);
         repo.deposit("cap-dep-b-" + seller, seller, "BTC", 1L);
         repo.deposit("cap-dep-s-" + seller, seller, "USD", max - 50L); // the seller's USD cannot take 100 more
@@ -586,7 +586,7 @@ class PostgresSettlementLiveTest {
     /** M4 (third review): the per-pass drift check finds a recently changed account that disagrees with its entries. */
     @Test
     void theRecentDriftCheckFindsAChangedAccountWithoutScanningTheLedger() throws SQLException {
-        final long acct = RUN + 111;
+        final long acct = RUN + 900_111;
         repo.deposit("recent-dep-" + acct, acct, "USD", 100L);
         assertTrue(repo.findRecentAccountDrift(900, 5_000).stream()
                 .noneMatch(f -> f.description().equals("Account " + acct + " asset USD")), "a sound account");
