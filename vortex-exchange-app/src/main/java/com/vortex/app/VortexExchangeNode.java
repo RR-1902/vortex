@@ -192,7 +192,13 @@ public final class VortexExchangeNode implements AutoCloseable {
      * process there is no "next diff" to prove a command complete (see {@link L2OrderBookView}).
      */
     public L2OrderBookView.DepthSnapshot depthSnapshot(final int maxDepth) {
-        l2View.settle();
+        // Wait for every command submitted so far, then fold in only those: a command submitted meanwhile may be
+        // half way through its diffs, and settle() would show it half applied (third review L3).
+        final long completed = lastSubmittedSequence.get();
+        if (completed >= 0L) {
+            matchingEngine.awaitProcessed(completed);
+        }
+        l2View.settleThrough(completed);
         return l2View.snapshot(maxDepth);
     }
 
