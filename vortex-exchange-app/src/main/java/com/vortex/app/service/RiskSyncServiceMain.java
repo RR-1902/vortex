@@ -3,6 +3,7 @@ package com.vortex.app.service;
 import com.vortex.contracts.SymbolCatalog;
 import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.config.Env;
+import com.vortex.contracts.kafka.TopicIdentity;
 import com.vortex.risk.RedisBalanceHoldStore;
 import com.vortex.risk.RedisConnectionSettings;
 import com.vortex.risk.RiskHoldSyncConsumer;
@@ -33,6 +34,44 @@ public final class RiskSyncServiceMain {
     private static final Logger LOG = System.getLogger(RiskSyncServiceMain.class.getName());
 
     private RiskSyncServiceMain() {
+    }
+
+    /** Topic ids recorded in Redis under {@code risk:topic-id:<group>:<topic>}. */
+    static final class RedisTopicIds implements TopicIdentity.Store, AutoCloseable {
+        private final io.lettuce.core.RedisClient client;
+        private final io.lettuce.core.api.StatefulRedisConnection<String, String> connection;
+        private final String group;
+
+        RedisTopicIds(final String redisUrl, final RedisConnectionSettings settings, final String group) {
+            this.client = settings.newClient(redisUrl);
+            try {
+                this.connection = client.connect();
+            } catch (final RuntimeException e) {
+                client.shutdown();
+                throw e;
+            }
+            this.group = group;
+        }
+
+        static String key(final String group, final String topic) {
+            return "risk:topic-id:" + group + ":" + topic;
+        }
+
+        @Override
+        public java.util.Optional<String> recorded(final String topic) {
+            return java.util.Optional.ofNullable(connection.sync().get(key(group, topic)));
+        }
+
+        @Override
+        public void record(final String topic, final String topicId) {
+            connection.sync().set(key(group, topic), topicId, io.lettuce.core.SetArgs.Builder.nx());
+        }
+
+        @Override
+        public void close() {
+            connection.close();
+            client.shutdown();
+        }
     }
 
     /** The risk-sync consumer group of a deployment (the rebuild checks that it is stopped and caught up). */
@@ -70,10 +109,22 @@ public final class RiskSyncServiceMain {
              Admin admin = TopicProvisionerMain.admin(bootstrap)) {
             TopicProvisionerMain.awaitTopics(admin, List.of(topics.settlementEvents()));
             TopicProvisioner.requireSinglePartition(admin, List.of(topics.settlementEvents()));
+            // settlement.events must be the topic this store was built from (third review M2). The record lives in
+            // Redis, beside what it vouches for: a Redis rebuilt from the ledger records the current id again.
+            try (RedisTopicIds ids = new RedisTopicIds(redisUrl, redisSettings, group)) {
+                final List<String> firstSeen = TopicIdentity.verify("risk sync consumer", Startup.connect("topic ids",
+                        () -> TopicIdentity.ids(admin, List.of(topics.settlementEvents()))), ids);
+                if (!firstSeen.isEmpty()) {
+                    LOG.log(Level.WARNING, "recorded the id of {0} for group {1} (first start with this check, or "
+                            + "a rebuilt Redis)", firstSeen, group);
+                }
+            }
             final RiskHoldSyncConsumer consumer = new RiskHoldSyncConsumer(bootstrap, group, topics, risk,
                     catalog.asIdMap());
             final KafkaLag lag = new KafkaLag(admin);
-            try (OpsServer ops = new OpsServer(opsHost, opsPort, () -> consumer.failure() == null, consumer::ready,
+            // Ready: the consumer holds its partition and hears from Kafka, and Redis answers (third review M3).
+            try (OpsServer ops = new OpsServer(opsHost, opsPort, () -> consumer.failure() == null,
+                    () -> consumer.ready() && risk.ping(Duration.ofSeconds(2)),
                     () -> new PrometheusText()
                             .counter("vortex_risk_sync_events_applied_total",
                                     "Events read from settlement.events since start (trades and releases are applied, "

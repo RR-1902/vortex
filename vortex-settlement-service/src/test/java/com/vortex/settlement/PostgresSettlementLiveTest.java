@@ -568,6 +568,33 @@ class PostgresSettlementLiveTest {
         }
     }
 
+    /** M4 (third review): the per-pass drift check finds a recently changed account that disagrees with its entries. */
+    @Test
+    void theRecentDriftCheckFindsAChangedAccountWithoutScanningTheLedger() throws SQLException {
+        final long acct = RUN + 111;
+        repo.deposit("recent-dep-" + acct, acct, "USD", 100L);
+        assertTrue(repo.findRecentAccountDrift(900, 5_000).stream()
+                .noneMatch(f -> f.description().equals("Account " + acct + " asset USD")), "a sound account");
+        try (Connection c = ds.getConnection()) {
+            c.setAutoCommit(false);
+            try (PreparedStatement ps = c.prepareStatement(
+                    "UPDATE accounts SET available = available + 1, updated_at = NOW() WHERE account_id = ? AND asset = 'USD'")) {
+                ps.setLong(1, acct);
+                ps.executeUpdate();
+                final List<ReconciliationWorker.DriftFinding> mine =
+                        PostgresSettlementRepository.findRecentAccountDrift(c, 900, 5_000).stream()
+                                .filter(f -> f.description().equals("Account " + acct + " asset USD")).toList();
+                assertEquals(1, mine.size());
+                assertEquals(0, java.math.BigDecimal.valueOf(101).compareTo(mine.get(0).actual()));
+                assertEquals(0, java.math.BigDecimal.valueOf(100).compareTo(mine.get(0).expected()));
+            } finally {
+                c.rollback();
+            }
+        }
+        assertTrue(repo.findAccountDrift(java.time.Duration.ofMinutes(5)).stream()
+                .noneMatch(f -> f.description().equals("Account " + acct + " asset USD")), "rolled back");
+    }
+
     @Test
     void depositRejectsNonPositiveAmounts() {
         assertThrows(IllegalArgumentException.class, () -> repo.deposit("neg-" + RUN, RUN + 31, "USD", -5L));
