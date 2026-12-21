@@ -195,7 +195,11 @@ if wait_for 30 order_is "$TB" "$BID_ID" CANCELLED; then pass "order $BID_ID is C
 if wait_for 30 balance_is "$TB" "$QUOTE" "$q_now 0"; then pass "the hold is released: $QUOTE back to $q_now, 0 locked"; else fail "the hold is released" "$(balances_of "$TB")"; fi
 
 echo "== 9. bad requests"
-place "$TB" "$RUN-broke" BUY 9000000000000 1000000 > /dev/null
+place "$TB" "$RUN-huge" BUY 9000000000000 1000000 > /dev/null
+check "an order above the size bounds answers 422 AMOUNT_TOO_LARGE" "$(status) $(str "$(cat "$TMP/body")" error)" "422 AMOUNT_TOO_LARGE"
+# Far more than the demo funds, but inside the order bounds (price x quantity <= 10^18), so the refusal is
+# about money, not size.
+place "$TB" "$RUN-broke" BUY 9000000000 1000000 > /dev/null
 check "an order the account cannot fund answers 422 INSUFFICIENT_FUNDS" "$(status) $(str "$(cat "$TMP/body")" error)" "422 INSUFFICIENT_FUNDS"
 http POST "$GATEWAY/v1/orders" -H "$(auth "$TB")" -H "Idempotency-Key: $RUN-unknown" -H 'Content-Type: application/json' \
   -d '{"symbol":"NOPE-XYZ","side":"BUY","orderType":"LIMIT","timeInForce":"GTC","stpMode":"NONE","price":1,"quantity":1}' > /dev/null
