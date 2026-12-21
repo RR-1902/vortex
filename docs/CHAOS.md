@@ -300,3 +300,21 @@ violated in any scenario. The two failures are real findings about the deploymen
 
 An existing local network keeps its old configuration: after pulling this change, run
 `docker compose --profile app down` (no `-v`; volumes are kept) once before `up`.
+
+
+## Final run on the merged code (2026-12-21)
+
+Commit `2acff24` and later, on zangetsu, after the whole reactor passed with live infrastructure (442 tests,
+0 failures, 0 skipped): smoke test **72 of 72**; scenarios s0–s9 and s7c **all PASS**.
+
+`s10_lose_redis` first stopped itself before wiping anything: the rebuild's dry run found a ledger account above
+the balance limit and refused (exit 2, `LEDGER_INCONSISTENT`). The account belonged to a limit test written before
+the limit existed, in the database the JVM live tests share. That is the guard working. Rerun on a stack with its
+own ledger database (`VORTEX_DB_NAME`, as a real deployment would have): **PASS, 49 of 49**. Redis was emptied
+under a running exchange, rebuilt from the ledger, and then:
+
+- every balance and every live hold equalled its value just before the loss;
+- a second rebuild without `--force` was refused because Redis was no longer empty;
+- under fresh load (1,453 requests, 1,012 traded orders) no order id repeated one issued before the loss, no
+  order executed twice, and after the final cancels Redis = ledger for every account, nothing locked, funds
+  conserved in both stores.
