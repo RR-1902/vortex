@@ -118,7 +118,25 @@ public final class SymbolCatalog {
                 }
             }
         }
+        // The amount limits are in raw units (AmountLimits): an account holds at most Long.MAX_VALUE / 4 of an asset,
+        // one order spends at most 10^18. Divided by an asset's units per whole, that is what those limits mean in
+        // whole units; with priceScale = qtyScale = 10^8 an account could hold 230 dollars (third review L4).
+        for (final Map.Entry<String, AssetUnit> e : units.entrySet()) {
+            if (e.getValue().unitsPerWhole().compareTo(MAX_UNITS_PER_WHOLE) > 0) {
+                throw new IllegalArgumentException("asset " + e.getKey() + " would be counted in units of 1/"
+                        + e.getValue().unitsPerWhole() + " (" + e.getValue().role() + " asset of "
+                        + e.getValue().symbol() + "). The amount limits are in those units, so one account could hold "
+                        + "only " + BigInteger.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE).divide(e.getValue()
+                        .unitsPerWhole()) + " whole " + e.getKey() + ". The rule: an asset's units per whole (qtyScale "
+                        + "for a base asset, priceScale x qtyScale for a quote asset) must be at most 10^12, so an "
+                        + "account can hold at least 2.3 million whole units and one order can spend at least a "
+                        + "million. Use smaller scales.");
+            }
+        }
     }
+
+    /** See the check above: 10^12 raw units per whole unit at most. */
+    static final BigInteger MAX_UNITS_PER_WHOLE = BigInteger.TEN.pow(12);
 
     /** Symbols in the order they were configured. */
     public List<SymbolConfig> all() {

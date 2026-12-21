@@ -586,7 +586,11 @@ fault_kill_everything() {
 # after the fault, once settled: what is specific to the engine
 post_matching() {
   _after="$(metric "$MATCHING_OPS/metrics" vortex_matching_last_processed_offset)"; _start="$(metric "$MATCHING_OPS/metrics" vortex_matching_start_offset)"
-  if [ "${_after:-0}" -ge "${M_BEFORE:-0}" ] 2>/dev/null; then pass "the engine is past the offset it had when it died ($M_BEFORE -> $_after)"; else fail "the engine is past the offset it had when it died" "before $M_BEFORE, now $_after"; fi
+  # Both offsets must have been read: an unreadable metric is a failure, not "0 >= 0" (third review).
+  case "$_after:$M_BEFORE" in
+    *[!0-9:-]*|:*|*:) fail "the engine is past the offset it had when it died" "an offset could not be read: before '$M_BEFORE', now '$_after'" ;;
+    *) if [ "$_after" -ge "$M_BEFORE" ] 2>/dev/null; then pass "the engine is past the offset it had when it died ($M_BEFORE -> $_after)"; else fail "the engine is past the offset it had when it died" "before $M_BEFORE, now $_after"; fi ;;
+  esac
   _interval="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$C_MATCHING" | sed -n 's/^VORTEX_SNAPSHOT_INTERVAL=//p')"
   if [ "${_start:-0}" -gt 0 ] 2>/dev/null; then pass "it resumed from a snapshot: start offset $_start (snapshot every ${_interval} commands), not from the beginning of the log"
   elif [ "${CHAOS_EXPECT_SNAPSHOT:-0}" = "1" ] || [ "${M_START_BEFORE:-0}" -gt 0 ] 2>/dev/null || [ "${M_BEFORE:-0}" -ge "${_interval:-10000}" ] 2>/dev/null; then
@@ -798,6 +802,14 @@ s10_lose_redis() {
   check "rebuilt live holds = the live holds just before the loss (count)" "$(redis_holds "$_ids")" "$_holds0"
   # shellcheck disable=SC2086
   check "rebuilt hold amounts = before the loss ($BASE / $QUOTE)" "$(redis_hold_sum "$BASE" $_ids) $(redis_hold_sum "$QUOTE" $_ids)" "$_hb0 $_hq0"
+
+  # 5b. Not only this run's accounts: every account the ledger has must be in Redis exactly as in the ledger, and
+  # Redis must have no balance the ledger lacks. Nothing runs yet, so the comparison is exact.
+  psql_q "SELECT account_id || ':' || asset || ' ' || available || ' ' || locked FROM accounts ORDER BY 1" > "$D/all.ledger"
+  rcli eval "local o={} for _,k in ipairs(redis.call('KEYS','bal:*')) do local v=redis.call('HMGET',k,'available','locked') o[#o+1]=string.sub(k,5)..' '..(v[1] or '0')..' '..(v[2] or '0') end return o" 0 | sort > "$D/all.redis"
+  sort "$D/all.ledger" -o "$D/all.ledger"
+  if [ -s "$D/all.ledger" ] && cmp -s "$D/all.ledger" "$D/all.redis"; then pass "after the rebuild every one of the $(wc -l < "$D/all.ledger" | tr -d ' ') balances in the ledger is in Redis exactly, and Redis has no other"; else
+    fail "after the rebuild every balance in the ledger is in Redis exactly, and Redis has no other" "ledger $(wc -l < "$D/all.ledger" | tr -d ' ') rows, redis $(wc -l < "$D/all.redis" | tr -d ' ') keys; first differences: $(diff "$D/all.ledger" "$D/all.redis" | head -n 6 | tr '\n' ';')"; fi
 
   # 6. Start everything again; then fresh load, with new accounts, against the orders that rested across the loss.
   for _s in settlement risk-sync gateway; do start_container "$_s"; done

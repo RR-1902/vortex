@@ -282,6 +282,15 @@ class ServiceConfigTest {
                 com.vortex.risk.RedisConnectionSettings.REQUEST_PATH)).startsWith("VORTEX_REDIS_COMMAND_TIMEOUT_MS"));
     }
 
+    /** Third review: the .env.example database password is refused like the other placeholders, and never printed. */
+    @Test
+    void thePlaceholderDatabasePasswordIsRefused() {
+        final String msg = failure(() -> ServiceConfig.db(Env.of(Map.of("VORTEX_DB_PASSWORD",
+                "change-me-strong-postgres-password"))));
+        assertTrue(msg.startsWith("VORTEX_DB_PASSWORD") && !msg.contains("strong-postgres"), msg);
+        assertEquals("vortex", ServiceConfig.db(Env.of(Map.of("VORTEX_DB_PASSWORD", "s3cr3t-Xq9-pw"))).user());
+    }
+
     @Test
     void topicPlanSettingsAreValidated() {
         assertTrue(failure(() -> TopicProvisionerMain.plan(Env.of(Map.of("VORTEX_TOPIC_PARTITIONS", "0"))))

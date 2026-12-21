@@ -58,4 +58,15 @@ class SymbolCatalogTest {
                 () -> SymbolCatalog.parse("USD-USD:1:USD:USD:100:1"));
         assertTrue(e.getMessage().contains("against itself"), e.getMessage());
     }
+
+    /** L4 (third review): scales so fine that the raw-unit amount limits would mean almost nothing are refused. */
+    @Test
+    void scalesThatMakeTheAmountLimitsMeaninglessAreRefused() {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> SymbolCatalog.parse("BTC-USD:1:BTC:USD:100000000:100000000"));
+        assertTrue(e.getMessage().contains("asset USD") && e.getMessage().contains("at most 10^12")
+                && e.getMessage().contains("only 230 whole USD"), e.getMessage());
+        assertDoesNotThrow(() -> SymbolCatalog.parse("BTC-USD:1:BTC:USD:10000:100000000"), "10^12 exactly");
+        assertDoesNotThrow(() -> SymbolCatalog.parse("BTC-USD:1:BTC:USD:100:100000000"), "the default");
+    }
 }
