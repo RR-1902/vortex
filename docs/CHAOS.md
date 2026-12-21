@@ -13,6 +13,7 @@ created, lost or left locked.
 docker compose --profile app up -d          # the stack must be up, with VORTEX_DEMO_MODE=true
 sh scripts/chaos.sh                         # every default scenario, in order (about 36 minutes)
 sh scripts/chaos.sh s5_kill_postgres        # one scenario, or several names
+sh scripts/chaos.sh s10_lose_redis          # Redis emptied and rebuilt from the ledger (by name only; section 2)
 sh scripts/chaos.sh list                    # the names
 sh scripts/chaos.sh reset                   # move the app services to fresh topics + a fresh symbol id
 sh scripts/chaos.sh snapshot_interval 500   # recreate matching with that VORTEX_SNAPSHOT_INTERVAL
@@ -81,6 +82,35 @@ the snapshot path; the script then requires a start offset above 0.
 | `s9_kill_everything` | driver, 150 s | SIGKILL of all nine containers at once; 10 s later start Kafka, PostgreSQL and Redis, wait until healthy, start the services |
 | `s7b_kill_kafka_long` (by name only) | driver, 260 s | broker down 150 s, longer than the engine producer's delivery timeout, so its sends fail. **Written, not yet run** (section 6) |
 | `probe_loadgen` (by name only) | loadgen, 40 s | SIGKILL of the gateway under the Java generator, to see how the generator copes. Leaves orders in the book: run `reset` after it |
+| `s10_lose_redis` (by name only) | driver, 40 s before and 40 s after | Redis loses everything and is rebuilt from the ledger (below). **Written, not yet run** |
+
+### `s10_lose_redis`: Redis is lost and rebuilt
+
+The procedure of [runbook 6.3](RUNBOOK.md), scripted, between two loads:
+
+1. Driver load (40 s) on fresh accounts; every request with an unknown outcome is settled by retrying its key
+   *before* the loss, because idempotency keys do not survive it. Wait until drained. Record what Redis says for
+   every account (balances, live holds by count and amount) and check it equals the ledger.
+2. `docker stop` (graceful) of gateway, settlement and risk-sync. Matching and market data keep running.
+3. A dry run of the rebuild tool (`docker compose ... run --rm risk-rebuild ... --dry-run`) must answer exit 4:
+   the tool is in the image, the system is quiet, the ledger is consistent and Redis still holds every key. On any
+   other answer the scenario starts the services again and stops **without** flushing anything.
+4. Only if the Redis container is this project's own (`/vortex-redis`, the compose project's label, service
+   `redis`): `redis-cli FLUSHALL` inside it, then `DBSIZE` must be 0.
+5. The rebuild (exit 0), retried while it only reports "not quiet yet"; then once more without `--force`, which must
+   be refused (exit 4).
+6. Rebuilt balances and live holds must equal what was recorded in step 1, exactly.
+7. `docker start` of settlement, risk-sync, gateway; wait for ready and drained.
+8. Driver load again (40 s) on new accounts, trading against the orders that rested across the loss; its unknown
+   outcomes are settled with their (new) keys; no order id issued after the rebuild may repeat one from before.
+9. The usual verdict (section 3) over every account of both loads: sentinels, book = ledger, final cancels, Redis =
+   ledger, nothing locked, funds conserved, no drift, no reconciliation finding, no crash loop, every accepted
+   order reached the ledger once, none executed twice.
+
+The image must contain the rebuild tool: build it from this code first (`docker compose --profile app build`). The
+`risk-rebuild` service is in the `tools` profile of `docker-compose.yml`. **If the scenario is interrupted between
+the FLUSHALL and the rebuild**, the clean-up does not start gateway, settlement or risk-sync (they would trade on
+empty balances); run the rebuild by hand (runbook 6.3, step 6) and then start them.
 
 ## 3. The checks
 
@@ -138,7 +168,7 @@ Before these, at 00:51 UTC on the default topics, `probe_loadgen`: see F1.
 None is an invariant violation. F1 is a defect of the test tool, F2 and F3 are liveness observations, F4 and
 F5 say what a passing scenario did **not** prove.
 
-### F1. The load generator loses orders when the gateway fails (test tool)
+### F1. The load generator loses orders when the gateway fails (test tool). *Fixed, ADR 0018*
 **Evidence** (`probe_loadgen`: gateway killed 17 s into a 40 s run, down 11 s): the generator survived and
 printed its JSON, with `"errors":{"NETWORK":3707}`, exit 1, `nothingLeftLocked:false`, twenty "still locked"
 violations, while `riskStoreEqualsLedger:true` and `funds.conserved:true`. The ledger still held funds for
@@ -154,7 +184,11 @@ and the tool's verdict was wrong. Ran once; the cause is deterministic.
 - `cancelEverythingOpen` (467-481) and `balances` (631-647) let a network exception end the run with exit 2
   and no JSON if the gateway is down at the end.
 
-**Change that would fix it** (not made: the Java modules have another owner right now):
+*Fixed (ADR 0018) along these lines; `LoadGeneratorMainTest` drives it through a fake gateway that loses answers
+before and after executing them and goes down when the load ends. The scenarios still use the curl driver where
+they did; switching them to the generator is left for a run that compares the two.*
+
+**Change that would fix it** (as proposed at the time):
 1. In `cancelOldest`, wrap the call in `try { ... } catch (Exception e) { account.open.addFirst(orderId);
    account.openCount.incrementAndGet(); throw e; }`.
 2. In `placeOrder`, on an exception or a 5xx, keep `(key, body)` and send the **same key and body** again
@@ -166,7 +200,7 @@ and the tool's verdict was wrong. Ran once; the cause is deterministic.
 
 With 1 to 3 the generator could drive every scenario and the curl driver would only be a second opinion.
 
-### F2. During an outage the gateway makes clients wait instead of refusing quickly (observation)
+### F2. During an outage the gateway makes clients wait instead of refusing quickly (observation). *Fixed, ADR 0018*
 **Evidence.** The driver gives each request 9 s. With the broker down (s7) 17 orders and 7 cancels got no
 answer in 9 s and only 1 order got the documented 503; with the broker paused (s8b) 6 of 12 failing orders
 got none. With Redis down (s6) 12 orders got no answer in 9 s (60 were answered 503). The runbook says an
@@ -183,6 +217,12 @@ driver after this run):
   default options: 60 s command timeout, and commands queued while disconnected.
 
 The next run prints the slowest request per error code, which will confirm or refute this.
+
+*Fixed (ADR 0018), on exactly the suspected causes: `max.block.ms` is now the ack timeout and the wait for the ack
+gets only what is left of one deadline; the gateway's Redis clients time out after 2 s (configurable) and refuse
+commands at once while disconnected. Measured by `KafkaOrderPublisherTest` and `RedisTimeoutLiveTest` against an
+unreachable broker and a Redis that holds its replies back; not yet re-measured in a chaos run (the driver's
+duration column will show it).*
 
 ### F3. A 30 s broker outage does not reach the engine's fail-stop (gap in what was tested)
 In s7 no service restarted. `KafkaEventPublisher.java:70-77` leaves `delivery.timeout.ms` at Kafka's default
