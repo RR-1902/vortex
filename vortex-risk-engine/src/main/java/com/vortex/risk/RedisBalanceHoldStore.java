@@ -38,16 +38,26 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
 
     private static final String MAX_BALANCE = String.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
 
+    /**
+     * The most events {@link #applyInOrder} puts into one script call. A call runs inside Redis without
+     * interruption (about 40 commands per trade), so it is bounded to keep other clients' wait short.
+     */
+    public static final int MAX_EVENTS_PER_CALL = 500;
+
     private enum Script {
-        RESERVE("/redis/reserve_balance.lua"),
-        RELEASE("/redis/release_balance.lua"),
-        APPLY_TRADE("/redis/apply_trade.lua"),
-        CREDIT_ONCE("/redis/credit_once.lua");
+        RESERVE(loadClasspathResource("/redis/reserve_balance.lua")),
+        RELEASE(loadClasspathResource("/redis/release_balance.lua")),
+        APPLY_TRADE(loadClasspathResource("/redis/apply_trade.lua")),
+        CREDIT_ONCE(loadClasspathResource("/redis/credit_once.lua")),
+        /** apply_batch.lua with the trade and release scripts, unchanged, as its functions. */
+        APPLY_BATCH(LuaScripts.withFunctions(loadClasspathResource("/redis/apply_batch.lua"),
+                LuaScripts.function("apply_trade", "/redis/apply_trade.lua"),
+                LuaScripts.function("release_balance", "/redis/release_balance.lua")));
 
         private final String source;
 
-        Script(final String resource) {
-            this.source = loadClasspathResource(resource);
+        Script(final String source) {
+            this.source = source;
         }
     }
 
@@ -163,15 +173,21 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         final List<Object> res = eval(Script.RELEASE, keys, args);
         final long status = asLong(res.get(0));
         if (status == -2L) {
-            throw new RiskStoreInconsistentException("RISK STORE INCONSISTENT: hold:" + orderId + " holds "
-                    + res.get(1) + " but " + balKey + " has only " + res.get(3) + " locked (available "
-                    + res.get(2) + "). Nothing was released.");
+            throw inconsistentHold(orderId, balKey, res.get(1), res.get(2), res.get(3));
         }
         if (status < 0L) {
             throw new IllegalStateException("release_balance.lua refused amount " + amount);
         }
         return new ReleaseResult(asLong(res.get(0)) == 1L, asLong(res.get(1)), asLong(res.get(2)),
                 asLong(res.get(3)));
+    }
+
+    private static RiskStoreInconsistentException inconsistentHold(final long orderId, final String balKey,
+                                                                   final Object held, final Object available,
+                                                                   final Object locked) {
+        return new RiskStoreInconsistentException("RISK STORE INCONSISTENT: hold:" + orderId + " holds " + held
+                + " but " + balKey + " has only " + locked + " locked (available " + available
+                + "). Nothing was released.");
     }
 
     @Override
@@ -181,6 +197,17 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         if (tradeId <= 0L || notional <= 0L || qty <= 0L) {
             throw new IllegalArgumentException("trade id, notional and quantity must be positive");
         }
+        final String[][] ka = tradeKeysAndArgs(symbolId, tradeId, buyOrderId, sellOrderId, buyerAccountId,
+                sellerAccountId, quoteAsset, baseAsset, notional, qty);
+        final List<Object> res = eval(Script.APPLY_TRADE, ka[0], ka[1]);
+        return tradeResult(asLong(res.get(0)), String.valueOf(res.get(3)));
+    }
+
+    /** apply_trade.lua's KEYS and ARGV for one trade. */
+    static String[][] tradeKeysAndArgs(final int symbolId, final long tradeId, final long buyOrderId,
+                                               final long sellOrderId, final long buyerAccountId,
+                                               final long sellerAccountId, final String quoteAsset,
+                                               final String baseAsset, final long notional, final long qty) {
         final String[] keys = {
                 LAST_TRADE_KEY,
                 holdKey(buyOrderId), holdKey(sellOrderId),
@@ -190,11 +217,13 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
                 paddedTradeId(tradeId), paddedTradeId(tradeId - 1L), MAX_BALANCE,
                 BalanceHoldStore.tradeFingerprint(tradeId, buyOrderId, sellOrderId, buyerAccountId, sellerAccountId,
                         notional, qty)};
-        final List<Object> res = eval(Script.APPLY_TRADE, keys, args);
-        final String mark = String.valueOf(res.get(3));
+        return new String[][]{keys, args};
+    }
+
+    /** apply_trade.lua's status code and the symbol's mark ("" if none) as a {@link TradeResult}. */
+    private static TradeResult tradeResult(final long code, final String mark) {
         final long lastApplied = mark.isEmpty() ? 0L : Long.parseLong(mark);
-        final int code = (int) asLong(res.get(0));
-        final TradeStatus status = switch (code) {
+        final TradeStatus status = switch ((int) code) {
             case 1 -> TradeStatus.APPLIED;
             case 0 -> TradeStatus.ALREADY_APPLIED;
             case 2 -> TradeStatus.GAP;
@@ -204,6 +233,87 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
             default -> throw new IllegalStateException("apply_trade.lua returned unknown status " + code);
         };
         return new TradeResult(status, lastApplied);
+    }
+
+    /**
+     * The whole list in one script call per {@link #MAX_EVENTS_PER_CALL} events ({@code apply_batch.lua}), so one
+     * fsync instead of one per event under {@code appendfsync always}. Each event is decided by the unchanged
+     * {@code apply_trade.lua} or {@code release_balance.lua}, run as a function of the batch script; the list
+     * stops at the first refusal exactly as {@link BalanceHoldStore#applyOneByOne} does, and a later call is
+     * not made once one call stopped early.
+     */
+    @Override
+    public List<SyncOutcome> applyInOrder(final List<? extends SyncEvent> events) {
+        final List<SyncOutcome> out = new java.util.ArrayList<>(events.size());
+        for (int from = 0; from < events.size(); from += MAX_EVENTS_PER_CALL) {
+            final List<? extends SyncEvent> chunk = events.subList(from, Math.min(events.size(), from + MAX_EVENTS_PER_CALL));
+            final int before = out.size();
+            applyChunk(chunk, out);
+            if (out.size() - before < chunk.size() || !out.get(out.size() - 1).passed()) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    private void applyChunk(final List<? extends SyncEvent> chunk, final List<SyncOutcome> out) {
+        final List<String> keys = new java.util.ArrayList<>(chunk.size() * 8);
+        final List<String> args = new java.util.ArrayList<>(chunk.size() * 8 + 1);
+        args.add(String.valueOf(chunk.size()));
+        for (final SyncEvent event : chunk) {
+            switch (event) {
+                case SyncEvent.Trade t -> {
+                    args.add("T");
+                    final String[][] ka = tradeKeysAndArgs(t.symbolId(), t.tradeId(), t.buyOrderId(), t.sellOrderId(),
+                            t.buyerAccountId(), t.sellerAccountId(), t.quoteAsset(), t.baseAsset(), t.notional(),
+                            t.qty());
+                    keys.addAll(List.of(ka[0]));
+                    args.addAll(List.of(ka[1]));
+                }
+                case SyncEvent.Release r -> {
+                    args.add("R");
+                    args.add("0");
+                    keys.add(holdKey(r.orderId()));
+                }
+            }
+        }
+        final List<Object> res = eval(Script.APPLY_BATCH, keys.toArray(String[]::new), args.toArray(String[]::new));
+        if (res.size() % 2 != 0 || res.size() / 2 > chunk.size()) {
+            throw new IllegalStateException("apply_batch.lua returned " + res.size() + " values for " + chunk.size()
+                    + " events");
+        }
+        for (int i = 0; i < res.size() / 2; i++) {
+            final SyncEvent event = chunk.get(i);
+            final long code = asLong(res.get(2 * i));
+            final String detail = String.valueOf(res.get(2 * i + 1));
+            final SyncOutcome outcome;
+            if (code == 100L) {
+                outcome = new SyncOutcome(null, null, new IllegalStateException(
+                        "the risk store refused " + event + " before writing it: " + detail));
+            } else if (event instanceof SyncEvent.Trade) {
+                outcome = new SyncOutcome(tradeResult(code, detail), null, null);
+            } else if (code == -2L) {
+                final String[] amounts = detail.split("\\|", 4);
+                outcome = new SyncOutcome(null, null, inconsistentHold(((SyncEvent.Release) event).orderId(),
+                        amounts[3], amounts[0], amounts[1], amounts[2]));
+            } else if (code == 1L) {
+                final String[] amounts = detail.split("\\|", -1);
+                outcome = new SyncOutcome(null, new ReleaseResult(true, Long.parseLong(amounts[0]),
+                        Long.parseLong(amounts[1]), Long.parseLong(amounts[2])), null);
+            } else if (code == 0L) {
+                outcome = new SyncOutcome(null, new ReleaseResult(false, 0L, 0L, 0L), null);
+            } else {
+                throw new IllegalStateException("apply_batch.lua returned unknown release status " + code);
+            }
+            out.add(outcome);
+            if (!outcome.passed() && i != res.size() / 2 - 1) {
+                throw new IllegalStateException("apply_batch.lua went on after refusing event " + i);
+            }
+        }
+        if (res.size() / 2 < chunk.size() && (out.isEmpty() || out.get(out.size() - 1).passed())) {
+            throw new IllegalStateException("apply_batch.lua stopped after " + res.size() / 2 + " of " + chunk.size()
+                    + " events without a refusal");
+        }
     }
 
     /**

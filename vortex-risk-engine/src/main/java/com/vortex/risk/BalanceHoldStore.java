@@ -149,4 +149,88 @@ public interface BalanceHoldStore {
      */
     TradeResult applyTrade(int symbolId, long tradeId, long buyOrderId, long sellOrderId, long buyerAccountId,
                        long sellerAccountId, String quoteAsset, String baseAsset, long notional, long qty);
+
+    /** One event of the settlement stream that changes the risk store: what risk sync applies. */
+    sealed interface SyncEvent {
+        /** {@link #applyTrade}'s arguments. */
+        record Trade(int symbolId, long tradeId, long buyOrderId, long sellOrderId, long buyerAccountId,
+                     long sellerAccountId, String quoteAsset, String baseAsset, long notional, long qty)
+                implements SyncEvent {
+            public Trade {
+                if (tradeId <= 0L || notional <= 0L || qty <= 0L) {
+                    throw new IllegalArgumentException("trade id, notional and quantity must be positive");
+                }
+            }
+        }
+
+        /** {@code release(orderId, 0)}: whatever is left of the order's hold goes back to available. */
+        record Release(long orderId) implements SyncEvent {
+        }
+    }
+
+    /**
+     * What one event of {@link #applyInOrder} did. Exactly one of {@code trade} and {@code release} is set, for
+     * the event's kind, unless {@code refusal} is: then the event was <b>not applied</b> (nothing of it was
+     * written) and it is the last outcome of the list.
+     *
+     * @param refusal for a release: the {@link RiskStoreInconsistentException} {@link #release} throws; for either
+     *                kind, any other reason the store refused the event before writing it. A trade the store
+     *                answered with a status other than {@code APPLIED} or {@code ALREADY_APPLIED} carries that
+     *                status in {@code trade} instead, and is also the last outcome.
+     */
+    record SyncOutcome(TradeResult trade, ReleaseResult release, RuntimeException refusal) {
+        /** True if the event was applied or was already applied: the next event may follow it. */
+        public boolean passed() {
+            if (refusal != null) {
+                return false;
+            }
+            return trade == null || trade.status() == TradeStatus.APPLIED
+                    || trade.status() == TradeStatus.ALREADY_APPLIED;
+        }
+    }
+
+    /**
+     * Applies {@code events} in order, each exactly as {@link #applyTrade} or {@code release(orderId, 0)} would,
+     * and <b>stops at the first event that is refused</b>: a trade answered {@code GAP},
+     * {@code BALANCE_LIMIT_EXCEEDED}, {@code MISMATCH} or {@code INCONSISTENT}, or a release whose hold contradicts
+     * its account. Every event before it was applied (or found already applied); it and every event after it
+     * were not touched.
+     *
+     * @return one outcome per event looked at, in order: all of them, or up to and including the refused one
+     *         ({@link SyncOutcome#passed()} is false only for that last one)
+     */
+    default java.util.List<SyncOutcome> applyInOrder(final java.util.List<? extends SyncEvent> events) {
+        return applyOneByOne(this, events);
+    }
+
+    /**
+     * {@link #applyInOrder} by calling the single-event methods one after the other: the definition a store's own
+     * implementation (one script for the whole list, in Redis) must agree with.
+     */
+    static java.util.List<SyncOutcome> applyOneByOne(final BalanceHoldStore store,
+                                                     final java.util.List<? extends SyncEvent> events) {
+        final java.util.List<SyncOutcome> out = new java.util.ArrayList<>(events.size());
+        for (final SyncEvent event : events) {
+            final SyncOutcome outcome;
+            switch (event) {
+                case SyncEvent.Trade t -> outcome = new SyncOutcome(store.applyTrade(t.symbolId(), t.tradeId(),
+                        t.buyOrderId(), t.sellOrderId(), t.buyerAccountId(), t.sellerAccountId(), t.quoteAsset(),
+                        t.baseAsset(), t.notional(), t.qty()), null, null);
+                case SyncEvent.Release r -> {
+                    SyncOutcome o;
+                    try {
+                        o = new SyncOutcome(null, store.release(r.orderId(), 0L), null);
+                    } catch (final RiskStoreInconsistentException e) {
+                        o = new SyncOutcome(null, null, e);
+                    }
+                    outcome = o;
+                }
+            }
+            out.add(outcome);
+            if (!outcome.passed()) {
+                break;
+            }
+        }
+        return out;
+    }
 }
