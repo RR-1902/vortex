@@ -66,16 +66,36 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
      *                     time a request can still be resumed), or a late resume could reserve a second time.
      */
     public RedisBalanceHoldStore(final String redisUri, final Duration orderSeenTtl) {
+        this(redisUri, orderSeenTtl, RedisConnectionSettings.BACKGROUND);
+    }
+
+    /**
+     * @param settings how long a command may take and what happens while disconnected. A timed-out command may
+     *                 have run: every script here is safe to repeat for the same order id, trade id or event id
+     *                 (see {@link RedisConnectionSettings})
+     */
+    public RedisBalanceHoldStore(final String redisUri, final Duration orderSeenTtl,
+                                 final RedisConnectionSettings settings) {
         if (orderSeenTtl == null || orderSeenTtl.toSeconds() <= 0L) {
             throw new IllegalArgumentException("orderSeenTtl must be at least one second");
         }
         this.orderSeenTtlSeconds = orderSeenTtl.toSeconds();
-        this.client = RedisClient.create(redisUri);
-        this.connection = client.connect();
-        this.commands = connection.sync();
-        for (final Script script : Script.values()) {
-            shas[script.ordinal()] = commands.scriptLoad(script.source);
+        this.client = settings.newClient(redisUri);
+        try {
+            this.connection = client.connect();
+            this.commands = connection.sync();
+            for (final Script script : Script.values()) {
+                shas[script.ordinal()] = commands.scriptLoad(script.source);
+            }
+        } catch (final RuntimeException e) {
+            // A failed start is retried by the caller (Startup.connect): do not leak a client's threads per attempt.
+            client.shutdown();
+            throw e;
         }
+    }
+
+    public RedisBalanceHoldStore(final String redisUri, final RedisConnectionSettings settings) {
+        this(redisUri, DEFAULT_ORDER_SEEN_TTL, settings);
     }
 
     @Override

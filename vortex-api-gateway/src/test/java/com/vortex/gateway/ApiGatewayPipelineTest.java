@@ -727,6 +727,84 @@ class ApiGatewayPipelineTest {
         assertEquals(1, published.size());
     }
 
+    /**
+     * The reserve script ran (funds moved to the hold) and only its reply was lost: a command timeout. The
+     * request is answered 503, the intent stays, and resuming it, by the client's retry or by the sweeper, finds
+     * the hold it made (decided once per order id) instead of reserving a second time. This is what makes a short
+     * Redis command timeout safe (ADR 0018); {@code RedisTimeoutLiveTest} shows the same against real Redis.
+     */
+    @Test
+    void aReserveWhoseReplyIsLostIsResumedWithoutReservingTwice() {
+        final AtomicInMemoryBalanceHoldStore real = new AtomicInMemoryBalanceHoldStore();
+        real.creditAvailableOnce("test-dep-lost", ACCT, "USD", 100_000L);
+        final java.util.concurrent.atomic.AtomicInteger lose = new java.util.concurrent.atomic.AtomicInteger(2);
+        final com.vortex.risk.BalanceHoldStore lossy = new com.vortex.risk.BalanceHoldStore() {
+            @Override
+            public boolean creditAvailableOnce(final String eventId, final long accountId, final String asset,
+                                               final long amount) {
+                return real.creditAvailableOnce(eventId, accountId, asset, amount);
+            }
+
+            @Override
+            public Balance getBalance(final long accountId, final String asset) {
+                return real.getBalance(accountId, asset);
+            }
+
+            @Override
+            public ReserveResult reserve(final long orderId, final long accountId, final String asset,
+                                         final long amount) {
+                final ReserveResult result = real.reserve(orderId, accountId, asset, amount);
+                if (lose.getAndDecrement() > 0) {
+                    throw new IllegalStateException("command timed out after 2 s (the script had run)");
+                }
+                return result;
+            }
+
+            @Override
+            public ReleaseResult release(final long orderId, final long amount) {
+                return real.release(orderId, amount);
+            }
+
+            @Override
+            public TradeResult applyTrade(final int symbolId, final long tradeId, final long buyOrderId,
+                                          final long sellOrderId, final long buyerAccountId,
+                                          final long sellerAccountId, final String quoteAsset,
+                                          final String baseAsset, final long notional, final long qty) {
+                return real.applyTrade(symbolId, tradeId, buyOrderId, sellOrderId, buyerAccountId, sellerAccountId,
+                        quoteAsset, baseAsset, notional, qty);
+            }
+        };
+        final JwtVerifier jwt = new JwtVerifier(SECRET);
+        final InMemoryIdempotencyStore idem = new InMemoryIdempotencyStore();
+        final List<OrderCommandMessage> published = new ArrayList<>();
+        final ApiGatewayPipeline gateway = new ApiGatewayPipeline(jwt, new SlidingWindowRateLimiter(100, 1_000L), idem,
+                new InMemoryOrderIdAllocator(), new PreTradeRiskService(lossy, Map.of("BTC-USD", BTC_USD)),
+                published::add, Duration.ofMinutes(5));
+        final String token = "Bearer " + jwt.issueToken(ACCT, NOW.plusSeconds(600));
+
+        final var first = gateway.submitOrder(token, "k-lost", buy(0L), 0L, NOW);
+        assertEquals(503, first.statusCode(), first.body());
+        assertTrue(first.body().startsWith("RISK_STORE_UNAVAILABLE"), first.body());
+        assertTrue(published.isEmpty(), "nothing may be published before the reserve has answered");
+        assertEquals(new Balance(80_000L, 20_000L), real.getBalance(ACCT, "USD"), "the script did run");
+
+        // The sweeper's attempt loses its reply too: still one hold, still nothing published.
+        final PendingIntentRecovery recovery =
+                new PendingIntentRecovery(gateway, idem, Duration.ZERO, 10, Duration.ofSeconds(1));
+        assertEquals(1, recovery.runOnce(NOW.toEpochMilli() + 1L));
+        assertEquals(1, recovery.failedCount());
+        assertEquals(new Balance(80_000L, 20_000L), real.getBalance(ACCT, "USD"));
+        assertTrue(published.isEmpty());
+
+        // The client retries with the same key: the reserve finds its own hold (DUPLICATE_IDEMPOTENT), the order
+        // is published once, with the id the intent was created with, and reserved once.
+        final long id = orderId(gateway.submitOrder(token, "k-lost", buy(0L), 0L, NOW.plusSeconds(1)));
+        assertEquals(1, published.size());
+        assertEquals(id, published.get(0).orderId());
+        assertEquals(new Balance(80_000L, 20_000L), real.getBalance(ACCT, "USD"), "reserved exactly once");
+        assertEquals(0, recovery.runOnce(NOW.toEpochMilli() + 120_000L), "nothing is left pending");
+    }
+
     @Test
     void accountIdZeroMeansTheTokensAccount() {
         final Fixture f = new Fixture();

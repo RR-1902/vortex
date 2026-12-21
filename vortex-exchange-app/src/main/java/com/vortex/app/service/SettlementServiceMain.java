@@ -7,6 +7,7 @@ import com.vortex.contracts.TopicNames;
 import com.vortex.contracts.config.Env;
 import com.vortex.risk.BalanceHoldStore;
 import com.vortex.risk.RedisBalanceHoldStore;
+import com.vortex.risk.RedisConnectionSettings;
 import com.vortex.settlement.PostgresDataSources;
 import com.vortex.settlement.PostgresSettlementRepository;
 import com.vortex.settlement.ReconciliationWorker.DriftFinding;
@@ -46,7 +47,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * (default 4), {@code VORTEX_DB_SOCKET_TIMEOUT_SECONDS} (default 60), {@code VORTEX_DB_STATEMENT_TIMEOUT_MS}
  * (default 30000), {@code VORTEX_DB_LOCK_TIMEOUT_MS} (default 10000; a hung connection or a row lock held by
  * someone else's open transaction then fails the event instead of stalling the consumer for ever),
- * {@code VORTEX_REDIS_URL}, {@code VORTEX_RECONCILE_SECONDS} (default 30),
+ * {@code VORTEX_REDIS_URL}, {@code VORTEX_REDIS_COMMAND_TIMEOUT_MS} / {@code VORTEX_REDIS_CONNECT_TIMEOUT_MS}
+ * (default 60000 / 10000), {@code VORTEX_RECONCILE_SECONDS} (default 30),
  * {@code VORTEX_RECONCILE_LOOKBACK_SECONDS} (accounts changed within this window are compared with Redis,
  * default 900), {@code VORTEX_RECONCILE_MAX_ACCOUNTS} (default 5000), {@code VORTEX_OPS_HOST} /
  * {@code VORTEX_OPS_PORT}.
@@ -55,6 +57,11 @@ public final class SettlementServiceMain {
     private static final Logger LOG = System.getLogger(SettlementServiceMain.class.getName());
 
     private SettlementServiceMain() {
+    }
+
+    /** The settlement consumer group of a deployment (the rebuild checks that it is stopped and caught up). */
+    static String groupId(final TopicNames topics) {
+        return "vortex-settlement-" + topics.settlementEvents();
     }
 
     public static void main(final String[] args) {
@@ -78,17 +85,20 @@ public final class SettlementServiceMain {
         final int poolSize = ServiceConfig.positiveInt(env, "VORTEX_DB_POOL_SIZE", 4);
         final PostgresDataSources.Timeouts dbTimeouts = ServiceConfig.dbTimeouts(env);
         final String redisUrl = ServiceConfig.redisUrl(env);
+        // Nobody waits on these commands: ride out a short Redis restart instead of fail-stopping on it.
+        final RedisConnectionSettings redisSettings =
+                ServiceConfig.redisConnection(env, RedisConnectionSettings.BACKGROUND);
         final long reconcileSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_SECONDS", 30L);
         final long lookbackSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_LOOKBACK_SECONDS", 900L);
         final int maxAccounts = ServiceConfig.positiveInt(env, "VORTEX_RECONCILE_MAX_ACCOUNTS", 5_000);
         final String opsHost = env.get(OpsServer.HOST_VAR, "0.0.0.0");
         final int opsPort = ServiceConfig.port(env, OpsServer.PORT_VAR, OpsServer.DEFAULT_PORT, true);
-        final String group = "vortex-settlement-" + topics.settlementEvents();
+        final String group = groupId(topics);
 
         final AtomicBoolean failed = new AtomicBoolean();
         try (HikariDataSource ds = Startup.connect("postgres at " + db.url(),
                 () -> PostgresDataSources.pooled(db.url(), db.user(), db.password(), poolSize, dbTimeouts));
-             RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl));
+             RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl, redisSettings));
              Admin admin = TopicProvisionerMain.admin(bootstrap)) {
             final List<String> created = Startup.connect("ledger schema", () -> LedgerSchema.ensure(ds));
             if (!created.isEmpty()) {

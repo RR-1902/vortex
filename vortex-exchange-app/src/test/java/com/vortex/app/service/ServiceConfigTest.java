@@ -261,6 +261,27 @@ class ServiceConfigTest {
         assertFalse(GatewayServiceMain.settings(Env.of(Map.of()), CATALOG).demoMode(), "demo mode is off by default");
     }
 
+    /** F2: explicit Redis timeouts, short on the request path, overridable, and refused when not positive. */
+    @Test
+    void redisTimeoutsDefaultPerServiceAndAreValidated() {
+        final var gateway = ServiceConfig.redisConnection(Env.of(Map.of()),
+                com.vortex.risk.RedisConnectionSettings.REQUEST_PATH);
+        assertEquals(java.time.Duration.ofSeconds(2), gateway.commandTimeout());
+        assertTrue(gateway.rejectWhileDisconnected());
+        final var consumer = ServiceConfig.redisConnection(Env.of(Map.of()),
+                com.vortex.risk.RedisConnectionSettings.BACKGROUND);
+        assertEquals(java.time.Duration.ofSeconds(60), consumer.commandTimeout());
+        assertFalse(consumer.rejectWhileDisconnected());
+
+        final var set = ServiceConfig.redisConnection(Env.of(Map.of("VORTEX_REDIS_COMMAND_TIMEOUT_MS", "750",
+                "VORTEX_REDIS_CONNECT_TIMEOUT_MS", "1500")), com.vortex.risk.RedisConnectionSettings.REQUEST_PATH);
+        assertEquals(java.time.Duration.ofMillis(750), set.commandTimeout());
+        assertEquals(java.time.Duration.ofMillis(1500), set.connectTimeout());
+        assertTrue(set.rejectWhileDisconnected(), "refusing while disconnected is the service's choice");
+        assertTrue(failure(() -> ServiceConfig.redisConnection(Env.of(Map.of("VORTEX_REDIS_COMMAND_TIMEOUT_MS", "0")),
+                com.vortex.risk.RedisConnectionSettings.REQUEST_PATH)).startsWith("VORTEX_REDIS_COMMAND_TIMEOUT_MS"));
+    }
+
     @Test
     void topicPlanSettingsAreValidated() {
         assertTrue(failure(() -> TopicProvisionerMain.plan(Env.of(Map.of("VORTEX_TOPIC_PARTITIONS", "0"))))
