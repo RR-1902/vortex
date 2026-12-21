@@ -189,7 +189,9 @@ class ServicePlumbingTest {
         for (final String table : LedgerSchema.TABLES) {
             assertTrue(real.stream().anyMatch(s -> s.startsWith("CREATE TABLE IF NOT EXISTS " + table + " ")), table);
         }
-        assertTrue(real.stream().allMatch(s -> s.startsWith("CREATE ") || s.startsWith("DROP TABLE IF EXISTS ")),
+        assertTrue(real.stream().allMatch(s -> s.startsWith("CREATE TABLE IF NOT EXISTS ")
+                        || s.startsWith("CREATE INDEX IF NOT EXISTS ") || s.startsWith("DROP TABLE IF EXISTS ")
+                        || s.matches("(?s)ALTER TABLE \\w+ ADD COLUMN IF NOT EXISTS .*")),
                 "every statement must be re-runnable: " + real);
     }
 }
