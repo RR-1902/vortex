@@ -12,6 +12,10 @@ import com.vortex.settlement.PostgresDataSources;
 import com.vortex.settlement.PostgresSettlementRepository;
 import com.vortex.settlement.ReconciliationWorker.DriftFinding;
 import com.vortex.settlement.SettlementEventConsumer;
+import com.vortex.contracts.kafka.TopicIdentity;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.common.TopicPartition;
+import java.util.concurrent.TimeUnit;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.kafka.clients.admin.Admin;
 
@@ -89,6 +93,9 @@ public final class SettlementServiceMain {
         final RedisConnectionSettings redisSettings =
                 ServiceConfig.redisConnection(env, RedisConnectionSettings.BACKGROUND);
         final long reconcileSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_SECONDS", 30L);
+        final long fullScanSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_FULL_SCAN_SECONDS", 3_600L);
+        final Duration fullScanTimeout = Duration.ofSeconds(
+                ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_FULL_SCAN_TIMEOUT_SECONDS", 1_800L));
         final long lookbackSeconds = ServiceConfig.positiveLong(env, "VORTEX_RECONCILE_LOOKBACK_SECONDS", 900L);
         final int maxAccounts = ServiceConfig.positiveInt(env, "VORTEX_RECONCILE_MAX_ACCOUNTS", 5_000);
         final String opsHost = env.get(OpsServer.HOST_VAR, "0.0.0.0");
@@ -96,6 +103,7 @@ public final class SettlementServiceMain {
         final String group = groupId(topics);
 
         final AtomicBoolean failed = new AtomicBoolean();
+        final long startedEpochSeconds = System.currentTimeMillis() / 1000L;
         try (HikariDataSource ds = Startup.connect("postgres at " + db.url(),
                 () -> PostgresDataSources.pooled(db.url(), db.user(), db.password(), poolSize, dbTimeouts));
              RedisBalanceHoldStore risk = Startup.connect("redis", () -> new RedisBalanceHoldStore(redisUrl, redisSettings));
@@ -104,8 +112,23 @@ public final class SettlementServiceMain {
             if (!created.isEmpty()) {
                 LOG.log(Level.WARNING, "ledger tables were missing and have been created: {0}", created);
             }
-            TopicProvisionerMain.awaitTopics(admin, List.of(topics.settlementEvents(), topics.fundsCommands()));
+            TopicProvisionerMain.awaitTopics(admin, List.of(topics.settlementEvents(), topics.fundsCommands(),
+                    topics.ordersInbound()));
             TopicProvisioner.requireSinglePartition(admin, TopicProvisioner.singlePartitionTopics(topics));
+            // The topics must be the ones this ledger was built from (third review M2).
+            final List<String> firstSeen = TopicIdentity.verify("settlement consumer", Startup.connect("topic ids",
+                    () -> TopicIdentity.ids(admin, List.of(topics.settlementEvents(), topics.fundsCommands()))),
+                    new JdbcTopicIds(ds, group));
+            if (!firstSeen.isEmpty()) {
+                LOG.log(Level.WARNING, "recorded the ids of {0} for group {1} (first start with this check)", firstSeen,
+                        group);
+            }
+            // No symbol may start numbering its trades from 1 again over a ledger that has them (third review H1).
+            final List<String> renumbering = TradeNumberingCheck.problems(catalog.all(), ledgerTradeCounts(ds, catalog),
+                    inboundOffsets(admin, topics, catalog));
+            if (!renumbering.isEmpty()) {
+                throw new IllegalStateException("Refusing to start: " + String.join(" | ", renumbering));
+            }
 
             final PostgresSettlementRepository ledger = new PostgresSettlementRepository(ds);
             // onFailure runs on the consumer thread as soon as the loop gives up: mark the service unhealthy and
@@ -121,14 +144,16 @@ public final class SettlementServiceMain {
             final KafkaLag lag = new KafkaLag(admin);
             final List<String> consumed = List.of(topics.settlementEvents(), topics.fundsCommands());
             try (ReconciliationLoop reconciliation = new ReconciliationLoop(
-                         new JdbcRedisStores(ds, ledger, risk, lookbackSeconds, maxAccounts));
+                         new JdbcRedisStores(ds, ledger, risk, lookbackSeconds, maxAccounts, fullScanTimeout));
                  OpsServer ops = new OpsServer(opsHost, opsPort, () -> !failed.get(),
-                         consumer::ready,
+                         () -> ready(consumer.ready(), risk.ping(Duration.ofSeconds(2)),
+                                 reconciliation.lastPassEpochSeconds(), System.currentTimeMillis() / 1000L,
+                                 reconcileSeconds, startedEpochSeconds),
                          () -> metrics(consumer, ledger, reconciliation, lag.groupLag(group, consumed), failed.get()))
                          .route("/reconciliation",
                                  () -> new OpsServer.Reply(200, "application/json", reconciliation.toJson()))
                          .start()) {
-                reconciliation.start(reconcileSeconds);
+                reconciliation.start(reconcileSeconds, fullScanSeconds);
                 lifecycle.onShutdown("settlement", Duration.ofSeconds(20), consumer::stop);
                 LOG.log(Level.INFO, "settlement service started: group {0}, reconciling every {1} s, ops on port {2}",
                         group, reconcileSeconds, String.valueOf(ops.port()));
@@ -144,6 +169,87 @@ public final class SettlementServiceMain {
         }
         LOG.log(Level.INFO, "settlement service stopped cleanly");
         return 0;
+    }
+
+    /**
+     * {@code /ready} (third review M3): the consumer holds its partitions and hears from Kafka, Redis answers (every
+     * deposit is credited there), and reconciliation is running: a pass completed within three periods, or the
+     * service started less than three periods ago. Stale reconciliation means the two drift gauges are stale too.
+     */
+    static boolean ready(final boolean consumerReady, final boolean redisAnswers, final long lastPassEpochSeconds,
+                         final long nowEpochSeconds, final long periodSeconds, final long startedEpochSeconds) {
+        final long allowed = 3L * periodSeconds;
+        final boolean reconciling = lastPassEpochSeconds > 0L
+                ? nowEpochSeconds - lastPassEpochSeconds <= allowed
+                : nowEpochSeconds - startedEpochSeconds <= allowed;
+        return consumerReady && redisAnswers && reconciling;
+    }
+
+    /** Per configured symbol, the ledger's trades of the engine's id form. */
+    private static Map<Integer, Long> ledgerTradeCounts(final DataSource ds, final SymbolCatalog catalog)
+            throws SQLException {
+        final Map<Integer, Long> out = new HashMap<>();
+        try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement("SELECT symbol_id, "
+                + "COUNT(*) FROM trades WHERE symbol_id = ANY (?) AND (trade_id >> 40) = symbol_id GROUP BY symbol_id")) {
+            ps.setArray(1, c.createArrayOf("integer", catalog.all().stream().map(s -> s.symbolId()).toArray()));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.put(rs.getInt(1), rs.getLong(2));
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Per configured symbol, {begin, end} of its partition of orders.inbound. */
+    private static Map<Integer, long[]> inboundOffsets(final Admin admin, final TopicNames topics,
+                                                       final SymbolCatalog catalog) throws Exception {
+        final int partitions = TopicProvisioner.partitionCount(admin, topics.ordersInbound());
+        final Map<Integer, long[]> out = new HashMap<>();
+        for (final com.vortex.contracts.SymbolConfig s : catalog.all()) {
+            final TopicPartition tp = new TopicPartition(topics.ordersInbound(),
+                    com.vortex.matching.eventsource.KafkaMatchingConsumerLoop.partitionFor(s.symbol(), partitions));
+            final long begin = admin.listOffsets(Map.of(tp, OffsetSpec.earliest())).partitionResult(tp)
+                    .get(30, TimeUnit.SECONDS).offset();
+            final long end = admin.listOffsets(Map.of(tp, OffsetSpec.latest())).partitionResult(tp)
+                    .get(30, TimeUnit.SECONDS).offset();
+            out.put(s.symbolId(), new long[]{begin, end});
+        }
+        return out;
+    }
+
+    /** The topic ids this group's ledger was built from, in {@code consumer_topics}. */
+    static final class JdbcTopicIds implements TopicIdentity.Store {
+        private final DataSource ds;
+        private final String group;
+
+        JdbcTopicIds(final DataSource ds, final String group) {
+            this.ds = ds;
+            this.group = group;
+        }
+
+        @Override
+        public java.util.Optional<String> recorded(final String topic) throws SQLException {
+            try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(
+                    "SELECT topic_id FROM consumer_topics WHERE group_id = ? AND topic = ?")) {
+                ps.setString(1, group);
+                ps.setString(2, topic);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? java.util.Optional.of(rs.getString(1)) : java.util.Optional.empty();
+                }
+            }
+        }
+
+        @Override
+        public void record(final String topic, final String topicId) throws SQLException {
+            try (Connection c = ds.getConnection(); PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO consumer_topics (group_id, topic, topic_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")) {
+                ps.setString(1, group);
+                ps.setString(2, topic);
+                ps.setString(3, topicId);
+                ps.executeUpdate();
+            }
+        }
     }
 
     private static String metrics(final SettlementEventConsumer consumer, final PostgresSettlementRepository ledger,
@@ -173,6 +279,12 @@ public final class SettlementServiceMain {
                 .gauge("vortex_reconcile_last_pass_timestamp_seconds",
                         "Unix time of the last completed reconciliation pass (0 before the first).",
                         reconciliation.lastPassEpochSeconds())
+                .gauge("vortex_ledger_full_scan_last_success_timestamp_seconds",
+                        "Unix time of the last full ledger drift scan that completed (0 before the first). Drift outside "
+                                + "the recently touched accounts is only seen by it.",
+                        reconciliation.lastFullScanEpochSeconds())
+                .counter("vortex_ledger_full_scan_errors_total", "Full ledger drift scans that failed.",
+                        reconciliation.fullScanErrorCount())
                 .render();
     }
 
@@ -189,19 +301,26 @@ public final class SettlementServiceMain {
         private final BalanceHoldStore risk;
         private final long lookbackSeconds;
         private final int maxAccounts;
+        private final Duration fullScanTimeout;
 
         JdbcRedisStores(final DataSource ds, final PostgresSettlementRepository ledger, final BalanceHoldStore risk,
-                        final long lookbackSeconds, final int maxAccounts) {
+                        final long lookbackSeconds, final int maxAccounts, final Duration fullScanTimeout) {
             this.ds = ds;
             this.ledger = ledger;
             this.risk = risk;
             this.lookbackSeconds = lookbackSeconds;
             this.maxAccounts = maxAccounts;
+            this.fullScanTimeout = fullScanTimeout;
         }
 
         @Override
-        public List<DriftFinding> ledgerDrift() throws SQLException {
-            return ledger.findAccountDrift();
+        public List<DriftFinding> recentLedgerDrift() throws SQLException {
+            return ledger.findRecentAccountDrift(lookbackSeconds, maxAccounts);
+        }
+
+        @Override
+        public List<DriftFinding> fullLedgerDrift() throws SQLException {
+            return ledger.findAccountDrift(fullScanTimeout);
         }
 
         @Override

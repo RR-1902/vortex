@@ -20,7 +20,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@code /reconciliation}:
  * <ol>
  *   <li><b>Ledger drift</b> (inside PostgreSQL): accounts whose {@code available + locked} is not the sum of
- *       their ledger entries. Both sides are written in one transaction, so any finding is real at once.</li>
+ *       their ledger entries. Both sides are written in one transaction, so any finding is real at once. Every
+ *       pass checks the recently touched accounts (an index lookup per account); the whole ledger is checked by
+ *       a separate full scan, on its own thread, with its own statement timeout, every
+ *       {@code VORTEX_RECONCILE_FULL_SCAN_SECONDS}. A full scan over the whole of {@code ledger_entries} on every
+ *       pass grows with the ledger and would one day exceed the statement timeout on every pass, silently (third
+ *       review M4). A full scan's findings stand until the next full scan.</li>
  *   <li><b>Risk/ledger mismatch</b> (PostgreSQL vs Redis): {@link CrossStoreReconciler}, which only reports a
  *       difference that stayed identical for three passes.</li>
  * </ol>
@@ -36,7 +41,11 @@ public final class ReconciliationLoop implements AutoCloseable {
 
     /** Where the loop reads from; implemented over JDBC and Redis in the service, by fakes in tests. */
     public interface Stores {
-        List<DriftFinding> ledgerDrift() throws Exception;
+        /** Drift of the accounts touched recently: cheap, every pass. */
+        List<DriftFinding> recentLedgerDrift() throws Exception;
+
+        /** Drift of every account: a scan of the whole ledger, every full-scan period. */
+        List<DriftFinding> fullLedgerDrift() throws Exception;
 
         Map<Key, Balances> recentlyTouchedLedgerBalances() throws Exception;
 
@@ -49,7 +58,11 @@ public final class ReconciliationLoop implements AutoCloseable {
     private final CrossStoreReconciler reconciler = new CrossStoreReconciler(CONFIRMING_PASSES);
     private final AtomicLong passes = new AtomicLong();
     private final AtomicLong errors = new AtomicLong();
-    private volatile List<DriftFinding> drift = List.of();
+    private final AtomicLong fullScans = new AtomicLong();
+    private final AtomicLong fullScanErrors = new AtomicLong();
+    private volatile List<DriftFinding> recentDrift = List.of();
+    private volatile List<DriftFinding> fullDrift = List.of();
+    private volatile long lastFullScanEpochSeconds;
     private volatile List<Mismatch> mismatches = List.of();
     private volatile long lastPassEpochSeconds;
     private ScheduledExecutorService scheduler;
@@ -59,21 +72,47 @@ public final class ReconciliationLoop implements AutoCloseable {
     }
 
     public synchronized void start(final long periodSeconds) {
+        start(periodSeconds, 3_600L);
+    }
+
+    /** Passes every {@code periodSeconds}; a full scan once soon after start and then every {@code fullScanSeconds}. */
+    public synchronized void start(final long periodSeconds, final long fullScanSeconds) {
         if (scheduler != null) {
             return;
         }
-        scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        // Two threads: a long full scan never delays the passes.
+        scheduler = Executors.newScheduledThreadPool(2, r -> {
             final Thread t = new Thread(r, "vortex-reconciliation");
             t.setDaemon(true);
             return t;
         });
         scheduler.scheduleWithFixedDelay(this::runOnce, periodSeconds, periodSeconds, TimeUnit.SECONDS);
+        scheduler.scheduleWithFixedDelay(this::runFullScan, periodSeconds, fullScanSeconds, TimeUnit.SECONDS);
+    }
+
+    /** One full scan of the ledger for drift. Never throws; a failure keeps the previous result and is counted. */
+    public void runFullScan() {
+        try {
+            final List<DriftFinding> found = List.copyOf(stores.fullLedgerDrift());
+            fullDrift = found;
+            lastFullScanEpochSeconds = System.currentTimeMillis() / 1000L;
+            fullScans.incrementAndGet();
+            if (!found.isEmpty()) {
+                LOG.log(Level.ERROR, "LEDGER DRIFT (full scan): {0} account balance(s) do not equal the sum of their "
+                        + "ledger entries. First {1}: {2}", found.size(), Math.min(MAX_LOGGED, found.size()),
+                        found.subList(0, Math.min(MAX_LOGGED, found.size())));
+            }
+        } catch (final Exception e) {
+            fullScanErrors.incrementAndGet();
+            LOG.log(Level.ERROR, "the full ledger drift scan failed; its previous result stands, and drift outside "
+                    + "the recently touched accounts is not being checked until a scan succeeds", e);
+        }
     }
 
     /** One pass of both checks. Never throws. */
     public void runOnce() {
         try {
-            final List<DriftFinding> foundDrift = List.copyOf(stores.ledgerDrift());
+            final List<DriftFinding> foundDrift = List.copyOf(stores.recentLedgerDrift());
             final Map<Key, Balances> recent = stores.recentlyTouchedLedgerBalances();
             final List<Mismatch> foundMismatches = List.copyOf(reconciler.pass(recent, keys -> {
                 try {
@@ -82,7 +121,7 @@ public final class ReconciliationLoop implements AutoCloseable {
                     throw new IllegalStateException("ledger lookup failed", e);
                 }
             }, stores::riskBalance));
-            drift = foundDrift;
+            recentDrift = foundDrift;
             mismatches = foundMismatches;
             lastPassEpochSeconds = System.currentTimeMillis() / 1000L;
             passes.incrementAndGet();
@@ -107,8 +146,24 @@ public final class ReconciliationLoop implements AutoCloseable {
         }
     }
 
+    /** The recent pass's drift findings and the last full scan's, each account once. */
     public List<DriftFinding> drift() {
-        return drift;
+        final java.util.LinkedHashMap<String, DriftFinding> merged = new java.util.LinkedHashMap<>();
+        recentDrift.forEach(d -> merged.put(d.description(), d));
+        fullDrift.forEach(d -> merged.putIfAbsent(d.description(), d));
+        return List.copyOf(merged.values());
+    }
+
+    public long fullScanCount() {
+        return fullScans.get();
+    }
+
+    public long fullScanErrorCount() {
+        return fullScanErrors.get();
+    }
+
+    public long lastFullScanEpochSeconds() {
+        return lastFullScanEpochSeconds;
     }
 
     public List<Mismatch> mismatches() {
@@ -133,7 +188,7 @@ public final class ReconciliationLoop implements AutoCloseable {
         sb.append("{\"passes\":").append(passes.get()).append(",\"errors\":").append(errors.get())
                 .append(",\"lastPassEpochSeconds\":").append(lastPassEpochSeconds)
                 .append(",\"confirmingPasses\":").append(CONFIRMING_PASSES).append(",\"ledgerDrift\":[");
-        final List<DriftFinding> d = drift;
+        final List<DriftFinding> d = drift();
         for (int i = 0; i < d.size(); i++) {
             // The description is "Account <id> asset <code>": digits, letters and spaces only.
             sb.append(i > 0 ? "," : "").append("{\"account\":\"").append(d.get(i).description().replace("\"", ""))

@@ -132,6 +132,13 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                     + "GROUP BY a.account_id, a.asset, a.available, a.locked "
                     + "HAVING (a.available + a.locked) <> COALESCE(SUM(l.delta), 0)";
 
+    private static final String RECENT_DRIFT_SQL = "WITH recent AS (SELECT account_id, asset, available, locked "
+            + "FROM accounts WHERE updated_at >= NOW() - make_interval(secs => ?) ORDER BY updated_at DESC LIMIT ?) "
+            + "SELECT r.account_id, r.asset, (r.available + r.locked) AS actual_total, COALESCE(t.total, 0) AS ledger_total "
+            + "FROM recent r LEFT JOIN LATERAL (SELECT SUM(e.delta) AS total FROM ledger_entries e "
+            + "WHERE e.account_id = r.account_id AND e.asset = r.asset) t ON true "
+            + "WHERE (r.available + r.locked) <> COALESCE(t.total, 0) ORDER BY r.account_id, r.asset";
+
     /** A trade touches at most four account rows (two when the buyer is the seller). */
     private static final int MAX_ROWS = 4;
     /** {@code [n]}: create the n rows if missing, then lock and read them in the global order. */
@@ -737,6 +744,58 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         try (Connection conn = dataSource.getConnection()) {
             return findAccountDrift(conn);
         }
+    }
+
+    /**
+     * The full drift check with its own limits, for a scan that is allowed to take long: a statement timeout of
+     * {@code statementTimeout} for this transaction only, and a socket timeout above it on this connection (the
+     * pool restores both when the connection is returned).
+     */
+    public List<ReconciliationWorker.DriftFinding> findAccountDrift(final java.time.Duration statementTimeout)
+            throws SQLException {
+        try (Connection conn = dataSource.getConnection()) {
+            final long ms = Math.max(1L, statementTimeout.toMillis());
+            conn.setNetworkTimeout(Runnable::run, (int) Math.min(Integer.MAX_VALUE, ms + 30_000L));
+            conn.setAutoCommit(false);
+            try {
+                try (java.sql.Statement st = conn.createStatement()) {
+                    st.execute("SET LOCAL statement_timeout = " + ms);
+                }
+                return findAccountDrift(conn);
+            } finally {
+                conn.rollback();
+                conn.setAutoCommit(true);
+            }
+        }
+    }
+
+    /**
+     * Drift of the accounts changed in the last {@code lookbackSeconds} (at most {@code maxAccounts} of them): for
+     * each, the sum of its ledger entries through the (account, asset) index. Bounded by the number of recently
+     * touched accounts, not by the size of the ledger, so it can run every pass (third review M4).
+     */
+    public List<ReconciliationWorker.DriftFinding> findRecentAccountDrift(final long lookbackSeconds,
+                                                                         final int maxAccounts) throws SQLException {
+        try (Connection conn = dataSource.getConnection()) {
+            return findRecentAccountDrift(conn, lookbackSeconds, maxAccounts);
+        }
+    }
+
+    static List<ReconciliationWorker.DriftFinding> findRecentAccountDrift(final Connection conn,
+                                                                          final long lookbackSeconds,
+                                                                          final int maxAccounts) throws SQLException {
+        final List<ReconciliationWorker.DriftFinding> findings = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(RECENT_DRIFT_SQL)) {
+            ps.setDouble(1, lookbackSeconds);
+            ps.setInt(2, maxAccounts);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    findings.add(new ReconciliationWorker.DriftFinding("ACCOUNT_DRIFT", "Account " + rs.getLong(1)
+                            + " asset " + rs.getString(2), rs.getBigDecimal(4), rs.getBigDecimal(3)));
+                }
+            }
+        }
+        return findings;
     }
 
     /** {@link #findAccountDrift()} on a given connection (a test runs it inside a transaction it rolls back). */

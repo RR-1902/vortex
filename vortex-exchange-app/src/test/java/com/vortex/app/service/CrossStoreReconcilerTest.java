@@ -154,11 +154,16 @@ class CrossStoreReconcilerTest {
         final boolean[] down = {false};
         final ReconciliationLoop loop = new ReconciliationLoop(new ReconciliationLoop.Stores() {
             @Override
-            public List<DriftFinding> ledgerDrift() {
+            public List<DriftFinding> recentLedgerDrift() {
                 if (down[0]) {
                     throw new IllegalStateException("database is down");
                 }
                 return List.of(new DriftFinding("ACCOUNT_DRIFT", "Account 9 asset USD", 10L, 12L));
+            }
+
+            @Override
+            public List<DriftFinding> fullLedgerDrift() {
+                return List.of();
             }
 
             @Override
@@ -195,5 +200,58 @@ class CrossStoreReconcilerTest {
                 "\"ledgerDrift\":[{\"account\":\"Account 9 asset USD\",\"ledgerTotal\":10,\"balanceTotal\":12}]"), json);
         assertTrue(json.contains("{\"accountId\":1,\"asset\":\"USD\",\"ledgerAvailable\":100,\"ledgerLocked\":0,"
                 + "\"riskAvailable\":90,\"riskLocked\":0,\"passes\":3}"), json);
+    }
+
+    /**
+     * M4 (third review): drift outside the recently touched accounts is found by the full scan, which runs on its
+     * own schedule; its findings stand until the next full scan, and a failed scan is counted, not hidden.
+     */
+    @Test
+    void theFullScanFindsDriftThePassesDoNotLookAtAndAFailedScanIsCounted() {
+        final boolean[] scanFails = {false};
+        final int[] fullCalls = {0};
+        final ReconciliationLoop loop = new ReconciliationLoop(new ReconciliationLoop.Stores() {
+            @Override
+            public List<DriftFinding> recentLedgerDrift() {
+                return List.of(new DriftFinding("ACCOUNT_DRIFT", "Account 1 asset USD", 1L, 2L));
+            }
+
+            @Override
+            public List<DriftFinding> fullLedgerDrift() {
+                fullCalls[0]++;
+                if (scanFails[0]) {
+                    throw new IllegalStateException("canceling statement due to statement timeout");
+                }
+                return List.of(new DriftFinding("ACCOUNT_DRIFT", "Account 1 asset USD", 1L, 2L),
+                        new DriftFinding("ACCOUNT_DRIFT", "Account 7 asset BTC", 5L, 6L));
+            }
+
+            @Override
+            public Map<Key, Balances> recentlyTouchedLedgerBalances() {
+                return Map.of();
+            }
+
+            @Override
+            public Map<Key, Balances> ledgerBalances(final Collection<Key> keys) {
+                return Map.of();
+            }
+
+            @Override
+            public Balances riskBalance(final Key key) {
+                return new Balances(0, 0);
+            }
+        });
+        loop.runOnce();
+        assertEquals(0, fullCalls[0], "a pass does not scan the whole ledger");
+        assertEquals(List.of("Account 1 asset USD"), loop.drift().stream().map(DriftFinding::description).toList());
+        loop.runFullScan();
+        loop.runOnce();
+        assertEquals(List.of("Account 1 asset USD", "Account 7 asset BTC"),
+                loop.drift().stream().map(DriftFinding::description).toList(), "each account once");
+        scanFails[0] = true;
+        loop.runFullScan();
+        assertEquals(1, loop.fullScanErrorCount());
+        assertEquals(1, loop.fullScanCount());
+        assertEquals(2, loop.drift().size(), "a failed scan keeps the previous result");
     }
 }
