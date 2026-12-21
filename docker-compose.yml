@@ -23,6 +23,9 @@ x-vortex-env: &vortex-env
 services:
   kafka:
     image: apache/kafka:4.4.0
+    networks:
+      default:
+        ipv4_address: 172.30.250.11
     container_name: vortex-kafka
     ports:
       - "127.0.0.1:9092:9092"
@@ -57,6 +60,9 @@ services:
 
   postgres:
     image: postgres:18.7-alpine
+    networks:
+      default:
+        ipv4_address: 172.30.250.12
     container_name: vortex-postgres
     ports:
       - "127.0.0.1:5432:5432"
@@ -75,6 +81,9 @@ services:
 
   redis:
     image: redis:7.4.8-alpine
+    networks:
+      default:
+        ipv4_address: 172.30.250.13
     container_name: vortex-redis
     ports:
       - "127.0.0.1:6379:6379"
@@ -295,10 +304,18 @@ volumes:
   redis_data:
   matching_snapshots:
 
-# A fixed subnet so the web proxy has a known address the gateway can trust (VORTEX_TRUSTED_PROXIES). Change both
-# if 172.30.250.0/24 collides with a network on your host.
+# Fixed addresses for the containers others depend on, in the lower half of a fixed subnet; everything else
+# (the app services, one-off containers such as the load generator) is given addresses from the upper half only,
+# so a restart can never hand a fixed address to someone else.
+#   - web (172.30.250.10): the gateway trusts X-Real-IP from this address only (VORTEX_TRUSTED_PROXIES).
+#   - kafka, postgres, redis (.11, .12, .13): a restarted dependency keeps its address. Clients that cache DNS
+#     answers (Lettuce's resolver keeps Docker's 600 s TTL) otherwise keep connecting to the old address; found
+#     by scripts/chaos.sh s6_kill_redis, where settlement's Redis client tried a stale address for 7 minutes.
+# Change all of them together if 172.30.250.0/24 collides with a network on your host.
 networks:
   default:
     ipam:
       config:
         - subnet: 172.30.250.0/24
+          ip_range: 172.30.250.128/25
+          gateway: 172.30.250.1
