@@ -108,4 +108,29 @@ class DoubleEntryLedgerServiceTest {
         assertEquals(20L, ledger.getBalance(10L, "USD").available());
         assertEquals(max - 20L, ledger.getBalance(10L, "USD").locked());
     }
+
+    /** H1 / M1 (third review), in the in-memory twin: a redelivery with other content stops instead of being skipped. */
+    @Test
+    void anEventIdAppliedBeforeWithOtherContentIsRefusedNotSkipped() {
+        final DoubleEntryLedgerService ledger = new DoubleEntryLedgerService(List.of(BTC_USD));
+        ledger.deposit("dep-1", 10L, "USD", 500_000L);
+        ledger.deposit("dep-1", 10L, "USD", 500_000L); // the same deposit: a no-op
+        assertThrows(LedgerEventMismatchException.class, () -> ledger.deposit("dep-1", 10L, "USD", 1L));
+        assertThrows(LedgerEventMismatchException.class, () -> ledger.deposit("dep-1", 11L, "USD", 500_000L));
+        ledger.deposit("dep-2", 20L, "BTC", 10L);
+        ledger.lockFunds("lock-1", 10L, "USD", 200_000L);
+        ledger.lockFunds("lock-1", 10L, "USD", 200_000L);
+        assertThrows(LedgerEventMismatchException.class, () -> ledger.lockFunds("lock-1", 10L, "USD", 200_001L));
+        ledger.lockFunds("lock-2", 20L, "BTC", 4L);
+        final TradeExecutedMessage trade = new TradeExecutedMessage(
+                "sym-1-trade-1", 1L, 1, 101L, 102L, 10L, 20L, 102L, 101L, 50_000L, 4L, "BUY", 100L, 1L);
+        assertEquals(SettlementResult.SETTLED, ledger.settleTrade(trade));
+        // The same id from an engine that numbers its trades from 1 again: another trade.
+        final TradeExecutedMessage regression = new TradeExecutedMessage(
+                "sym-1-trade-1", 1L, 1, 901L, 902L, 10L, 20L, 902L, 901L, 50_000L, 1L, "BUY", 100L, 1L);
+        assertThrows(LedgerEventMismatchException.class, () -> ledger.settleTrade(regression));
+        // A deposit under an engine event id is a deposit, not "already processed".
+        ledger.deposit("sym-1-trade-1", 10L, "USD", 7L);
+        assertEquals(300_007L, ledger.getBalance(10L, "USD").available());
+    }
 }

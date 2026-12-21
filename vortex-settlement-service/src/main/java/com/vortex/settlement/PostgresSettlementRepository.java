@@ -82,8 +82,28 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             "INSERT INTO ledger_entries (trade_id, account_id, asset, bucket, delta, reason) "
                     + "VALUES (NULL, ?, ?, ?, ?, ?)";
     private static final String INSERT_ORDER_HOLD_SQL =
-            "INSERT INTO order_holds (order_id, account_id, asset, remaining) VALUES (?, ?, ?, ?) "
+            "INSERT INTO order_holds (order_id, account_id, asset, remaining, amount) VALUES (?, ?, ?, ?, ?) "
                     + "ON CONFLICT (order_id) DO NOTHING";
+    /**
+     * The processed_events key of a deposit: {@code deposit:<eventId>}. Engine events are {@code sym-...}; with the
+     * prefix no deposit id can ever be one of them, whatever a producer of {@code funds.commands} chooses.
+     */
+    static final String DEPOSIT_KEY_PREFIX = "deposit:";
+    /**
+     * Marks a deposit, unless it was applied before under either key: the namespaced one, or (a deposit applied
+     * before the namespace existed) the bare event id with type DEPOSIT.
+     */
+    private static final String MARK_DEPOSIT_SQL = "INSERT INTO processed_events (event_id, event_type) "
+            + "SELECT ?, 'DEPOSIT' WHERE NOT EXISTS (SELECT 1 FROM processed_events WHERE event_id = ? "
+            + "AND event_type = 'DEPOSIT') ON CONFLICT DO NOTHING";
+    private static final String INSERT_DEPOSIT_SQL =
+            "INSERT INTO deposits (event_id, account_id, asset, amount) VALUES (?, ?, ?, ?)";
+    private static final String STORED_DEPOSIT_SQL =
+            "SELECT account_id, asset, amount FROM deposits WHERE event_id = ?";
+    private static final String STORED_HOLD_SQL =
+            "SELECT account_id, asset, amount FROM order_holds WHERE order_id = ?";
+    private static final String STORED_TRADE_SQL = "SELECT trade_id, symbol_id, buy_order_id, sell_order_id, "
+            + "buyer_account_id, seller_account_id, price, quantity FROM trades WHERE event_id = ?";
     /** No clamp: the hold was locked and checked in the first round trip, and {@code CHECK (remaining >= 0)} backs it. */
     private static final String SPEND_ORDER_HOLD_SQL =
             "UPDATE order_holds SET remaining = remaining - ? WHERE order_id = ?";
@@ -132,6 +152,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     }
 
     private static final String MARK_ENSURE_AND_LOCK_ONE_SQL = MARK_EVENT_SQL + "; " + ENSURE_AND_LOCK_SQL[1];
+    private static final String MARK_DEPOSIT_ENSURE_AND_LOCK_SQL = MARK_DEPOSIT_SQL + "; " + ENSURE_AND_LOCK_SQL[1];
     private static final String MOVE_ONE_BUCKET_SQL = UPDATE_ACCOUNT_SQL + "; " + INSERT_BALANCE_LEDGER_SQL;
     private static final String MOVE_BOTH_BUCKETS_SQL = MOVE_ONE_BUCKET_SQL + "; " + INSERT_BALANCE_LEDGER_SQL;
     private static final String PLACE_HOLD_SQL = MOVE_BOTH_BUCKETS_SQL + "; " + INSERT_ORDER_HOLD_SQL;
@@ -325,6 +346,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             readLockedRows(r.resultSet(), rows);
             if (!firstDelivery) {
                 conn.rollback();
+                requireSameTrade(conn, trade);
                 return SettlementResult.DUPLICATE_IGNORED;
             }
             try (ResultSet rs = r.resultSet()) {
@@ -352,6 +374,18 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         rows.get(sellerQuote).availableDelta += notional;
         rows.get(sellerBase).lockedDelta -= qty;
         rows.get(buyerBase).availableDelta += qty;
+        // The same cap the risk store applies to a trade's credits (apply_trade.lua status 3), so that the two stores
+        // refuse the same trade instead of the ledger holding what Redis cannot (ADR 0018, third review L4).
+        for (final Map.Entry<AccountAsset, Row> e : rows.entrySet()) {
+            final Row row = e.getValue();
+            final BigDecimal after = row.available.add(row.locked).add(BigDecimal.valueOf(row.availableDelta))
+                    .add(BigDecimal.valueOf(row.lockedDelta));
+            if (row.availableDelta > 0L && after.compareTo(MAX_ACCOUNT_BALANCE) > 0) {
+                throw new AccountLimitExceededException("trade " + trade.tradeId() + " (" + trade.eventId()
+                        + ") would take account " + e.getKey().accountId() + " " + e.getKey().asset() + " to "
+                        + after + ", above the account limit " + MAX_ACCOUNT_BALANCE + ". Nothing was written.");
+            }
+        }
 
         // Round trip 2: one UPDATE per distinct account row, the four ledger legs, and both orders' unspent
         // holds shrink by exactly what this trade spent.
@@ -409,9 +443,11 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         if (amount <= 0L) {
             throw new IllegalArgumentException("deposit amount must be positive: " + amount);
         }
+        final String key = DEPOSIT_KEY_PREFIX + eventId;
         return withRetry(() -> inTransaction(conn -> {
-            final Row row = markEventAndLockAccount(conn, eventId, "DEPOSIT", accountId, asset);
+            final Row row = markEventAndLockAccount(conn, key, "DEPOSIT", accountId, asset, eventId);
             if (row == null) {
+                requireSameDeposit(conn, eventId, accountId, asset, amount);
                 return false;
             }
             // The columns are NUMERIC(20,0) and would take more; Redis and every Java reader hold a balance in
@@ -423,14 +459,15 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                         + row.locked + " + " + amount + " = " + after + " exceeds the account limit "
                         + MAX_ACCOUNT_BALANCE + ". Nothing was written.");
             }
-            try (PreparedStatement ps = conn.prepareStatement(MOVE_ONE_BUCKET_SQL)) {
+            try (PreparedStatement ps = conn.prepareStatement(MOVE_ONE_BUCKET_SQL + "; " + INSERT_DEPOSIT_SQL)) {
                 final Params p = new Params(ps);
                 p.int64(amount).int64(0L).int64(accountId).str(asset);
                 p.int64(accountId).str(asset).str("AVAILABLE").int64(amount).str("DEPOSIT");
+                p.str(eventId).int64(accountId).str(asset).int64(amount);
                 requireOneRow(new Results(ps).updateCount(), accountId, asset);
             }
             return true;
-        }, eventId));
+        }, key));
     }
 
     /**
@@ -446,8 +483,9 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             throw new IllegalArgumentException("hold amount must be positive: " + amount);
         }
         return withRetry(() -> inTransaction(conn -> {
-            final Row cur = markEventAndLockAccount(conn, eventId, "ORDER_HOLD", accountId, asset);
+            final Row cur = markEventAndLockAccount(conn, eventId, "ORDER_HOLD", accountId, asset, null);
             if (cur == null) {
+                requireSameHold(conn, eventId, orderId, accountId, asset, amount);
                 return false;
             }
             if (cur.available.compareTo(BigDecimal.valueOf(amount)) < 0) {
@@ -459,7 +497,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 p.int64(-amount).int64(amount).int64(accountId).str(asset);
                 p.int64(accountId).str(asset).str("AVAILABLE").int64(-amount).str("ORDER_HOLD");
                 p.int64(accountId).str(asset).str("LOCKED").int64(amount).str("ORDER_HOLD");
-                p.int64(orderId).int64(accountId).str(asset).int64(amount);
+                p.int64(orderId).int64(accountId).str(asset).int64(amount).int64(amount);
                 final Results r = new Results(ps);
                 requireOneRow(r.updateCount(), accountId, asset);
                 r.updateCount(); // ledger row: available
@@ -544,11 +582,14 @@ public final class PostgresSettlementRepository implements SettlementLedger {
      * lock and read it. Returns {@code null} (after rolling back) if the event was already applied.
      */
     private Row markEventAndLockAccount(final Connection conn, final String eventId, final String type,
-                                               final long accountId, final String asset) throws SQLException {
+                                               final long accountId, final String asset,
+                                               final String legacyDepositId) throws SQLException {
         final TreeMap<AccountAsset, Row> rows = new TreeMap<>();
         rows.put(new AccountAsset(accountId, asset), new Row());
-        try (PreparedStatement ps = conn.prepareStatement(firstRoundTrip(MARK_ENSURE_AND_LOCK_ONE_SQL))) {
-            final Params p = new Params(ps).str(eventId).str(type);
+        final boolean deposit = legacyDepositId != null;
+        try (PreparedStatement ps = conn.prepareStatement(firstRoundTrip(
+                deposit ? MARK_DEPOSIT_ENSURE_AND_LOCK_SQL : MARK_ENSURE_AND_LOCK_ONE_SQL))) {
+            final Params p = deposit ? new Params(ps).str(eventId).str(legacyDepositId) : new Params(ps).str(eventId).str(type);
             bindKeysTwice(p, rows);
             final Results r = firstResults(ps);
             final boolean firstDelivery = r.updateCount() == 1;
@@ -560,6 +601,80 @@ public final class PostgresSettlementRepository implements SettlementLedger {
             }
         }
         return rows.firstEntry().getValue();
+    }
+
+    /**
+     * A trade whose event id was applied before must be that same trade. The engine's outputs are deterministic,
+     * so a redelivery or a replay always is; anything else is a trade id used twice (an engine numbering a
+     * symbol's trades from 1 again), which must stop the consumer instead of being skipped as a duplicate.
+     */
+    private static void requireSameTrade(final Connection conn, final TradeExecutedMessage t) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(STORED_TRADE_SQL)) {
+            ps.setString(1, t.eventId());
+            try (ResultSet rs = ps.executeQuery()) {
+                final String delivered = "trade " + t.tradeId() + " symbol " + t.symbolId() + " orders "
+                        + t.buyOrderId() + "/" + t.sellOrderId() + " accounts " + t.buyerAccountId() + "/"
+                        + t.sellerAccountId() + " " + t.quantity() + " @ " + t.price();
+                if (!rs.next()) {
+                    throw new LedgerEventMismatchException("event " + t.eventId() + " was applied before but the "
+                            + "ledger has no trade under it; delivered: " + delivered);
+                }
+                final String stored = "trade " + rs.getLong(1) + " symbol " + rs.getInt(2) + " orders "
+                        + rs.getLong(3) + "/" + rs.getLong(4) + " accounts " + rs.getLong(5) + "/" + rs.getLong(6)
+                        + " " + rs.getBigDecimal(8).toPlainString() + " @ " + rs.getBigDecimal(7).toPlainString();
+                if (!stored.equals(delivered)) {
+                    throw new LedgerEventMismatchException("TRADE ID REUSED: event " + t.eventId() + " was applied "
+                            + "before as [" + stored + "] and is now delivered as [" + delivered + "]. A replay "
+                            + "carries the same trade; this is a different one under a used trade id (an engine "
+                            + "numbering its trades from 1 again: a lost input log, or a retired symbol id configured "
+                            + "again). Nothing was written. See runbook 6.12.");
+                }
+            }
+        }
+    }
+
+    /** A hold event applied before must be the same hold: same order, account, asset and amount. */
+    private static void requireSameHold(final Connection conn, final String eventId, final long orderId,
+                                        final long accountId, final String asset, final long amount)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(STORED_HOLD_SQL)) {
+            ps.setLong(1, orderId);
+            try (ResultSet rs = ps.executeQuery()) {
+                final String delivered = accountId + "/" + asset + " " + amount;
+                if (!rs.next()) {
+                    throw new LedgerEventMismatchException("ORDER_HOLD " + eventId + " was applied before but order "
+                            + orderId + " has no hold row; delivered: " + delivered);
+                }
+                final BigDecimal stored = rs.getBigDecimal(3); // null: a row from before the column existed
+                if (rs.getLong(1) != accountId || !asset.equals(rs.getString(2))
+                        || (stored != null && stored.compareTo(BigDecimal.valueOf(amount)) != 0)) {
+                    throw new LedgerEventMismatchException("ORDER_HOLD " + eventId + " was applied before as "
+                            + rs.getLong(1) + "/" + rs.getString(2) + " " + (stored == null ? "?" : stored.toPlainString())
+                            + " and is now delivered as " + delivered + ": an order id used twice. Nothing was written.");
+                }
+            }
+        }
+    }
+
+    /**
+     * A deposit applied before must be the same deposit. A deposit recorded before the deposits table existed
+     * has no row to compare with and is accepted as before.
+     */
+    private static void requireSameDeposit(final Connection conn, final String eventId, final long accountId,
+                                           final String asset, final long amount) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(STORED_DEPOSIT_SQL)) {
+            ps.setString(1, eventId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next() && (rs.getLong(1) != accountId || !asset.equals(rs.getString(2))
+                        || rs.getBigDecimal(3).compareTo(BigDecimal.valueOf(amount)) != 0)) {
+                    throw new LedgerEventMismatchException("DEPOSIT EVENT ID REUSED: deposit " + eventId + " was "
+                            + "applied as " + rs.getBigDecimal(3).toPlainString() + " " + rs.getString(2) + " to account "
+                            + rs.getLong(1) + " and is now delivered as " + amount + " " + asset + " to account "
+                            + accountId + ". The first deposit stands; this one is neither recorded nor credited to "
+                            + "the risk store.");
+                }
+            }
+        }
     }
 
     /** Transactions retried after a serialization failure or deadlock, since this repository was created. */

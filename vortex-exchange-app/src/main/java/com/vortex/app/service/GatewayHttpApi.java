@@ -454,6 +454,19 @@ public final class GatewayHttpApi implements AutoCloseable {
                 + ",\"balances\":" + balancesJson(accountId) + "}");
     }
 
+    private static final java.util.regex.Pattern DEPOSIT_EVENT_ID = java.util.regex.Pattern.compile("[A-Za-z0-9._:-]{1,96}");
+
+    /**
+     * An admin deposit's event id: a short, plain token that cannot be mistaken for anything else the stores key
+     * on (ADR 0018, third review M1). Engine events are {@code sym-<symbolId>-...}, the ledger's deposit keys are
+     * {@code deposit:<eventId>}, and demo deposits are {@code demo-<account>-<asset>}: a deposit id that looks like
+     * one of them is refused, so a producer cannot make the ledger skip a real event or a deposit, or the reverse.
+     */
+    static boolean validDepositEventId(final String id) {
+        return id != null && DEPOSIT_EVENT_ID.matcher(id).matches() && !id.startsWith("sym-")
+                && !id.startsWith("deposit:") && !id.startsWith("demo-");
+    }
+
     /** Polls the risk store until the settlement service has credited every demo deposit, or the timeout. */
     private boolean awaitFunding(final long accountId) {
         final long deadline = System.nanoTime() + settings.demoFundingTimeout().toNanos();
@@ -499,10 +512,10 @@ public final class GatewayHttpApi implements AutoCloseable {
         final JsonNode json = OrderHttp.parseObject(OrderHttp.readBody(ex));
         final JsonNode eventIdNode = json.get("eventId");
         final JsonNode assetNode = json.get("asset");
-        if (eventIdNode == null || !eventIdNode.isTextual() || eventIdNode.textValue().isBlank()
-                || eventIdNode.textValue().length() > FundsDepositMessage.MAX_EVENT_ID_LENGTH) {
-            throw OrderHttp.badRequest("eventId must be a string of 1.." + FundsDepositMessage.MAX_EVENT_ID_LENGTH
-                    + " characters");
+        if (eventIdNode == null || !eventIdNode.isTextual() || !validDepositEventId(eventIdNode.textValue())) {
+            throw OrderHttp.badRequest("eventId must be 1..96 characters of A-Z a-z 0-9 . _ : - and must not begin "
+                    + "with \"sym-\", \"deposit:\" or \"demo-\" (those name engine events, ledger keys and demo "
+                    + "deposits)");
         }
         if (assetNode == null || !assetNode.isTextual()) {
             throw OrderHttp.badRequest("asset must be a string");

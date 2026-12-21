@@ -69,8 +69,8 @@ class VortexWireCodecTest {
         assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, "A".repeat(17), 5L, 1L));
         assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("", 1L, "USD", 5L, 1L));
         assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage(null, 1L, "USD", 5L, 1L));
-        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e".repeat(129), 1L, "USD", 5L, 1L));
-        new FundsDepositMessage("e".repeat(128), 1L, "A".repeat(16), 1L, 0L); // the limits themselves are allowed
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e".repeat(121), 1L, "USD", 5L, 1L));
+        new FundsDepositMessage("e".repeat(120), 1L, "A".repeat(16), 1L, 0L); // the limits themselves are allowed
 
         // a frame that is well formed on the wire but carries a non-positive amount must not decode
         final byte[] encoded = VortexWireCodec.encodeFundsDeposit(new FundsDepositMessage("e", 1L, "USD", 5L, 1L));

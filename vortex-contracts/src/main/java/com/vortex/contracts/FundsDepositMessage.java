@@ -16,7 +16,11 @@ public record FundsDepositMessage(
         long amount,
         long timestampNanos
 ) {
-    public static final int MAX_EVENT_ID_LENGTH = 128;
+    /**
+     * 120, not the column's 128: the ledger records a deposit under {@code deposit:<eventId>} so that a deposit id
+     * can never coincide with an engine event id (ADR 0018, third review M1), and that key must still fit.
+     */
+    public static final int MAX_EVENT_ID_LENGTH = 120;
     public static final int MAX_ASSET_LENGTH = 16;
 
     public FundsDepositMessage {

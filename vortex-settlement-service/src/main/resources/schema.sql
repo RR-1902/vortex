@@ -61,3 +61,29 @@ CREATE TABLE IF NOT EXISTS order_holds (
     remaining NUMERIC(20, 0) NOT NULL CHECK (remaining >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- ADR 0018 (third review, H1): the amount an ORDER_HOLD locked, so that a redelivered ORDER_HOLD can be compared
+-- with what was applied the first time. NULL on rows written before the column existed (not compared).
+ALTER TABLE order_holds ADD COLUMN IF NOT EXISTS amount NUMERIC(20, 0);
+
+-- ADR 0018 (third review, M1): what each deposit was. The deposit's processed_events key is "deposit:<eventId>",
+-- so a deposit id can never be mistaken for an engine event id (or the reverse); this row is what a redelivered
+-- deposit is compared with before Redis is credited again.
+CREATE TABLE IF NOT EXISTS deposits (
+    event_id VARCHAR(128) PRIMARY KEY,
+    account_id BIGINT NOT NULL,
+    asset VARCHAR(16) NOT NULL,
+    amount NUMERIC(20, 0) NOT NULL CHECK (amount > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ADR 0018 (third review, M2): the identity of each topic a consumer group of the ledger reads. Kafka deletes a
+-- group's committed offsets together with a deleted topic, so a recreated topic is otherwise indistinguishable
+-- from a first start; the settlement service refuses to start when the topic id differs from the one recorded.
+CREATE TABLE IF NOT EXISTS consumer_topics (
+    group_id VARCHAR(255) NOT NULL,
+    topic VARCHAR(255) NOT NULL,
+    topic_id VARCHAR(64) NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (group_id, topic)
+);

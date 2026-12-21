@@ -69,6 +69,8 @@ public final class DoubleEntryLedgerService {
     private final List<LedgerEntry> ledgerEntries = new ArrayList<>();
     private final Set<String> processedEvents = new HashSet<>();
     private final Set<Long> settledTradeIds = new HashSet<>();
+    /** What each applied event was, so a redelivery can be compared with it (ADR 0018, third review H1, M1). */
+    private final Map<String, String> appliedContent = new HashMap<>();
     private final AtomicLong entrySeq = new AtomicLong(1);
 
     public DoubleEntryLedgerService(final List<SymbolConfig> symbolConfigs) {
@@ -82,16 +84,22 @@ public final class DoubleEntryLedgerService {
         if (amount <= 0L) {
             throw new IllegalArgumentException("Deposit amount must be positive: " + amount);
         }
+        // The same namespace as the PostgreSQL ledger: a deposit id can never be an engine event id.
+        final String key0 = "deposit:" + eventId;
+        final String content = accountId + "|" + asset + "|" + amount;
         synchronized (txLock) {
-            if (!processedEvents.add(eventId)) {
+            if (!processedEvents.add(key0)) {
+                requireSame(key0, content);
                 return;
             }
+            appliedContent.put(key0, content);
             final AccountKey key = new AccountKey(accountId, asset);
             final AccountBalance cur = accounts.getOrDefault(key, new AccountBalance(0L, 0L, 0L));
             if (java.math.BigInteger.valueOf(cur.available()).add(java.math.BigInteger.valueOf(cur.locked()))
                     .add(java.math.BigInteger.valueOf(amount))
                     .compareTo(java.math.BigInteger.valueOf(com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE)) > 0) {
-                processedEvents.remove(eventId); // refused, not applied: the event stays deliverable
+                processedEvents.remove(key0); // refused, not applied: the event stays deliverable
+                appliedContent.remove(key0);
                 throw new AccountLimitExceededException("deposit " + eventId + " of " + amount + " " + asset
                         + " to account " + accountId + " would exceed the account limit "
                         + com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE + ". Nothing was written.");
@@ -106,10 +114,13 @@ public final class DoubleEntryLedgerService {
         if (amount <= 0L) {
             throw new IllegalArgumentException("Lock amount must be positive: " + amount);
         }
+        final String content = accountId + "|" + asset + "|" + amount;
         synchronized (txLock) {
             if (!processedEvents.add(eventId)) {
+                requireSame(eventId, content);
                 return;
             }
+            appliedContent.put(eventId, content);
             final AccountKey key = new AccountKey(accountId, asset);
             final AccountBalance cur = accounts.getOrDefault(key, new AccountBalance(0L, 0L, 0L));
             if (cur.available() < amount) {
@@ -161,8 +172,16 @@ public final class DoubleEntryLedgerService {
         final long qty = trade.quantity();
 
         synchronized (txLock) {
-            if (processedEvents.contains(trade.eventId()) || settledTradeIds.contains(trade.tradeId())) {
+            final String content = trade.tradeId() + "|" + trade.symbolId() + "|" + trade.buyOrderId() + "|"
+                    + trade.sellOrderId() + "|" + trade.buyerAccountId() + "|" + trade.sellerAccountId() + "|"
+                    + trade.price() + "|" + trade.quantity();
+            if (processedEvents.contains(trade.eventId())) {
+                requireSame(trade.eventId(), content);
                 return SettlementResult.DUPLICATE_IGNORED;
+            }
+            if (settledTradeIds.contains(trade.tradeId())) {
+                throw new LedgerEventMismatchException("trade id " + trade.tradeId() + " was settled before under "
+                        + "another event id; " + trade.eventId() + " is refused");
             }
 
             final AccountKey buyerQuoteKey = new AccountKey(trade.buyerAccountId(), sym.quoteAsset());
@@ -207,6 +226,7 @@ public final class DoubleEntryLedgerService {
                     trade.buyerAccountId(), sym.baseAsset(), Bucket.AVAILABLE, qty, "TRADE_SETTLE", now));
 
             processedEvents.add(trade.eventId());
+            appliedContent.put(trade.eventId(), content);
             settledTradeIds.add(trade.tradeId());
             return SettlementResult.SETTLED;
         }
@@ -244,6 +264,15 @@ public final class DoubleEntryLedgerService {
             final AccountKey key = new AccountKey(accountId, asset);
             final AccountBalance cur = getOrZero(key);
             accounts.put(key, new AccountBalance(newAvailable, cur.locked(), cur.version() + 1L));
+        }
+    }
+
+    /** A redelivered event must be the event that was applied; anything else stops (see the PostgreSQL ledger). */
+    private void requireSame(final String eventId, final String content) {
+        final String applied = appliedContent.get(eventId);
+        if (applied != null && !applied.equals(content)) {
+            throw new LedgerEventMismatchException("event " + eventId + " was applied before as [" + applied
+                    + "] and is now delivered as [" + content + "]. Nothing was written.");
         }
     }
 

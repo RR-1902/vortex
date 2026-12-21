@@ -249,6 +249,104 @@ class PostgresSettlementLiveTest {
         assertThrows(OrderHoldException.class, () -> repo.settleTrade(sameOrderTwice, BTC_USD));
     }
 
+    /**
+     * H1 (third review): an engine that numbers a symbol's trades from 1 again produces event ids the ledger has
+     * already applied, for different trades. Skipping them as duplicates marked orders filled while no money
+     * moved. A redelivery of the same trade is still a no-op; a different trade under the same event id stops.
+     */
+    @Test
+    void aTradeEventIdAppliedBeforeForADifferentTradeStopsInsteadOfBeingSkipped() throws SQLException {
+        final long buyer = RUN + 101, seller = RUN + 102, other = RUN + 103;
+        final TradeExecutedMessage trade = trade(RUN + 101, buyer, seller, 100L, 2L);
+        repo.deposit("reg-dep-u-" + buyer, buyer, "USD", 1_000L);
+        repo.deposit("reg-dep-b-" + seller, seller, "BTC", 5L);
+        repo.placeHold("reg-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 200L);
+        repo.placeHold("reg-hold-b-" + seller, trade.sellOrderId(), seller, "BTC", 2L);
+        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
+        assertEquals(SettlementResult.DUPLICATE_IGNORED, repo.settleTrade(trade, BTC_USD), "the same trade again");
+
+        for (final TradeExecutedMessage reused : List.of(
+                new TradeExecutedMessage(trade.eventId(), trade.tradeId(), trade.symbolId(), trade.buyOrderId() + 7,
+                        trade.sellOrderId() + 7, other, seller, 0L, 0L, 100L, 2L, "BUY", System.nanoTime(), 1L),
+                new TradeExecutedMessage(trade.eventId(), trade.tradeId(), trade.symbolId(), trade.buyOrderId(),
+                        trade.sellOrderId(), buyer, seller, 0L, 0L, 101L, 2L, "BUY", System.nanoTime(), 1L),
+                new TradeExecutedMessage(trade.eventId(), trade.tradeId(), trade.symbolId(), trade.buyOrderId(),
+                        trade.sellOrderId(), buyer, seller, 0L, 0L, 100L, 1L, "BUY", System.nanoTime(), 1L))) {
+            final LedgerEventMismatchException e = assertThrows(LedgerEventMismatchException.class,
+                    () -> repo.settleTrade(reused, BTC_USD));
+            assertTrue(e.getMessage().contains("TRADE ID REUSED"), e.getMessage());
+        }
+        assertBalance(buyer, "USD", 800, 0);
+        assertBalance(seller, "BTC", 3, 0);
+        assertEquals(4L, tradeLedgerRows(trade.tradeId()), "nothing was written by the refused deliveries");
+    }
+
+    /** The same for an ORDER_HOLD: a redelivery is a no-op, another hold under the same event id stops. */
+    @Test
+    void aHoldEventAppliedBeforeForADifferentHoldStops() throws SQLException {
+        final long acct = RUN + 104, order = (RUN + 104) * 2;
+        repo.deposit("regh-dep-" + acct, acct, "USD", 1_000L);
+        assertTrue(repo.placeHold("regh-" + acct, order, acct, "USD", 300L));
+        assertFalse(repo.placeHold("regh-" + acct, order, acct, "USD", 300L));
+        assertThrows(LedgerEventMismatchException.class, () -> repo.placeHold("regh-" + acct, order, acct, "USD", 301L));
+        assertThrows(LedgerEventMismatchException.class, () -> repo.placeHold("regh-" + acct, order, acct, "BTC", 300L));
+        assertThrows(LedgerEventMismatchException.class,
+                () -> repo.placeHold("regh-" + acct, order, acct + 1, "USD", 300L));
+        assertBalance(acct, "USD", 700, 300);
+    }
+
+    /**
+     * M1 (third review): a deposit's ledger key is {@code deposit:<eventId>}, so a deposit cannot share a key with
+     * an engine event; and a redelivered deposit id with different content stops instead of being credited.
+     */
+    @Test
+    void depositIdsAreNamespacedAndARedeliveryIsComparedWithTheFirst() throws SQLException {
+        final long buyer = RUN + 105, seller = RUN + 106;
+        final TradeExecutedMessage trade = trade(RUN + 105, buyer, seller, 100L, 1L);
+        repo.deposit("ns-dep-u-" + buyer, buyer, "USD", 100L);
+        repo.deposit("ns-dep-b-" + seller, seller, "BTC", 1L);
+        repo.placeHold("ns-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 100L);
+        repo.placeHold("ns-hold-b-" + seller, trade.sellOrderId(), seller, "BTC", 1L);
+        // A deposit whose id is an engine event id: before, the ledger skipped it as already processed (or, sent
+        // first, made the ledger skip the real trade later). Now both apply.
+        assertTrue(repo.deposit(trade.eventId(), buyer, "USD", 50L));
+        assertEquals(SettlementResult.SETTLED, repo.settleTrade(trade, BTC_USD));
+        assertBalance(buyer, "USD", 50, 0);
+        assertEquals(1L, queryLong("SELECT COUNT(*) FROM processed_events WHERE event_id = 'deposit:"
+                + trade.eventId() + "'"));
+
+        assertFalse(repo.deposit(trade.eventId(), buyer, "USD", 50L), "the same deposit again is a no-op");
+        final LedgerEventMismatchException e = assertThrows(LedgerEventMismatchException.class,
+                () -> repo.deposit(trade.eventId(), buyer, "USD", 51L));
+        assertTrue(e.getMessage().contains("DEPOSIT EVENT ID REUSED"), e.getMessage());
+        assertThrows(LedgerEventMismatchException.class, () -> repo.deposit(trade.eventId(), seller, "USD", 50L));
+        assertBalance(buyer, "USD", 50, 0);
+
+        // A deposit applied before the namespace existed (bare key) is still recognised as applied.
+        final long legacy = RUN + 107;
+        execute("INSERT INTO processed_events (event_id, event_type) VALUES ('legacy-dep-" + legacy + "', 'DEPOSIT')");
+        assertFalse(repo.deposit("legacy-dep-" + legacy, legacy, "USD", 10L), "applied before, under the bare key");
+    }
+
+    /** L4 (third review): the ledger refuses a trade credit beyond the account limit, as the risk store does. */
+    @Test
+    void aTradeThatWouldTakeAnAccountAboveTheLimitIsRefusedAndWritesNothing() throws SQLException {
+        final long max = com.vortex.contracts.AmountLimits.MAX_ACCOUNT_BALANCE;
+        final long buyer = RUN + 108, seller = RUN + 109;
+        final TradeExecutedMessage trade = trade(RUN + 108, buyer, seller, 100L, 1L);
+        repo.deposit("cap-dep-u-" + buyer, buyer, "USD", 100L);
+        repo.deposit("cap-dep-b-" + seller, seller, "BTC", 1L);
+        repo.deposit("cap-dep-s-" + seller, seller, "USD", max - 50L); // the seller's USD cannot take 100 more
+        repo.placeHold("cap-hold-u-" + buyer, trade.buyOrderId(), buyer, "USD", 100L);
+        repo.placeHold("cap-hold-b-" + seller, trade.sellOrderId(), seller, "BTC", 1L);
+        final AccountLimitExceededException e = assertThrows(AccountLimitExceededException.class,
+                () -> repo.settleTrade(trade, BTC_USD));
+        assertTrue(e.getMessage().contains("above the account limit"), e.getMessage());
+        assertBalance(buyer, "USD", 0, 100);
+        assertBalance(seller, "USD", max - 50L, 0);
+        assertEquals(0L, tradeLedgerRows(trade.tradeId()));
+    }
+
     /** A second ORDER_HOLD for an order that has one would lock funds no hold row accounts for. */
     @Test
     void aSecondHoldEventForTheSameOrderIsRefusedAndLocksNothing() throws SQLException {
@@ -432,7 +530,7 @@ class PostgresSettlementLiveTest {
         assertTrue(e.getMessage().contains(String.valueOf(acct)) && e.getMessage().contains("limit-dep-2-"),
                 e.getMessage());
         assertBalance(acct, "USD", 10, max - 20L);
-        assertEquals("0", queryString("SELECT COUNT(*)::text FROM processed_events WHERE event_id = 'limit-dep-2-"
+        assertEquals("0", queryString("SELECT COUNT(*)::text FROM processed_events WHERE event_id = 'deposit:limit-dep-2-"
                 + acct + "'"), "a refused deposit must not be marked as processed");
 
         // Exactly up to the limit is accepted, and the refused event id is still usable.
