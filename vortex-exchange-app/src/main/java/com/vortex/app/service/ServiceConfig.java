@@ -193,7 +193,9 @@ public final class ServiceConfig {
         if (!url.startsWith("jdbc:postgresql://")) {
             throw new IllegalStateException(DB_URL + " must start with jdbc:postgresql://");
         }
-        return new Db(url, env.get(DB_USER, "vortex"), env.require(DB_PASSWORD));
+        final String password = env.require(DB_PASSWORD);
+        requireNotAPlaceholder(DB_PASSWORD, password);
+        return new Db(url, env.get(DB_USER, "vortex"), password);
     }
 
     /** A TCP port. {@code 0} is accepted only when {@code zeroAllowed} (it then means "off" or "any free port"). */
