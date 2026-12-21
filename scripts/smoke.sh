@@ -252,13 +252,13 @@ for who in "$A $TA" "$B $TB"; do
   acct="${who%% *}"; tok="${who#* }"
   agree() {
     REDIS_VIEW="$(for asset in $BASE $QUOTE; do printf '%s %s\n' "$asset" "$(balance "$(balances_of "$tok")" "$asset")"; done | sort)"
-    LEDGER_VIEW="$(MSYS_NO_PATHCONV=1 docker exec "$PG" psql -U "$DB_USER" -d vortex -At -F ' ' \
+    LEDGER_VIEW="$(MSYS_NO_PATHCONV=1 docker exec "$PG" psql -U "$DB_USER" -d "${VORTEX_DB_NAME:-vortex}" -At -F ' ' \
       -c "SELECT asset, available, locked FROM accounts WHERE account_id = $acct AND asset IN ('$BASE','$QUOTE') ORDER BY asset" 2>/dev/null | tr -d '\r' | sort)"
     [ -n "$LEDGER_VIEW" ] && [ "$REDIS_VIEW" = "$LEDGER_VIEW" ]
   }
   if wait_for 30 agree; then pass "account $acct: ledger = risk store ($(printf '%s' "$LEDGER_VIEW" | tr '\n' ';'))"; else agree; fail "account $acct: ledger = risk store" "ledger: $(printf '%s' "$LEDGER_VIEW" | tr '\n' ';') | redis: $(printf '%s' "$REDIS_VIEW" | tr '\n' ';')"; fi
 done
-TRADES="$(MSYS_NO_PATHCONV=1 docker exec "$PG" psql -U "$DB_USER" -d vortex -At -c "SELECT count(*) FROM trades WHERE buy_order_id = $BUY_ID AND sell_order_id = $SELL_ID AND quantity = 3 AND price = $PRICE" 2>/dev/null | tr -d '\r')"
+TRADES="$(MSYS_NO_PATHCONV=1 docker exec "$PG" psql -U "$DB_USER" -d "${VORTEX_DB_NAME:-vortex}" -At -c "SELECT count(*) FROM trades WHERE buy_order_id = $BUY_ID AND sell_order_id = $SELL_ID AND quantity = 3 AND price = $PRICE" 2>/dev/null | tr -d '\r')"
 check "the ledger holds exactly one trade for the two orders" "$TRADES" 1
 REC="$(http GET "$SETTLEMENT_OPS/reconciliation")"
 if printf '%s' "$REC" | grep -q -e "\"accountId\":$A," -e "\"accountId\":$B," -e "Account $A " -e "Account $B "; then fail "reconciliation lists neither test account" "$REC"; else pass "reconciliation lists neither test account (passes so far: $(num "$REC" passes))"; fi
