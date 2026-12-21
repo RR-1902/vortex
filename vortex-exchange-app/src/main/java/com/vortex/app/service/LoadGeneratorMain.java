@@ -8,6 +8,7 @@ import com.vortex.contracts.config.Env;
 import com.vortex.gateway.JwtVerifier;
 import org.HdrHistogram.Histogram;
 
+import java.io.PrintStream;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.net.URI;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -55,7 +57,18 @@ import java.util.concurrent.atomic.LongAdder;
  *       are set); no account is listed by the settlement service's reconciliation; and the accounts together
  *       hold exactly what was deposited.</li>
  * </ol>
- * Prints one JSON object on stdout (logs go to stderr) and exits 0 only if every invariant held.
+ * Prints one JSON object on stdout (logs go to stderr) and exits 0 only if every invariant held. The JSON is
+ * printed however the run ends, with the ids of every account it created ({@code accountIds}), so an outside
+ * check can always find them; a run that could not finish says where it stopped ({@code aborted}) and exits 1
+ * (2 if it never got as far as creating an account).
+ *
+ * <p><b>No order is forgotten when the gateway fails</b> (chaos finding F1). A request whose outcome is unknown
+ * (no answer, or a 5xx) may still have been executed, so it is never treated as "not placed": the order is sent
+ * again with the <em>same</em> Idempotency-Key and the same body, by the next free worker and once more before
+ * the final cancels, until the answer is 202 (its order id is then tracked like any other) or a definite
+ * refusal. A cancel whose call fails keeps its order on the open list. The final retries, the final cancels and
+ * the balance reads retry transient failures until {@code VORTEX_LOAD_DRAIN_TIMEOUT_SECONDS} (each), and what is
+ * still unknown or uncancelled then is reported as a violation, not as a crash.
  *
  * <p>Latency is reported twice: {@code latencyMs} from the moment a request was sent, and, at a fixed rate,
  * {@code latencyFromScheduleMs} from the moment it was <em>due</em>, which includes time spent queued behind a
@@ -78,6 +91,8 @@ public final class LoadGeneratorMain {
     private final LongAdder cancelsAccepted = new LongAdder();
     private final LongAdder requests = new LongAdder();
     private final AtomicLong keySequence = new AtomicLong();
+    /** Orders whose outcome is not known yet (no answer, or 5xx): retried with their own key and body. */
+    private final ConcurrentLinkedQueue<PendingOrder> unresolved = new ConcurrentLinkedQueue<>();
     private final String runId = Long.toString(System.currentTimeMillis(), 36);
     private volatile boolean measuring;
     private String symbol;
@@ -162,7 +177,7 @@ public final class LoadGeneratorMain {
     }
 
     /** One funded account and the orders it still has open (oldest first). */
-    private static final class Account {
+    static final class Account {
         final long id;
         final String bearer;
         final Map<String, Long> deposited;
@@ -182,22 +197,87 @@ public final class LoadGeneratorMain {
         }
     }
 
-    private LoadGeneratorMain(final Config cfg) {
+    /** A new order exactly as it was first sent: retrying it means sending these again, byte for byte. */
+    record PendingOrder(Account account, String key, String body) {
+    }
+
+    /**
+     * What one request achieved. {@code status} is the HTTP status, or 0 when no answer arrived. An outcome is
+     * <em>unknown</em> when the request may or may not have been executed: no answer, a 5xx (the gateway's 503s
+     * all say "retry with the same key"), or a 429 for a retry (the rate limiter refuses before it looks at the
+     * key, so it says nothing about what the key already holds).
+     */
+    record Outcome(int status, String code) {
+        static final Outcome ACCEPTED = new Outcome(202, "");
+
+        static Outcome network(final Exception e) {
+            return new Outcome(0, "NETWORK");
+        }
+
+        boolean accepted() {
+            return status == 202;
+        }
+
+        boolean unknown(final boolean retry) {
+            return status == 0 || status >= 500 || (retry && status == 429);
+        }
+    }
+
+    LoadGeneratorMain(final Config cfg) {
         this.cfg = cfg;
     }
 
     public static void main(final String[] args) {
         int status;
         try {
-            status = new LoadGeneratorMain(Config.from(Env.system())).run();
+            status = new LoadGeneratorMain(Config.from(Env.system())).run(System.out);
         } catch (final Throwable t) {
+            // Only a configuration error gets here: run() itself always prints its JSON.
             LOG.log(Level.ERROR, "load generator failed", t);
+            final ObjectNode out = JSON.createObjectNode();
+            out.putArray("accountIds");
+            out.put("aborted", "configuration: " + t.getMessage());
+            out.put("result", "FAIL");
+            System.out.println(out);
             status = 2;
         }
+        System.out.flush();
         System.exit(status);
     }
 
-    private int run() throws Exception {
+    /**
+     * The whole run. Prints exactly one JSON object on {@code stdout} however it ends: 0 if every invariant held,
+     * 1 if one did not or the run could not finish, 2 if it could not even create its accounts.
+     */
+    int run(final PrintStream stdout) {
+        final ObjectNode out = JSON.createObjectNode();
+        int status;
+        try {
+            status = runPhases(out);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            out.put("aborted", "interrupted");
+            out.put("result", "FAIL");
+            status = 1;
+        } catch (final Exception e) {
+            LOG.log(Level.ERROR, "load generator stopped before it finished", e);
+            out.put("aborted", e.toString());
+            out.put("result", "FAIL");
+            status = accounts.isEmpty() ? 2 : 1;
+        }
+        final ArrayNode ids = out.putArray("accountIds");
+        accounts.forEach(a -> ids.add(a.id));
+        try {
+            stdout.println(JSON.writeValueAsString(out));
+        } catch (final Exception e) {
+            stdout.println("{\"result\":\"FAIL\",\"aborted\":\"could not write the result\"}");
+            status = Math.max(status, 1);
+        }
+        stdout.flush();
+        return status;
+    }
+
+    private int runPhases(final ObjectNode out) throws Exception {
         resolveSymbol();
         createAccounts();
         LOG.log(Level.INFO, "{0} accounts ready on {1}; {2} connections, target rate {3}/s, warm-up {4} s, "
@@ -239,12 +319,14 @@ public final class LoadGeneratorMain {
 
         // How far behind is everything at the moment the load stops?
         final ObjectNode lagAtEnd = lags();
-        cancelEverythingOpen();
+        final long finalTimeout = TimeUnit.SECONDS.toNanos(cfg.drainTimeoutSeconds());
+        // First learn the outcome of every order whose answer never came: each may be open.
+        final int stillUnknown = resolveUnresolved(System.nanoTime() + finalTimeout);
+        final List<String> notCancelled = cancelEverythingOpen(System.nanoTime() + finalTimeout);
         final long cancelsDone = System.nanoTime();
         final ObjectNode drain = drain(loadEnd);
         drain.put("finalCancelsMillis", (cancelsDone - loadEnd) / 1_000_000L);
 
-        final ObjectNode out = JSON.createObjectNode();
         out.put("symbol", symbol);
         out.put("accounts", accounts.size());
         out.put("accountMode", cfg.adminMode() ? "admin deposits" : "demo sessions");
@@ -265,16 +347,28 @@ public final class LoadGeneratorMain {
         errorCounts.forEach(errs::put);
         out.set("lagAtLoadEnd", lagAtEnd);
         out.set("drain", drain);
-        final ObjectNode invariants = invariants(drain.path("drained").asBoolean(false));
+        final ObjectNode invariants = invariants(drain.path("drained").asBoolean(false), stillUnknown, notCancelled);
         out.set("invariants", invariants);
         final boolean ok = invariants.path("allHeld").asBoolean(false);
         out.put("result", ok ? "PASS" : "FAIL");
-        System.out.println(JSON.writeValueAsString(out));
-        System.out.flush();
         return ok ? 0 : 1;
     }
 
     // ---- setup -------------------------------------------------------------------------------------------
+
+    /** Symbol and accounts: everything before the load starts. */
+    void setUp() throws Exception {
+        resolveSymbol();
+        createAccounts();
+    }
+
+    List<Account> accounts() {
+        return accounts;
+    }
+
+    int unresolvedCount() {
+        return unresolved.size();
+    }
 
     private void resolveSymbol() throws Exception {
         final Response r = awaitGateway();
@@ -317,8 +411,21 @@ public final class LoadGeneratorMain {
             createAccountsThroughAdminDeposits();
             return;
         }
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (accounts.size() < cfg.accounts()) {
-            final Response r = call("POST", "/v1/demo/session", "");
+            final Response r;
+            try {
+                r = call("POST", "/v1/demo/session", "");
+            } catch (final InterruptedException e) {
+                throw e;
+            } catch (final Exception e) {
+                // A session whose answer was lost is an account this run never uses: harmless, and not counted.
+                if (System.nanoTime() > deadline) {
+                    throw new IllegalStateException("POST /v1/demo/session kept failing: " + e, e);
+                }
+                Thread.sleep(1_000L);
+                continue;
+            }
             if (r.status() == 429) {
                 LOG.log(Level.INFO, "demo session rate limit reached after {0} accounts; waiting", accounts.size());
                 Thread.sleep(5_000L);
@@ -363,7 +470,7 @@ public final class LoadGeneratorMain {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         for (final Account a : accounts) {
             while (true) {
-                final Map<String, long[]> b = balances(a);
+                final Map<String, long[]> b = balances(a, deadline);
                 if (a.deposited.entrySet().stream().allMatch(e -> b.containsKey(e.getKey())
                         && b.get(e.getKey())[0] >= e.getValue())) {
                     break;
@@ -397,36 +504,50 @@ public final class LoadGeneratorMain {
             } else {
                 due = System.nanoTime();
             }
-            final Account account = accounts.get(rnd.nextInt(accounts.size()));
-            final int kind = rnd.nextInt(100);
-            final boolean cancel = account.openCount.get() >= cfg.maxOpenOrders()
-                    || (kind < cfg.cancelPercent() && !account.open.isEmpty());
             final long sentAt = System.nanoTime();
             final boolean record = measuring;
-            String outcome;
+            Outcome outcome;
             try {
-                outcome = cancel ? cancelOldest(account) : placeOrder(account, rnd, kind);
+                // An order whose answer never came goes first: it may be open, and only its own key can tell.
+                final PendingOrder retry = unresolved.poll();
+                if (retry != null) {
+                    outcome = attempt(retry, true);
+                } else {
+                    final Account account = accounts.get(rnd.nextInt(accounts.size()));
+                    final int kind = rnd.nextInt(100);
+                    final boolean cancel = account.openCount.get() >= cfg.maxOpenOrders()
+                            || (kind < cfg.cancelPercent() && !account.open.isEmpty());
+                    outcome = cancel ? cancelOldest(account) : placeOrder(account, rnd, kind);
+                }
             } catch (final InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
-            } catch (final Exception e) {
-                outcome = "NETWORK";
             }
             final long done = System.nanoTime();
             if (record && outcome != null) {
                 requests.increment();
                 fromSend.recordValue(Math.min(fromSend.getHighestTrackableValue(), done - sentAt));
                 fromSchedule.recordValue(Math.min(fromSchedule.getHighestTrackableValue(), Math.max(0L, done - due)));
-                if (!outcome.isEmpty()) {
-                    errors.computeIfAbsent(outcome, k -> new LongAdder()).increment();
+                if (!outcome.accepted()) {
+                    errors.computeIfAbsent(outcome.code(), k -> new LongAdder()).increment();
+                }
+            }
+            if (outcome != null && outcome.unknown(true) && intervalNanos == 0L) {
+                // closed loop against a failing gateway: do not spin
+                try {
+                    Thread.sleep(50L);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
                 }
             }
             due += intervalNanos;
         }
     }
 
-    /** Returns "" when accepted, otherwise the error code. */
-    private String placeOrder(final Account account, final ThreadLocalRandom rnd, final int kind) throws Exception {
+    /** Places a new order (a fresh key); an unknown outcome is kept for {@link #attempt} to retry. */
+    Outcome placeOrder(final Account account, final ThreadLocalRandom rnd, final int kind)
+            throws InterruptedException {
         final boolean buy = rnd.nextBoolean();
         final boolean crossing = kind >= cfg.cancelPercent() && kind < cfg.cancelPercent() + cfg.crossPercent();
         final long offset = rnd.nextInt(cfg.spreadTicks()) + 1L;
@@ -435,49 +556,138 @@ public final class LoadGeneratorMain {
         final String body = "{\"symbol\":\"" + symbol + "\",\"side\":\"" + (buy ? "BUY" : "SELL")
                 + "\",\"orderType\":\"LIMIT\",\"timeInForce\":\"GTC\",\"stpMode\":\"CANCEL_RESTING\",\"price\":" + price
                 + ",\"quantity\":" + (rnd.nextInt(cfg.maxQty()) + 1) + "}";
-        final Response r = call("POST", "/v1/orders", body, "Authorization", account.bearer,
-                "Idempotency-Key", nextKey());
-        if (r.status() == 202) {
-            accepted.increment();
-            account.open.addLast(r.body().path("orderId").asLong());
-            account.openCount.incrementAndGet();
-            return "";
-        }
-        return r.errorCode();
+        return attempt(new PendingOrder(account, nextKey(), body), false);
     }
 
-    /** Cancels the account's oldest open order; {@code null} if another worker took it first. */
-    private String cancelOldest(final Account account) throws Exception {
+    /**
+     * Sends {@code order} (again, if {@code retry}) with its own key and body. 202: its order id joins the open
+     * list. Unknown outcome: back on the queue of unresolved orders. Anything else is a definite refusal: no
+     * order exists for that key.
+     */
+    Outcome attempt(final PendingOrder order, final boolean retry) throws InterruptedException {
+        final Response r;
+        try {
+            r = call("POST", "/v1/orders", order.body(), "Authorization", order.account().bearer,
+                    "Idempotency-Key", order.key());
+        } catch (final InterruptedException e) {
+            unresolved.add(order);
+            throw e;
+        } catch (final Exception e) {
+            unresolved.add(order);
+            return Outcome.network(e);
+        }
+        final long orderId = r.status() == 202 && r.body() != null ? r.body().path("orderId").asLong() : 0L;
+        if (r.status() == 202 && orderId > 0L) {
+            accepted.increment();
+            order.account().open.addLast(orderId);
+            order.account().openCount.incrementAndGet();
+            return Outcome.ACCEPTED;
+        }
+        final Outcome outcome = new Outcome(r.status() == 202 ? 0 : r.status(), r.status() == 202
+                ? "ACCEPTED_WITHOUT_ORDER_ID" : r.errorCode());
+        if (outcome.unknown(retry)) {
+            unresolved.add(order);
+        }
+        return outcome;
+    }
+
+    /**
+     * Cancels the account's oldest open order; {@code null} if another worker took it first. The id leaves the
+     * open list only when the cancel is answered 202: after a failed call or any other answer it is put back at
+     * the front (a cancel of an order that has meanwhile finished is harmless, so sending one again is safe).
+     */
+    Outcome cancelOldest(final Account account) throws InterruptedException {
         final Long orderId = account.open.pollFirst();
         if (orderId == null) {
             return null;
         }
         account.openCount.decrementAndGet();
-        final Response r = call("DELETE", "/v1/orders/" + orderId + "?symbol=" + symbol, null,
-                "Authorization", account.bearer, "Idempotency-Key", nextKey());
+        final Response r;
+        try {
+            r = call("DELETE", "/v1/orders/" + orderId + "?symbol=" + symbol, null,
+                    "Authorization", account.bearer, "Idempotency-Key", nextKey());
+        } catch (final InterruptedException e) {
+            keepOpen(account, orderId);
+            throw e;
+        } catch (final Exception e) {
+            keepOpen(account, orderId);
+            return Outcome.network(e);
+        }
         if (r.status() == 202) {
             cancelsAccepted.increment();
-            return "";
+            return Outcome.ACCEPTED;
         }
-        account.open.addFirst(orderId); // not cancelled: keep it for the final sweep
-        account.openCount.incrementAndGet();
-        return r.errorCode();
+        keepOpen(account, orderId); // not cancelled: keep it for the final sweep
+        return new Outcome(r.status(), r.errorCode());
     }
 
-    private void cancelEverythingOpen() throws Exception {
-        for (final Account account : accounts) {
-            int failures = 0;
-            while (!account.open.isEmpty()) {
-                final String outcome = cancelOldest(account);
-                if (outcome != null && !outcome.isEmpty()) {
-                    if (++failures > 50) {
-                        throw new IllegalStateException("could not cancel the open orders of account " + account.id
-                                + ": " + outcome);
-                    }
-                    Thread.sleep("RATE_LIMIT_EXCEEDED".equals(outcome) ? 250L : 50L);
+    private static void keepOpen(final Account account, final long orderId) {
+        account.open.addFirst(orderId);
+        account.openCount.incrementAndGet();
+    }
+
+    /**
+     * Retries every order whose outcome is unknown until each is accepted or definitely refused, or the deadline
+     * passes. Returns how many are still unknown.
+     */
+    int resolveUnresolved(final long deadlineNanos) throws InterruptedException {
+        long pause = 50L;
+        while (!unresolved.isEmpty() && System.nanoTime() < deadlineNanos) {
+            final int round = unresolved.size();
+            boolean progress = false;
+            for (int i = 0; i < round; i++) {
+                final PendingOrder order = unresolved.poll();
+                if (order == null) {
+                    break;
                 }
+                progress |= !attempt(order, true).unknown(true);
+            }
+            if (!progress && !unresolved.isEmpty()) {
+                Thread.sleep(pause);
+                pause = Math.min(1_000L, pause * 2L);
+            } else {
+                pause = 50L;
             }
         }
+        if (!unresolved.isEmpty()) {
+            LOG.log(Level.WARNING, "{0} orders still have an unknown outcome at the deadline", unresolved.size());
+        }
+        return unresolved.size();
+    }
+
+    /**
+     * Cancels every order still on an open list. A cancel that fails on the network, with a 5xx or with 429 is
+     * tried again (with a growing pause) until the deadline; a cancel refused with any other status takes the
+     * order off the list and is reported. Returns one line per order that is not known to be cancelled.
+     */
+    List<String> cancelEverythingOpen(final long deadlineNanos) throws InterruptedException {
+        final List<String> problems = new ArrayList<>();
+        for (final Account account : accounts) {
+            long pause = 50L;
+            while (!account.open.isEmpty() && System.nanoTime() < deadlineNanos) {
+                final Long next = account.open.peekFirst();
+                final Outcome outcome = cancelOldest(account);
+                if (outcome == null || outcome.accepted()) {
+                    pause = 50L;
+                    continue;
+                }
+                if (outcome.unknown(true)) {
+                    Thread.sleep(pause);
+                    pause = Math.min(1_000L, pause * 2L);
+                    continue;
+                }
+                // A definite refusal: retrying the same cancel would get the same answer.
+                if (next != null && account.open.remove(next)) {
+                    account.openCount.decrementAndGet();
+                }
+                problems.add("order " + next + " of account " + account.id + ": cancel refused " + outcome.status()
+                        + " " + outcome.code());
+            }
+            for (final Long left : account.open) {
+                problems.add("order " + left + " of account " + account.id + ": not cancelled before the deadline");
+            }
+        }
+        return problems;
     }
 
     private String nextKey() {
@@ -529,26 +739,44 @@ public final class LoadGeneratorMain {
         return n;
     }
 
-    private ObjectNode invariants(final boolean drained) throws Exception {
+    private ObjectNode invariants(final boolean drained, final int stillUnknown, final List<String> notCancelled)
+            throws InterruptedException {
         final ObjectNode n = JSON.createObjectNode();
         final ArrayNode violations = JSON.createArrayNode();
         if (!drained) {
             violations.add("the services did not drain to zero lag within " + cfg.drainTimeoutSeconds() + " s");
         }
+        n.put("ordersWithUnknownOutcome", stillUnknown);
+        if (stillUnknown > 0) {
+            violations.add(stillUnknown + " orders still had an unknown outcome after retrying them with their "
+                    + "Idempotency-Key until the deadline; any of them may be open");
+        }
+        n.put("ordersNotCancelled", notCancelled.size());
+        notCancelled.stream().limit(20).forEach(violations::add);
 
         // The last events may still be between "offset committed" and "visible": give the stores a moment.
         List<String> balanceProblems = List.of();
         final Map<String, Long> totals = new TreeMap<>();
+        boolean balancesRead = true;
         for (int attempt = 0; attempt < 40; attempt++) {
-            balanceProblems = balanceProblems(totals);
+            try {
+                balanceProblems = balanceProblems(totals);
+            } catch (final InterruptedException e) {
+                throw e;
+            } catch (final Exception e) {
+                balancesRead = false;
+                violations.add("could not read the balances: " + e.getMessage());
+                break;
+            }
             if (balanceProblems.isEmpty()) {
                 break;
             }
             Thread.sleep(500L);
         }
         balanceProblems.stream().limit(20).forEach(violations::add);
+        n.put("balancesRead", balancesRead);
         n.put("accountsChecked", accounts.size());
-        n.put("nothingLeftLocked", balanceProblems.stream().noneMatch(p -> p.contains("locked")));
+        n.put("nothingLeftLocked", balancesRead && balanceProblems.stream().noneMatch(p -> p.contains("locked")));
         if (cfg.ledgerCheck()) {
             n.put("riskStoreEqualsLedger", balanceProblems.stream().noneMatch(p -> p.contains("ledger")));
         } else {
@@ -557,7 +785,7 @@ public final class LoadGeneratorMain {
 
         final Map<String, Long> deposited = new TreeMap<>();
         accounts.forEach(a -> a.deposited.forEach((asset, amount) -> deposited.merge(asset, amount, Long::sum)));
-        final boolean conserved = deposited.equals(totals);
+        final boolean conserved = balancesRead && deposited.equals(totals);
         final ObjectNode funds = n.putObject("funds");
         funds.set("deposited", JSON.valueToTree(deposited));
         funds.set("heldNow", JSON.valueToTree(totals));
@@ -606,8 +834,9 @@ public final class LoadGeneratorMain {
         final List<String> problems = new ArrayList<>();
         try (Connection db = cfg.ledgerCheck()
                 ? DriverManager.getConnection(cfg.dbUrl(), cfg.dbUser(), cfg.dbPassword()) : null) {
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(cfg.drainTimeoutSeconds());
             for (final Account a : accounts) {
-                final Map<String, long[]> risk = balances(a);
+                final Map<String, long[]> risk = balances(a, deadline);
                 for (final Map.Entry<String, long[]> e : risk.entrySet()) {
                     final long available = e.getValue()[0];
                     final long locked = e.getValue()[1];
@@ -628,21 +857,33 @@ public final class LoadGeneratorMain {
         return problems;
     }
 
-    private Map<String, long[]> balances(final Account a) throws Exception {
-        for (int attempt = 0; ; attempt++) {
-            final Response r = call("GET", "/v1/balances", null, "Authorization", a.bearer);
-            if (r.status() == 200) {
-                final Map<String, long[]> out = new LinkedHashMap<>();
-                for (final JsonNode b : r.body()) {
-                    out.put(b.path("asset").asText(),
-                            new long[]{b.path("available").asLong(), b.path("locked").asLong()});
+    /** The account's balances; a failed call or a non-200 answer is retried until {@code deadlineNanos}. */
+    private Map<String, long[]> balances(final Account a, final long deadlineNanos) throws Exception {
+        long pause = 100L;
+        String last;
+        while (true) {
+            try {
+                final Response r = call("GET", "/v1/balances", null, "Authorization", a.bearer);
+                if (r.status() == 200 && r.body() != null && r.body().isArray()) {
+                    final Map<String, long[]> out = new LinkedHashMap<>();
+                    for (final JsonNode b : r.body()) {
+                        out.put(b.path("asset").asText(),
+                                new long[]{b.path("available").asLong(), b.path("locked").asLong()});
+                    }
+                    return out;
                 }
-                return out;
+                last = r.status() + " " + r.errorCode();
+            } catch (final InterruptedException e) {
+                throw e;
+            } catch (final Exception e) {
+                last = e.toString();
             }
-            if (attempt >= 20) {
-                throw new IllegalStateException("GET /v1/balances answered " + r.status() + " " + r.errorCode());
+            if (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(pause) > deadlineNanos) {
+                throw new IllegalStateException("GET /v1/balances for account " + a.id + " kept failing until the "
+                        + "deadline; last: " + last);
             }
-            Thread.sleep(200L);
+            Thread.sleep(pause);
+            pause = Math.min(1_000L, pause * 2L);
         }
     }
 
