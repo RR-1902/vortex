@@ -372,6 +372,9 @@ public final class GatewayServiceMain {
                 .gauge("vortex_gateway_pending_intents",
                         "Requests accepted into the idempotency store but not finished yet (should return to 0).",
                         pending)
+                .counter("vortex_gateway_response_store_failures_total",
+                        "Responses sent to Redis without waiting that Redis did not confirm; their intents stay "
+                                + "pending until a retry or the sweeper finishes them.", perimeter.completionFailures())
                 .counter("vortex_gateway_intents_resumed_total",
                         "Unfinished requests the recovery sweeper picked up (each attempt counts).",
                         recovery.resumedCount())

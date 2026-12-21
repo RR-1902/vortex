@@ -73,7 +73,8 @@ class RedisPerimeterLiveTest {
             // The idempotency and rate-limit keys expire by themselves; these would not.
             final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
             try (var connection = client.connect()) {
-                connection.sync().del(RUN + ":pending", RUN + ":pending-claims", RUN + ":order-seq",
+                connection.sync().del(RUN + ":pending", RUN + ":pending-claims", RUN + ":pending-nowait",
+                        RUN + "-nowait", RUN + "-nowait-noscript", RUN + ":order-seq",
                         "credited:" + RUN + "-fund");
             } finally {
                 client.shutdown();
@@ -395,6 +396,37 @@ class RedisPerimeterLiveTest {
         } finally {
             pool.shutdownNow();
             gatewayA.complete(key, "D|202|ACCEPTED:0", Duration.ofSeconds(1), 0L);
+        }
+    }
+
+    /**
+     * ADR 0020: a response stored without waiting is on the client's one connection, so the client's next command
+     * (a retry of the same key) is executed after it; and it survives the script cache being gone (NOSCRIPT, then
+     * EVAL), as the waited-for completion does.
+     */
+    @Test
+    void aResponseStoredWithoutWaitingIsSeenByTheNextCommandOfTheSameClient() throws Exception {
+        // A pending index of its own, so listing it below re-stamps nothing another test of this class is waiting on.
+        try (RedisPerimeterClient client = new RedisPerimeterClient(REDIS_URL, RUN + ":pending-nowait",
+                RUN + ":order-seq")) {
+            final String key = RUN + "-nowait";
+            final long now = System.currentTimeMillis();
+            assertTrue(client.claim(key, "I2|1|0|x|y", TTL, now).claimed());
+            client.completeWithoutWaiting(key, "D2|-|202|ACCEPTED:1", TTL, now);
+            assertEquals("D2|-|202|ACCEPTED:1", client.lookup(key, now).orElseThrow(), "ordered before the lookup");
+
+            final String other = RUN + "-nowait-noscript";
+            assertTrue(client.claim(other, "I2|2|0|x|y", TTL, now).claimed());
+            client.forgetCompletionScriptForTest();
+            client.completeWithoutWaiting(other, "D2|-|202|ACCEPTED:2", TTL, now);
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!client.lookup(other, now).orElseThrow().startsWith("D2|") && System.nanoTime() < deadline) {
+                Thread.sleep(5L);
+            }
+            assertEquals("D2|-|202|ACCEPTED:2", client.lookup(other, now).orElseThrow(), "stored through EVAL");
+            assertEquals(0L, client.completionFailures());
+            assertTrue(client.stalePending(Long.MAX_VALUE, now, 100).stream()
+                    .noneMatch(p -> p.key().equals(key) || p.key().equals(other)), "no longer pending");
         }
     }
 
