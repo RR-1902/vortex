@@ -82,6 +82,17 @@ public final class L2OrderBookView {
         pending.clear();
     }
 
+    /**
+     * Like {@link #settle()}, but only if the pending command is one of those known to be complete: its sequence is
+     * at most {@code completedThrough}. A feeder that knows how far its engine has processed (the single-node
+     * runtime) uses this, so a snapshot never shows a command whose diffs are still arriving.
+     */
+    public synchronized void settleThrough(final long completedThrough) {
+        if (!pending.isEmpty() && pendingSequence <= completedThrough) {
+            settle();
+        }
+    }
+
     /** The book after the last completed command, and that command's sequence. */
     public synchronized DepthSnapshot snapshot(final int maxDepth) {
         return new DepthSnapshot(symbolId, topN(bids, maxDepth), topN(asks, maxDepth), lastSequence);

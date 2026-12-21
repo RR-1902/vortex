@@ -85,4 +85,18 @@ class L2OrderBookViewTest {
         assertEquals(List.of(), view.snapshot(5).asks());
         assertEquals(2L, view.snapshot(5).lastSequence());
     }
+
+    /** L3 (third review): only commands known to be complete are folded in; one still arriving stays invisible. */
+    @Test
+    void settleThroughFoldsInOnlyCommandsKnownToBeComplete() {
+        final L2OrderBookView view = new L2OrderBookView(1);
+        view.apply(diff("SELL", 101L, 5L, 7L));
+        view.apply(diff("BUY", 99L, 3L, 8L)); // command 7 is complete (another command began); 8 is still arriving
+        view.settleThrough(7L); // the engine has finished command 7 only
+        assertEquals(7L, view.snapshot(10).lastSequence(), "command 8 may be half applied: not shown");
+        assertEquals(1, view.pendingDiffCount());
+        view.settleThrough(8L);
+        assertEquals(8L, view.snapshot(10).lastSequence());
+        assertEquals(0, view.pendingDiffCount());
+    }
 }
