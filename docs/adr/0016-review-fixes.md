@@ -1,6 +1,6 @@
 # ADR 0016: Fixes From the Independent Review
 
-- **Status**: Accepted (amends 0010, 0013 and 0014)
+- **Status**: Accepted (amends 0010, 0013 and 0014; section 5 amended by 0017, marked *Amended* in place)
 - **Date**: 2026-12-21
 - **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-risk-engine`, `vortex-api-gateway`, `vortex-settlement-service`, `vortex-exchange-app`
@@ -163,12 +163,25 @@ rule does not release the hold: funds stuck, and a client told 202 for an order 
 **The bound.** That is above every id issued before the loss provided ids have been issued at a long-run
 average below **8,000 per second** (a burst above it only makes the sequence run ahead of the floor; the
 exposure is losing the key while it is still ahead), and the Redis server's clock (the floor uses Redis `TIME`)
-did not go back across the loss by more than the margin. Ids stay far below 2^53 (the floor reaches it around
+did not go back across the loss by more than the margin.
+
+*Amended (ADR 0017):* one more condition was missing, and its absence made the test for this section fail on a
+fast machine. The floor had a granularity (one millisecond then, 125 microseconds now), and inside one step it
+does not move: lose the key while the sequence sits exactly on the floor and allocate again within the same
+step, and the same id is issued twice. "Never re-issues an id" is therefore false at clock granularity. The
+precise statement is in ADR 0017 and in `RedisOrderIdAllocator`. Ids stay far below 2^53 (the floor reaches it around
 the year 37,600), so the Lua arithmetic on them is exact; the id is still returned as the stored string.
 
 **Interaction with the engine's replay window (ADR 0011).** Ids now advance with the clock even when nobody
-trades, so the window of 2^20 ids below the newest spans at least 2^20 / 8 ms ≈ **131 s of wall time**. A
-command that reaches the log more than that long after its id was allocated, behind a newer order, is rejected
+trades, so the window of 2^20 ids below the newest spans **at most** 2^20 / 8 ms ≈ **131 s of wall time**.
+
+*Amended (ADR 0017, M2):* this said "at least", which is the wrong way round. A *minimum* rate at which ids
+advance gives a *maximum* time that a fixed number of ids can cover. 131 s is what the window spans when ids
+are allocated no faster than the floor's 8,000 per second; when they are allocated faster, the sequence runs
+ahead of the clock and the window is used up sooner (at 40,000 ids per second, in 26 s). The check described
+below was built on the wrong bound and also left out the ack timeout; ADR 0017 replaces it.
+
+A command that reaches the log more than that long after its id was allocated, behind a newer order, is rejected
 as `STALE_ORDER_ID`. That rejection releases its hold, so no funds are lost, but the order does not execute
 even though the client may have been answered 202 by the resume that published it. Everything that publishes
 late must therefore stay well inside the span: the order-log ack timeout, and the recovery sweeper's stale
@@ -300,6 +313,9 @@ settled through the strict hold check, every hold was released, the ledger and t
 - **`processed_events`, `order_holds` and `credited:*` grow without bound** (the first two already did).
 - **The 8,000 ids/s bound is not enforced**, only documented. A deployment that sustains more must raise
   `IDS_PER_MILLISECOND` (which shortens the replay window's span in time) or widen the engine's window.
+  *Amended (ADR 0017):* it is now configured (`VORTEX_MAX_ORDER_RATE`), checked against the timeouts at
+  start-up, measured at run time and warned about. Changing `IDS_PER_MILLISECOND` on a deployment that has
+  issued ids is not an option: it would move the floor.
 - **Old `credited:*` markers keep their TTL** until they are met again or an operator runs `PERSIST` on them.
 - **Sections 9 and 10 are recorded here as decided.** They were implemented and tested in a parallel change;
   nothing in this ADR's verification covers them.
