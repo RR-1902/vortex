@@ -220,3 +220,21 @@ unsent producer batches. A host or VM crash is a different test.
   the cheapest way to widen this.
 - **The gRPC path, market orders, IOC/FOK, more than one symbol, more than one gateway.**
 - **Loss of a volume, a host crash, a network partition between services** (F5).
+
+
+## Follow-up runs (2026-12-21, same machine)
+
+| Scenario | Load | What happened | Result |
+| :--- | :--- | :--- | :--- |
+| s7b_kill_kafka_long (broker down 150 s) | driver: 108 requests unanswered during the outage, all 72 unknown outcomes answered 202 on retry with the same key | no service restarted | 32 of 33 checks; the one failure is the check, not the system (below) |
+| s7c_output_rejected (settlement topic refuses every record for 45 s) | driver: 3,399 orders and 2,254 cancels accepted | engine fail-stopped 8 times while the topic refused (`FATAL matching loop ... stopped without saving a snapshot or committing offsets`), restarted by policy each time, replayed from its snapshot once the topic accepted again; 1,944 orders traded, none twice; Redis = ledger, nothing locked, funds conserved | PASS, 32 of 32 |
+
+**Why a broker outage cannot test the engine's fail-stop on a single-broker stack.** With one broker, killing it
+also stops the gateway from logging orders, so the engine receives no input and has nothing to write; whatever is
+in flight when the broker dies is retried by the producer for its delivery timeout (120 s). The check in
+`s7b_kill_kafka_long` that expected a restart was therefore wrong. `s7c_output_rejected` tests the path properly:
+input keeps flowing while the output topic refuses records with a non-retriable error
+(`max.message.bytes=16`), which is what the fail-stop exists for. It is the first time that path has run against a
+real broker rather than Kafka's `MockProducer`.
+
+Rerun: `... /d/vortex-chaos-run.sh s7c_output_rejected`.
