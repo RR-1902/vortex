@@ -3,8 +3,8 @@ package com.vortex.gateway;
 import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.VortexWireCodec;
-import com.vortex.gateway.IdempotencyStore.ClaimResult;
 import com.vortex.gateway.IdempotencyStore.PendingIntent;
+import com.vortex.risk.BalanceHoldStore;
 import com.vortex.risk.PreTradeRiskService;
 
 import java.time.Duration;
@@ -30,13 +30,15 @@ import java.util.function.Consumer;
  *       ({@link PreTradeRiskService#staticRejection}) is answered without touching the sequence;</li>
  *   <li>after looking the Idempotency-Key up: a retry or a replay of a key that already exists (the common
  *       case for any client that retries) reuses the stored command and takes no id;</li>
- *   <li>but <em>before</em> the claim, not after it: the key must be created already holding the complete
- *       command, order id included, in one atomic step. If the id were assigned after the claim, a crash
- *       between the two would leave a claimed key with nothing a sweeper could resume.</li>
+ *   <li>but no later than the claim: the key must be created already holding the complete command, order id
+ *       included, in one atomic step. If the id were assigned after the claim, a crash between the two would
+ *       leave a claimed key with nothing a sweeper could resume.</li>
  * </ul>
- * What still takes an id without producing an order: two first requests racing on one key (the loser's id is
- * dropped), a claim that fails with the store unreachable, and an order refused for insufficient funds (that
- * decision is made once per order id by the reserve, so it needs the id).
+ * The {@link OrderAdmission} makes these steps: {@link SteppedAdmission} as separate calls (the id just before
+ * the claim), {@link RedisOrderAdmission} as one Redis script that also makes the reserve (ADR 0020). What still
+ * takes an id without producing an order: with the stepped admission, two first requests racing on one key (the
+ * loser's id is dropped) and a claim that fails after the id was taken; with either, an order refused for
+ * insufficient funds (that decision is made once per order id by the reserve, so it needs the id).
  *
  * <p><b>Order ids are assigned here</b> ({@link OrderIdAllocator}); an id sent by the client for a new order is
  * ignored. The accepted response carries the id, and cancels refer to it. The <b>symbol id</b> is likewise
@@ -106,9 +108,8 @@ public final class ApiGatewayPipeline {
     }
 
     private final JwtVerifier jwtVerifier;
-    private final RateLimiter rateLimiter;
+    private final OrderAdmission admission;
     private final IdempotencyStore idempotencyStore;
-    private final OrderIdAllocator orderIds;
     private final PreTradeRiskService riskService;
     private final Consumer<OrderCommandMessage> inboundPublisher;
     private final Duration responseTtl;
@@ -141,13 +142,29 @@ public final class ApiGatewayPipeline {
             final Consumer<OrderCommandMessage> inboundPublisher,
             final Duration responseTtl,
             final Duration intentTtl) {
+        this(jwtVerifier, new SteppedAdmission(rateLimiter, idempotencyStore, orderIds), idempotencyStore,
+                riskService, inboundPublisher, responseTtl, intentTtl);
+    }
+
+    /**
+     * @param admission        how a request's first state change is made: {@link RedisOrderAdmission} in one Redis
+     *                         script, or {@link SteppedAdmission} as separate calls (what the other constructors use)
+     * @param idempotencyStore the store the admission claims keys in: the pipeline records responses there
+     */
+    public ApiGatewayPipeline(
+            final JwtVerifier jwtVerifier,
+            final OrderAdmission admission,
+            final IdempotencyStore idempotencyStore,
+            final PreTradeRiskService riskService,
+            final Consumer<OrderCommandMessage> inboundPublisher,
+            final Duration responseTtl,
+            final Duration intentTtl) {
         if (responseTtl.isZero() || responseTtl.isNegative() || intentTtl.isZero() || intentTtl.isNegative()) {
             throw new IllegalArgumentException("responseTtl and intentTtl must be positive");
         }
         this.jwtVerifier = jwtVerifier;
-        this.rateLimiter = rateLimiter;
+        this.admission = admission;
         this.idempotencyStore = idempotencyStore;
-        this.orderIds = orderIds;
         this.riskService = riskService;
         this.inboundPublisher = inboundPublisher;
         this.responseTtl = responseTtl;
@@ -176,87 +193,108 @@ public final class ApiGatewayPipeline {
         }
 
         final long nowMillis = now.toEpochMilli();
+        final String rateKey = "acct:" + accountId;
+        // Everything that needs no state is decided first. A request refused for its shape still counts against
+        // the rate limit, and a rate-limited request is told so whatever its shape: the same answers, in the same
+        // order of precedence, as when the rate limit was the first call.
         final String scopedKey;
         final String fingerprint;
-        final ClaimResult claim;
+        final OrderAdmission.Admitted admitted;
         try {
-            final var rl = rateLimiter.allow("acct:" + accountId, nowMillis);
-            if (!rl.allowed()) {
-                return new HttpResponse(429, "RATE_LIMIT_EXCEEDED");
-            }
-
-            if (idempotencyKey == null || idempotencyKey.isBlank()) {
-                return new HttpResponse(400, "MISSING_IDEMPOTENCY_KEY");
-            }
-            if (idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
-                return new HttpResponse(400, "IDEMPOTENCY_KEY_TOO_LONG");
+            final HttpResponse refused = refusedForItsShape(idempotencyKey, order, marketBuyMaxNotional);
+            if (refused != null) {
+                return admission.allow(rateKey, nowMillis) ? refused : RATE_LIMITED;
             }
             final boolean newOrder = "NEW_ORDER".equals(order.commandType());
-            if (!newOrder && !"CANCEL_ORDER".equals(order.commandType())) {
-                return new HttpResponse(400, "UNSUPPORTED_COMMAND");
-            }
-            // Refuse a command the engine could never parse before it becomes an intent: an intent that cannot
-            // be published would be retried until it expired, holding funds the whole time.
-            final String malformed = malformedField(order);
-            if (malformed != null) {
-                return new HttpResponse(400, "INVALID_ORDER:" + malformed);
-            }
-
-            // The symbol id a client sends is not trusted. Risk and the order log's partition key go by the
-            // symbol name; an engine handed a different symbol id dead-letters the command without any order
-            // event, and the hold reserved for it would never be released.
-            final Optional<SymbolConfig> symbol = riskService.symbolConfig(order.symbol());
-            if (symbol.isEmpty()) {
-                return new HttpResponse(400, "UNKNOWN_SYMBOL");
-            }
-            // Everything pre-trade risk would refuse without looking at a balance is refused here, before an
-            // order id is taken and before the key is claimed. The answer depends on the request alone, so a
-            // retry gets it again without it having been stored.
-            if (newOrder) {
-                final Optional<String> refused = riskService.staticRejection(order, marketBuyMaxNotional);
-                if (refused.isPresent()) {
-                    return new HttpResponse(422, "RISK_REJECTED:" + refused.get());
-                }
-            }
+            final SymbolConfig symbol = riskService.symbolConfig(order.symbol()).orElseThrow();
             fingerprint = RequestFingerprint.of(order, marketBuyMaxNotional);
             scopedKey = "idem:" + accountId + ":" + idempotencyKey;
-
-            // A key that already exists is replayed or resumed with what it holds: no new order id.
-            final Optional<String> existing = idempotencyStore.lookup(scopedKey, nowMillis);
-            if (existing.isPresent()) {
-                claim = new ClaimResult(false, existing.get());
-            } else {
-                // The id is allocated before the claim so the intent is complete the moment the key exists. If
-                // this request loses the claim (a race with another first request), its id is never used.
-                final long orderId = newOrder ? orderIds.next() : order.orderId();
-                final OrderCommandMessage command = new OrderCommandMessage(order.eventId(), order.commandType(),
-                        symbol.get().symbolId(), order.symbol(), orderId, accountId, order.side(), order.orderType(),
-                        order.timeInForce(), order.stpMode(), order.price(), order.quantity(),
-                        order.submitTimeNanos(), order.clientSequence());
-                claim = idempotencyStore.claim(scopedKey,
-                        Intent.encode(command, marketBuyMaxNotional, fingerprint), intentTtl, nowMillis);
-            }
+            // The order id is the admission's to assign (0 here), after it has found the key to be new: a key that
+            // already exists is replayed or resumed with what it holds and takes no id.
+            final OrderCommandMessage command = new OrderCommandMessage(order.eventId(), order.commandType(),
+                    symbol.symbolId(), order.symbol(), newOrder ? 0L : order.orderId(), accountId, order.side(),
+                    order.orderType(), order.timeInForce(), order.stpMode(), order.price(), order.quantity(),
+                    order.submitTimeNanos(), order.clientSequence());
+            admitted = admission.admit(new OrderAdmission.Request(rateKey, scopedKey, command, marketBuyMaxNotional,
+                    fingerprint, newOrder ? riskService.holdFor(command, marketBuyMaxNotional) : Optional.empty(),
+                    intentTtl, nowMillis));
         } catch (final RuntimeException e) {
             // The store did not answer. That is not the same as "nothing happened": the claim may have been
             // written and only its reply lost, and then the intent exists and the recovery sweeper will
             // execute it. So the honest answer is "outcome unknown"; the same key makes the retry safe.
             return STATE_UNAVAILABLE;
         }
-        if (!claim.claimed()) {
-            // The key already exists. It may only be replayed or resumed by the request it was created for.
-            final String stored;
-            try {
-                stored = storedFingerprint(claim.payload());
-            } catch (final RuntimeException e) {
-                return KEY_UNREADABLE;
+        switch (admitted.outcome()) {
+            case RATE_LIMITED -> {
+                return RATE_LIMITED;
             }
-            if (stored != null && !stored.equals(fingerprint)) {
-                return KEY_REUSED;
+            case EXISTING -> {
+                // The key already exists. It may only be replayed or resumed by the request it was created for.
+                final String stored;
+                try {
+                    stored = storedFingerprint(admitted.payload());
+                } catch (final RuntimeException e) {
+                    return KEY_UNREADABLE;
+                }
+                if (stored != null && !stored.equals(fingerprint)) {
+                    return KEY_REUSED;
+                }
+                return resume(scopedKey, admitted.payload(), nowMillis, null);
+            }
+            case CLAIMED -> {
+                return resume(scopedKey, admitted.payload(), nowMillis, admitted.reserve());
+            }
+            default -> throw new IllegalStateException("unknown admission outcome " + admitted.outcome());
+        }
+    }
+
+    private static final HttpResponse RATE_LIMITED = new HttpResponse(429, "RATE_LIMIT_EXCEEDED");
+
+    /**
+     * The answer for a request that can be refused without reading any state (in the order these checks were
+     * always made), or {@code null} if it can become an intent.
+     */
+    private HttpResponse refusedForItsShape(final String idempotencyKey, final OrderCommandMessage order,
+                                            final long marketBuyMaxNotional) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return new HttpResponse(400, "MISSING_IDEMPOTENCY_KEY");
+        }
+        if (idempotencyKey.length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            return new HttpResponse(400, "IDEMPOTENCY_KEY_TOO_LONG");
+        }
+        final boolean newOrder = "NEW_ORDER".equals(order.commandType());
+        if (!newOrder && !"CANCEL_ORDER".equals(order.commandType())) {
+            return new HttpResponse(400, "UNSUPPORTED_COMMAND");
+        }
+        // Refuse a command the engine could never parse before it becomes an intent: an intent that cannot be
+        // published would be retried until it expired, holding funds the whole time.
+        final String malformed = malformedField(order);
+        if (malformed != null) {
+            return new HttpResponse(400, "INVALID_ORDER:" + malformed);
+        }
+        // The symbol id a client sends is not trusted. Risk and the order log's partition key go by the symbol
+        // name; an engine handed a different symbol id dead-letters the command without any order event, and the
+        // hold reserved for it would never be released.
+        if (riskService.symbolConfig(order.symbol()).isEmpty()) {
+            return new HttpResponse(400, "UNKNOWN_SYMBOL");
+        }
+        // Everything pre-trade risk would refuse without looking at a balance is refused here, before an order id
+        // is taken and before the key is claimed. The answer depends on the request alone, so a retry gets it
+        // again without it having been stored.
+        if (newOrder) {
+            final Optional<String> rejected = riskService.staticRejection(order, marketBuyMaxNotional);
+            if (rejected.isPresent()) {
+                return new HttpResponse(422, "RISK_REJECTED:" + rejected.get());
             }
         }
-        // What the key holds decides what happens next: a stored response is replayed, a stored intent is
-        // resumed (the command stored in it, with the order id it was given, not a rebuilt one).
-        return resume(scopedKey, claim.payload(), nowMillis);
+        return null;
+    }
+
+    /** {@code command} with {@code orderId}, everything else unchanged. */
+    static OrderCommandMessage withOrderId(final OrderCommandMessage c, final long orderId) {
+        return new OrderCommandMessage(c.eventId(), c.commandType(), c.symbolId(), c.symbol(), orderId, c.accountId(),
+                c.side(), c.orderType(), c.timeInForce(), c.stpMode(), c.price(), c.quantity(), c.submitTimeNanos(),
+                c.clientSequence());
     }
 
     /**
@@ -267,7 +305,7 @@ public final class ApiGatewayPipeline {
         if (payload.startsWith(Done.PREFIX)) {
             return Done.fingerprint(payload);
         }
-        if (payload.startsWith(Intent.PREFIX)) {
+        if (payload.startsWith(Intent.PREFIX) || payload.startsWith(Intent.ASSIGNED_PREFIX)) {
             return Intent.fingerprint(payload);
         }
         if (payload.startsWith(Done.LEGACY_PREFIX) || payload.startsWith(Intent.LEGACY_PREFIX)) {
@@ -303,10 +341,16 @@ public final class ApiGatewayPipeline {
      * the whole command, so no request (and no fingerprint check) is involved.
      */
     public HttpResponse resume(final PendingIntent pending, final Instant now) {
-        return resume(pending.key(), pending.payload(), now.toEpochMilli());
+        return resume(pending.key(), pending.payload(), now.toEpochMilli(), null);
     }
 
-    private HttpResponse resume(final String scopedKey, final String payload, final long nowMillis) {
+    /**
+     * @param reserved what the reserve decided for this intent's command, if the admission made it in the same step
+     *                 as the claim; {@code null}: make it now (it decides once per order id, so making it after an
+     *                 earlier attempt made it only reports that decision)
+     */
+    private HttpResponse resume(final String scopedKey, final String payload, final long nowMillis,
+                                final BalanceHoldStore.ReserveResult reserved) {
         if (payload.startsWith(Done.PREFIX) || payload.startsWith(Done.LEGACY_PREFIX)) {
             return Done.decode(payload);
         }
@@ -321,7 +365,9 @@ public final class ApiGatewayPipeline {
 
         final PreTradeRiskService.RiskDecision risk;
         try {
-            risk = riskService.evaluateAndReserve(command, intent.marketBuyMaxNotional());
+            risk = reserved != null
+                    ? riskService.decisionFor(command, intent.marketBuyMaxNotional(), reserved)
+                    : riskService.evaluateAndReserve(command, intent.marketBuyMaxNotional());
         } catch (final RuntimeException e) {
             return new HttpResponse(503, "RISK_STORE_UNAVAILABLE: retry with the same Idempotency-Key");
         }
@@ -365,6 +411,12 @@ public final class ApiGatewayPipeline {
     record Intent(OrderCommandMessage command, long marketBuyMaxNotional, String fingerprint) {
         static final String PREFIX = "I2|";
         static final String LEGACY_PREFIX = "I|";
+        /**
+         * {@code I3|<orderId>|<marketBuyMaxNotional>|<fingerprint>|<base64 of the command with order id 0>}: written
+         * by {@code admit_order.lua}, which allocates the id in the same step as the claim and so cannot encode it
+         * into the command (ADR 0020). The id in front is the order's; {@link #decode} puts it into the command.
+         */
+        static final String ASSIGNED_PREFIX = "I3|";
 
         static String encode(final OrderCommandMessage command, final long marketBuyMaxNotional,
                              final String fingerprint) {
@@ -372,15 +424,32 @@ public final class ApiGatewayPipeline {
                     + Base64.getEncoder().encodeToString(VortexWireCodec.encodeOrderCommand(command));
         }
 
+        /** The part of an {@code I3} intent after its order id, for a command whose id is still {@code 0}. */
+        static String assignedTail(final OrderCommandMessage commandWithoutId, final long marketBuyMaxNotional,
+                                   final String fingerprint) {
+            if (commandWithoutId.orderId() != 0L) {
+                throw new IllegalArgumentException("the id of an I3 intent's command is assigned by the store");
+            }
+            return "|" + marketBuyMaxNotional + "|" + fingerprint + "|"
+                    + Base64.getEncoder().encodeToString(VortexWireCodec.encodeOrderCommand(commandWithoutId));
+        }
+
         static Intent decode(final String payload) {
             final String[] parts = payload.split("\\|", -1);
-            final boolean current = parts.length == 5 && "I2".equals(parts[0]);
+            final boolean assigned = parts.length == 5 && "I3".equals(parts[0]);
+            final boolean current = assigned || parts.length == 5 && "I2".equals(parts[0]);
             if (!current && !(parts.length == 4 && "I".equals(parts[0]))) {
                 throw new IllegalArgumentException("not an intent payload");
             }
-            final OrderCommandMessage command = VortexWireCodec.decodeOrderCommand(
+            OrderCommandMessage command = VortexWireCodec.decodeOrderCommand(
                     Base64.getDecoder().decode(parts[parts.length - 1]));
-            if (command.orderId() != Long.parseLong(parts[1])) {
+            final long orderId = Long.parseLong(parts[1]);
+            if (assigned) {
+                if (command.orderId() != 0L || orderId <= 0L) {
+                    throw new IllegalArgumentException("an I3 intent carries its order id in front only");
+                }
+                command = withOrderId(command, orderId);
+            } else if (command.orderId() != orderId) {
                 throw new IllegalArgumentException("intent order id does not match its command");
             }
             return new Intent(command, Long.parseLong(parts[2]), current ? requireFingerprint(parts[3]) : null);

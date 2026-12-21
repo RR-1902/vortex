@@ -145,7 +145,16 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         final String[] args = {String.valueOf(amount), asset, String.valueOf(accountId), "0",
                 String.valueOf(orderSeenTtlSeconds)};
         final List<Object> res = eval(Script.RESERVE, keys, args);
-        final int code = (int) asLong(res.get(0));
+        return reserveResult(res.get(0), res.get(1), res.get(2));
+    }
+
+    /**
+     * {@code reserve_balance.lua}'s reply {@code {status, available, locked}} as a {@link ReserveResult}; also for
+     * a script that runs {@code reserve_balance.lua} as one of its functions (the gateway's admission, ADR 0020).
+     */
+    public static ReserveResult reserveResult(final Object statusReply, final Object availableReply,
+                                              final Object lockedReply) {
+        final int code = (int) asLong(statusReply);
         final ReserveStatus status = switch (code) {
             case 1 -> ReserveStatus.RESERVED;
             case 2 -> ReserveStatus.DUPLICATE_IDEMPOTENT;
@@ -155,7 +164,12 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
             case -1 -> ReserveStatus.INVALID_AMOUNT;
             default -> throw new IllegalStateException("reserve_balance.lua returned unknown status " + code);
         };
-        return new ReserveResult(status, asLong(res.get(1)), asLong(res.get(2)));
+        return new ReserveResult(status, asLong(availableReply), asLong(lockedReply));
+    }
+
+    /** How long an {@code ordseen:<orderId>} tombstone lives: a script that reserves for this store must use it too. */
+    public Duration orderSeenTtl() {
+        return Duration.ofSeconds(orderSeenTtlSeconds);
     }
 
     @Override

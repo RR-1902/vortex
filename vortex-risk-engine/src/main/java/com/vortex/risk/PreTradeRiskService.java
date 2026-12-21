@@ -126,15 +126,52 @@ public final class PreTradeRiskService {
         if (sized.rejection() != null) {
             return reject(sized.rejection());
         }
-        final String holdAsset = sized.hold().asset();
-        final long holdAmount = sized.hold().amount();
+        final ReserveResult result = holdStore.reserve(order.orderId(), order.accountId(), sized.hold().asset(),
+                sized.hold().amount());
+        return decision(sized.hold(), result);
+    }
 
-        final ReserveResult result = holdStore.reserve(order.orderId(), order.accountId(), holdAsset, holdAmount);
+    /**
+     * What a new order must hold, if it passes every check that needs no state ({@link #staticRejection}): the
+     * asset and the amount {@link #evaluateAndReserve} reserves for it. Empty for a cancel and for an order that
+     * would be refused anyway. Lets a caller make the reserve in the same atomic step as something else (the
+     * gateway's one-step admission, ADR 0020) and still have it sized here, by the same rule.
+     */
+    public Optional<HoldRequest> holdFor(final OrderCommandMessage order, final long marketBuyMaxNotional) {
+        if (order == null || !"NEW_ORDER".equals(order.commandType())) {
+            return Optional.empty();
+        }
+        final SymbolConfig sym = symbols.get(order.symbol());
+        if (sym == null) {
+            return Optional.empty();
+        }
+        final Sized sized = size(order, sym, marketBuyMaxNotional);
+        return sized.rejection() != null ? Optional.empty()
+                : Optional.of(new HoldRequest(sized.hold().asset(), sized.hold().amount()));
+    }
+
+    /** The asset and amount a new order holds. */
+    public record HoldRequest(String asset, long amount) {
+    }
+
+    /**
+     * The decision {@link #evaluateAndReserve} would return for {@code order} had its reserve answered
+     * {@code result}: for a reserve that was made elsewhere (in the same Redis script as the claim) with
+     * {@link #holdFor}'s amount.
+     */
+    public RiskDecision decisionFor(final OrderCommandMessage order, final long marketBuyMaxNotional,
+                                    final ReserveResult result) {
+        final HoldRequest hold = holdFor(order, marketBuyMaxNotional)
+                .orElseThrow(() -> new IllegalArgumentException("not a new order that holds funds: " + order));
+        return decision(new Hold(hold.asset(), hold.amount()), result);
+    }
+
+    private static RiskDecision decision(final Hold hold, final ReserveResult result) {
         if (result.accepted()) {
-            return new RiskDecision(true, result.status().name(), holdAsset, holdAmount,
+            return new RiskDecision(true, result.status().name(), hold.asset(), hold.amount(),
                     result.available(), result.locked());
         }
-        return new RiskDecision(false, result.status().name(), holdAsset, 0L,
+        return new RiskDecision(false, result.status().name(), hold.asset(), 0L,
                 result.available(), result.locked());
     }
 

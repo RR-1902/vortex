@@ -9,6 +9,7 @@ import com.vortex.gateway.ApiGatewayPipeline;
 import com.vortex.gateway.JwtVerifier;
 import com.vortex.gateway.KafkaOrderPublisher;
 import com.vortex.gateway.PendingIntentRecovery;
+import com.vortex.gateway.RedisOrderAdmission;
 import com.vortex.gateway.RedisOrderIdAllocator;
 import com.vortex.gateway.RedisPerimeterClient;
 import com.vortex.gateway.RedisRateLimiter;
@@ -190,10 +191,12 @@ public final class GatewayServiceMain {
                         catalog.asNameMap().keySet(), Duration.ofSeconds(10), Duration.ofSeconds(5));
                 final RedisOrderIdAllocator orderIds = new RedisOrderIdAllocator(perimeter, timing.maxOrderRate(),
                         timing.latestPublish(), REPLAY_WINDOW_IDS);
+                // Rate limit, key claim with the intent, order id and reserve in one Redis script: one fsync per
+                // request where the separate calls were four writes and a read in turn (ADR 0020).
                 final ApiGatewayPipeline pipeline = new ApiGatewayPipeline(jwt,
-                        new RedisRateLimiter(perimeter, ordersPerSecond, 1_000L), perimeter,
-                        orderIds, new PreTradeRiskService(holds, catalog.asNameMap()),
-                        orderLogReady, responseTtl);
+                        new RedisOrderAdmission(perimeter, ordersPerSecond, 1_000L, orderIds, holds.orderSeenTtl()),
+                        perimeter, new PreTradeRiskService(holds, catalog.asNameMap()), orderLogReady, responseTtl,
+                        ApiGatewayPipeline.DEFAULT_INTENT_TTL);
                 final PendingIntentRecovery recovery = new PendingIntentRecovery(pipeline, perimeter, intentStale,
                         100, SWEEP_PERIOD);
 

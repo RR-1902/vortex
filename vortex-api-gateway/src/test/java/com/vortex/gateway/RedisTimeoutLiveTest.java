@@ -108,15 +108,23 @@ class RedisTimeoutLiveTest {
         Gateway(final RedisPerimeterClient limiterAndIds, final IdempotencyStore idempotency,
                 final RedisBalanceHoldStore holds, final Consumer<OrderCommandMessage> log,
                 final RedisBalanceHoldStore funding) {
+            this(new SteppedAdmission(new RedisRateLimiter(limiterAndIds, 1_000, 1_000L), idempotency,
+                    new RedisOrderIdAllocator(limiterAndIds)), idempotency, holds, log, funding);
+        }
+
+        /** With any admission, e.g. {@link RedisOrderAdmission} (ADR 0020). */
+        Gateway(final OrderAdmission admission, final IdempotencyStore idempotency,
+                final RedisBalanceHoldStore holds, final Consumer<OrderCommandMessage> log,
+                final RedisBalanceHoldStore funding) {
             ACCOUNTS.add(account);
             assertTrue(funding.creditAvailableOnce("rtolive-" + RUN + "-" + account, account, "USD", FUNDS));
             this.idempotency = idempotency;
-            this.pipeline = new ApiGatewayPipeline(jwt, new RedisRateLimiter(limiterAndIds, 1_000, 1_000L), idempotency,
-                    new RedisOrderIdAllocator(limiterAndIds), new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD)),
+            this.pipeline = new ApiGatewayPipeline(jwt, admission, idempotency,
+                    new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD)),
                     cmd -> {
                         log.accept(cmd);
                         published.add(cmd);
-                    }, Duration.ofMinutes(5));
+                    }, Duration.ofMinutes(5), ApiGatewayPipeline.DEFAULT_INTENT_TTL);
         }
 
         /** A LIMIT BUY 2 @ 10,000: a hold of 20,000. */
@@ -159,7 +167,7 @@ class RedisTimeoutLiveTest {
     private static long intentOrderId(final IdempotencyStore store, final String scopedKey) {
         final String stored = store.lookup(scopedKey, System.currentTimeMillis()).orElseThrow(
                 () -> new AssertionError("the claim script did not run: no intent under " + scopedKey));
-        assertTrue(stored.startsWith("I2|"), "an intent, not a response: " + stored);
+        assertTrue(stored.startsWith("I2|") || stored.startsWith("I3|"), "an intent, not a response: " + stored);
         return Long.parseLong(stored.split("\\|")[1]);
     }
 
@@ -246,6 +254,54 @@ class RedisTimeoutLiveTest {
             holds.release(orderId, 0L);
             System.out.printf("[F2] reserve timed out after %d ms with its script run; reserved once for order %d%n",
                     ms, orderId);
+        }
+    }
+
+    /**
+     * ADR 0020: the one-step admission (rate limit, claim, order id and reserve in one script) times out after its
+     * script ran. The client is told 503 "outcome unknown"; the key holds the complete intent with the id the script
+     * allocated and the funds are reserved for that id; the retry publishes that order once and reserves nothing
+     * more. The same as a claim and a reserve that both timed out after running, in one step.
+     */
+    @Test
+    void aOneStepAdmissionWhoseReplyCameAfterTheTimeoutIsFinishedOnceWithItsOwnOrderIdAndHold() throws Exception {
+        try (StallingProxy proxy = new StallingProxy(host, port);
+             RedisPerimeterClient direct = new RedisPerimeterClient(REDIS_URL, pending("admit"),
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY);
+             RedisPerimeterClient viaProxy = new RedisPerimeterClient(proxy.uri(), pending("admit"),
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY, FAST);
+             RedisBalanceHoldStore holds = new RedisBalanceHoldStore(REDIS_URL)) {
+            final Gateway g = new Gateway(new RedisOrderAdmission(viaProxy, 1_000, 1_000L,
+                    new RedisOrderIdAllocator(viaProxy), holds.orderSeenTtl()), direct, holds, cmd -> { }, holds);
+
+            proxy.holdReplies();
+            final ApiGatewayPipeline.HttpResponse[] first = new ApiGatewayPipeline.HttpResponse[1];
+            final long ms = timed(() -> first[0] = g.submit("k-admit"));
+            assertEquals(503, first[0].statusCode(), first[0].body());
+            assertTrue(first[0].body().startsWith("GATEWAY_STATE_UNAVAILABLE"), first[0].body());
+            assertTrue(ms >= 350L && ms < 400L + 1_500L, "answered after " + ms + " ms, command timeout 400 ms");
+
+            // The script ran: the intent with its order id, and the hold for that id. Nothing published.
+            final long orderId = intentOrderId(direct, g.scoped("k-admit"));
+            assertTrue(direct.lookup(g.scoped("k-admit"), 0L).orElseThrow().startsWith("I3|" + orderId + "|"));
+            assertEquals(new Balance(FUNDS - 20_000L, 20_000L), holds.getBalance(g.account, "USD"));
+            assertTrue(g.published.isEmpty());
+
+            proxy.releaseReplies();
+            // Nobody retries at first: the sweeper finishes it. Then the client's retry replays that outcome.
+            final PendingIntentRecovery recovery = new PendingIntentRecovery(g.pipeline, g.idempotency, Duration.ZERO,
+                    10, Duration.ofSeconds(1));
+            assertEquals(1, recovery.runOnce(System.currentTimeMillis()));
+            assertEquals(1, recovery.completedCount());
+            assertEquals(List.of(orderId), g.published.stream().map(OrderCommandMessage::orderId).toList());
+            final ApiGatewayPipeline.HttpResponse retry = g.submit("k-admit");
+            assertEquals(202, retry.statusCode(), retry.body());
+            assertEquals(orderId, retry.acceptedOrderId().orElseThrow());
+            assertEquals(1, g.published.size());
+            assertEquals(new Balance(FUNDS - 20_000L, 20_000L), holds.getBalance(g.account, "USD"), "reserved once");
+            holds.release(orderId, 0L);
+            System.out.printf("[ADR 0020] one-step admission timed out after %d ms with its script run; finished "
+                    + "once as order %d with one hold%n", ms, orderId);
         }
     }
 

@@ -35,8 +35,17 @@ class ApiGatewayPipelineTest {
     private static final Instant NOW = Instant.ofEpochSecond(1_700_000_000L);
     private static final long ACCT = 7L;
 
+    /**
+     * True to run every test of this class through the one-step admission (rate limit, claim with the order id and
+     * reserve as one atomic step, the in-memory twin of {@code admit_order.lua}): see
+     * {@link ApiGatewayPipelineOneStepAdmissionTest}.
+     */
+    boolean oneStepAdmission() {
+        return false;
+    }
+
     /** One gateway over in-memory stores, with an order log that can be told to fail. */
-    private static final class Fixture {
+    private final class Fixture {
         final JwtVerifier jwt = new JwtVerifier(SECRET);
         final AtomicInMemoryBalanceHoldStore holds = new AtomicInMemoryBalanceHoldStore();
         final InMemoryIdempotencyStore idem = new InMemoryIdempotencyStore();
@@ -52,9 +61,13 @@ class ApiGatewayPipelineTest {
 
         Fixture(final RateLimiter limiter) {
             holds.creditAvailableOnce("test-dep-1", ACCT, "USD", 100_000L);
-            gateway = new ApiGatewayPipeline(jwt, limiter, idem, new InMemoryOrderIdAllocator(),
-                    new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD)), cmd -> log.accept(cmd),
-                    Duration.ofMinutes(5));
+            final PreTradeRiskService risk = new PreTradeRiskService(holds, Map.of("BTC-USD", BTC_USD));
+            gateway = oneStepAdmission()
+                    ? new ApiGatewayPipeline(jwt, new OneStepInMemoryAdmission(limiter, idem,
+                    new InMemoryOrderIdAllocator(), holds), idem, risk, cmd -> log.accept(cmd), Duration.ofMinutes(5),
+                    ApiGatewayPipeline.DEFAULT_INTENT_TTL)
+                    : new ApiGatewayPipeline(jwt, limiter, idem, new InMemoryOrderIdAllocator(), risk,
+                    cmd -> log.accept(cmd), Duration.ofMinutes(5));
         }
 
         ApiGatewayPipeline.HttpResponse submit(final String key, final OrderCommandMessage order) {
