@@ -238,3 +238,18 @@ input keeps flowing while the output topic refuses records with a non-retriable 
 real broker rather than Kafka's `MockProducer`.
 
 Rerun: `... /d/vortex-chaos-run.sh s7c_output_rejected`.
+
+
+## Full rerun on the second-review code (2026-12-21)
+
+Every scenario plus `s7c_output_rejected`, on commit `04d6344`, after the whole reactor had passed with live
+infrastructure on the same machine: **336 checks, 2 failed.** Smoke test 72 of 72. No money invariant was
+violated in any scenario. The two failures are real findings about the deployment:
+
+| Scenario | What failed | Cause | Fix |
+| :--- | :--- | :--- | :--- |
+| s6_kill_redis | "a reconciliation pass ran after the scenario": the pass counter stayed at 19 | After Redis was killed and started again, settlement's Redis client kept connecting to the address Redis had before (`Connection refused ... redis/172.30.250.2:6379`) for over 7 minutes. Lettuce resolves through Netty's DNS resolver, which caches Docker's 600 s TTL, and the restarted container had a new address. Settlement only touches Redis for deposits and reconciliation; reconciliation swallowed the errors by design, so nothing fail-stopped until a deposit arrived 7 minutes later (then it stopped and was restarted, as designed). The gateway and risk sync recovered because they hit Redis constantly and fail-stopped quickly. | Kafka, PostgreSQL and Redis have fixed addresses on the project network, so a restarted dependency keeps its address. |
+| s9_kill_everything | `docker start` of the web container | The web container's fixed address had been handed to another container while everything was down: dynamic addresses were drawn from the whole subnet, including the fixed one. | Dynamic addresses now come only from the upper half of the subnet (`ip_range`); fixed addresses live in the lower half. |
+
+An existing local network keeps its old configuration: after pulling this change, run
+`docker compose --profile app down` (no `-v`; volumes are kept) once before `up`.
