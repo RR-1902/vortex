@@ -216,6 +216,21 @@ public final class RedisBalanceHoldStore implements BalanceHoldStore, AutoClosea
         return "0".repeat(19 - digits.length()) + digits;
     }
 
+    /**
+     * True if Redis answers {@code PING} within {@code timeout}, whatever this client's command timeout is: for a
+     * {@code /ready} that must answer quickly.
+     */
+    public boolean ping(final Duration timeout) {
+        try {
+            return "PONG".equals(connection.async().ping().get(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS));
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (final Exception e) {
+            return false;
+        }
+    }
+
     /** Status codes arrive as Redis integers, amounts as decimal strings; both become an exact {@code long}. */
     private static long asLong(final Object reply) {
         return reply instanceof Long l ? l : Long.parseLong(String.valueOf(reply));

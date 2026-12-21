@@ -55,4 +55,12 @@ class RedisConnectionSettingsTest {
             System.out.printf("[F2] silent Redis: gave up after %d ms (timeouts 1 s)%n", ms);
         }
     }
+
+    /** M3 (third review): names are resolved by the JVM (short cache), not by Netty's DNS resolver (600 s). */
+    @Test
+    void clientsResolveNamesThroughTheJvm() {
+        assertTrue(RedisConnectionSettings.sharedResources().addressResolverGroup()
+                instanceof io.netty.resolver.DefaultAddressResolverGroup,
+                "resolver: " + RedisConnectionSettings.sharedResources().addressResolverGroup());
+    }
 }
