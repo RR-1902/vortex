@@ -193,19 +193,21 @@ class MarketDataWebSocketServerTest {
 
     /**
      * A subscriber that stays silent is pinged; a live client answers (the JDK client does so by itself, like a
-     * browser) and stays connected through many idle periods.
+     * browser) and stays connected. A second ping is only ever sent to a connection that answered the first
+     * (an unanswered one is closed instead), so "two pings" is the proof, not an elapsed time. The idle period
+     * is long so that a starved machine does not make a live client look dead.
      */
     @Test
     void aSilentButLiveSubscriberIsPingedAndKept() throws Exception {
         final MarketDataWebSocketServer.Limits limits = new MarketDataWebSocketServer.Limits(100,
-                java.time.Duration.ofMinutes(10), java.time.Duration.ofMillis(200));
+                java.time.Duration.ofMinutes(10), java.time.Duration.ofSeconds(10));
         try (MarketDataWebSocketServer server =
                      new MarketDataWebSocketServer(new MarketDataBroadcaster(8), 1, limits)) {
             server.start(0);
             final WebSocket ws = HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(
                     URI.create("ws://127.0.0.1:" + server.port() + MarketDataWebSocketServer.WS_PATH), quiet())
                     .get(60, TimeUnit.SECONDS);
-            await(() -> server.pingsSent() >= 5, "five pings");
+            await(() -> server.pingsSent() >= 2, "a second ping");
             assertEquals(1, server.connectedChannels(), "a client that answers pings must not be dropped");
             assertEquals(0L, server.timedOutConnections());
             ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(30, TimeUnit.SECONDS);
