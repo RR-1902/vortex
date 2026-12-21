@@ -98,7 +98,9 @@ class RiskHoldSyncConsumerTest {
         assertEquals(1L, consumer.appliedCount(), "only trade 1 was applied");
         assertEquals(new Balance(0L, 900L), store.getBalance(BUYER, "USD"), "trades 3 and 4 moved nothing");
         assertEquals(new Balance(100L, 0L), store.getBalance(SELLER, "USD"));
-        assertNull(kafka.committed(Set.of(EVENTS)).get(EVENTS), "nothing may be committed past the gap");
+        // ADR 0020: the poll is applied as one batch; what was applied before the gap is committed, nothing past it.
+        assertEquals(1L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset(),
+                "committed up to the gap (trade 1 only), nothing past it");
         assertFalse(consumer.ready());
     }
 
@@ -128,7 +130,7 @@ class RiskHoldSyncConsumerTest {
         assertTrue(e.getMessage().contains("TRADE ID REUSED"), e.getMessage());
         assertEquals(1L, consumer.appliedCount());
         assertEquals(new Balance(0L, 900L), store.getBalance(BUYER, "USD"), "the reissued trade moved nothing");
-        assertNull(kafka.committed(Set.of(EVENTS)).get(EVENTS));
+        assertEquals(1L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset(), "trade 1 only");
     }
 
     /** Below the mark is counted on its own (a replay, or trade ids issued again before they reach the mark). */
@@ -173,6 +175,122 @@ class RiskHoldSyncConsumerTest {
                 assertInstanceOf(BalanceLimitExceededException.class, consumer.failure());
         assertTrue(e.getMessage().contains("NOT applied"), e.getMessage());
         assertEquals(new Balance(0L, 1_000L), store.getBalance(BUYER, "USD"));
+    }
+
+    /** ADR 0020: a poll's records reach the store as one call, not one call per record. */
+    @Test
+    void aPollIsAppliedWithOneStoreCall() {
+        fundAndHold();
+        final java.util.concurrent.atomic.AtomicInteger batches = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger events = new java.util.concurrent.atomic.AtomicInteger();
+        final BalanceHoldStore counting = new Delegating(store) {
+            @Override
+            public List<SyncOutcome> applyInOrder(final List<? extends SyncEvent> list) {
+                batches.incrementAndGet();
+                events.addAndGet(list.size());
+                return super.applyInOrder(list);
+            }
+        };
+        deliver(trade(1), trade(2), cancelled(777L, BUYER), trade(3), cancelled(BUY_ORDER, BUYER));
+        final RiskHoldSyncConsumer consumer = run(counting, 5);
+
+        assertNull(consumer.failure());
+        assertEquals(1, batches.get(), "one call for the poll");
+        assertEquals(5, events.get());
+        assertEquals(new Balance(700L, 0L), store.getBalance(BUYER, "USD"), "three trades of 100, then the rest released");
+        assertEquals(5L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset());
+    }
+
+    /**
+     * ADR 0020: the store stops at the first refused event of a poll. The records before it (events and records that
+     * change nothing here alike) are applied and committed; the refused one and everything after it are neither.
+     */
+    @Test
+    void aRefusalInTheMiddleOfAPollCommitsExactlyTheRecordsBeforeIt() {
+        fundAndHold();
+        final byte[] ignored = VortexWireCodec.encodeOrderLifecycle(new OrderLifecycleMessage("sym-1-seq-8-ord-5-NEW",
+                5L, BUYER, BTC_USD.symbolId(), "BUY", "NEW", "NONE", 100L, 10L, 0L, 10L, 1L, 8L));
+        deliver(trade(1), ignored, trade(2), trade(4), cancelled(BUY_ORDER, BUYER), trade(5));
+        final RiskHoldSyncConsumer consumer = run(store, 6);
+
+        final TradeGapException gap = assertInstanceOf(TradeGapException.class, consumer.failure());
+        assertEquals((1L << 40) | 4L, gap.tradeId());
+        assertEquals(3L, consumer.appliedCount(), "trade 1, the NEW event, trade 2");
+        assertEquals(3L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset(), "exactly the three records before the gap");
+        assertEquals(new Balance(0L, 800L), store.getBalance(BUYER, "USD"), "the release after the gap did not happen");
+    }
+
+    /**
+     * ADR 0020: a poll that was partly applied (the consumer stopped, or its commit was lost) is delivered again from
+     * an earlier offset. What was applied is found applied; the rest is applied once; the store ends exactly where a
+     * store that saw every event once ends.
+     */
+    @Test
+    void aPartlyAppliedPollDeliveredAgainIsAppliedOnce() {
+        fundAndHold();
+        deliver(trade(1), cancelled(SELL_ORDER, SELLER), trade(3));
+        final RiskHoldSyncConsumer first = run(store, 3);
+        assertInstanceOf(TradeGapException.class, first.failure());
+
+        // After the restart the log is read from offset 0 again (as if the commit of the first two had been lost),
+        // and the missing trade is there now.
+        final MockConsumer<String, byte[]> again = new MockConsumer<>("none");
+        final byte[][] log = {trade(1), cancelled(SELL_ORDER, SELLER), trade(2), trade(3)};
+        again.schedulePollTask(() -> {
+            again.updateBeginningOffsets(Map.of(EVENTS, 0L));
+            again.updateEndOffsets(Map.of(EVENTS, (long) log.length));
+            again.rebalance(List.of(EVENTS));
+            again.seek(EVENTS, 0L);
+            for (int i = 0; i < log.length; i++) {
+                again.addRecord(new ConsumerRecord<>(EVENTS.topic(), 0, i, "BTC-USD", log[i]));
+            }
+        });
+        final RiskHoldSyncConsumer second = new RiskHoldSyncConsumer(again, TOPICS, store,
+                Map.of(BTC_USD.symbolId(), BTC_USD));
+        assertTimeoutPreemptively(LIMIT, () -> {
+            final Thread loop = new Thread(second, "risk-sync-test-again");
+            loop.start();
+            while (second.appliedCount() < log.length && second.failure() == null && loop.isAlive()) {
+                Thread.sleep(2L);
+            }
+            second.stop();
+            loop.join();
+        });
+        assertNull(second.failure());
+        assertEquals(1L, second.tradesAlreadyAppliedCount(), "trade 1 was applied by the first run");
+
+        final AtomicInMemoryBalanceHoldStore once = new AtomicInMemoryBalanceHoldStore();
+        assertTrue(once.creditAvailableOnce("d-usd", BUYER, "USD", 1_000L));
+        assertTrue(once.creditAvailableOnce("d-btc", SELLER, "BTC", 10L));
+        once.reserve(BUY_ORDER, BUYER, "USD", 1_000L);
+        once.reserve(SELL_ORDER, SELLER, "BTC", 10L);
+        once.applyInOrder(List.of(
+                new BalanceHoldStore.SyncEvent.Trade(1, (1L << 40) | 1L, BUY_ORDER, SELL_ORDER, BUYER, SELLER, "USD", "BTC", 100L, 1L),
+                new BalanceHoldStore.SyncEvent.Release(SELL_ORDER),
+                new BalanceHoldStore.SyncEvent.Trade(1, (1L << 40) | 2L, BUY_ORDER, SELL_ORDER, BUYER, SELLER, "USD", "BTC", 100L, 1L),
+                new BalanceHoldStore.SyncEvent.Trade(1, (1L << 40) | 3L, BUY_ORDER, SELL_ORDER, BUYER, SELLER, "USD", "BTC", 100L, 1L)));
+        for (final long account : new long[]{BUYER, SELLER}) {
+            for (final String asset : new String[]{"USD", "BTC"}) {
+                assertEquals(once.getBalance(account, asset), store.getBalance(account, asset), account + " " + asset);
+            }
+        }
+    }
+
+    /** A record that cannot be applied at all stops the loop at it; the records before it are applied and committed. */
+    @Test
+    void anUnreadableRecordStopsTheLoopAfterTheRecordsBeforeIt() {
+        fundAndHold();
+        final long foreign = (99L << 40) | 1L;
+        final byte[] unknownSymbol = VortexWireCodec.encodeTradeExecuted(new TradeExecutedMessage("sym-99-trade-" + foreign,
+                foreign, 99, BUY_ORDER, SELL_ORDER, BUYER, SELLER, SELL_ORDER, BUY_ORDER, 100L, 1L, "BUY", 1L, 1L));
+        deliver(trade(1), unknownSymbol, trade(2));
+        final RiskHoldSyncConsumer consumer = run(store, 3);
+
+        final IllegalStateException e = assertInstanceOf(IllegalStateException.class, consumer.failure());
+        assertTrue(e.getMessage().contains("no SymbolConfig for symbolId 99"), e.getMessage());
+        assertEquals(1L, consumer.appliedCount());
+        assertEquals(1L, kafka.committed(Set.of(EVENTS)).get(EVENTS).offset());
+        assertEquals(new Balance(0L, 900L), store.getBalance(BUYER, "USD"), "trade 2 was not applied");
     }
 
     /** Forwards everything; a test overrides the one call it wants to break. */
