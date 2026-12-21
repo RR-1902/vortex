@@ -173,6 +173,7 @@ open per server. These are JVM system properties set at start-up; override them 
 | `vortex_gateway_order_id_warnings_total` | gateway | the gateway logged a WARN about either of the two |
 | `vortex_gateway_order_log_ready` | gateway | 1 if the order log took the last recent write (or answers the probe); 0 makes `/ready` 503 |
 | `vortex_gateway_intents_resumed_total`, `..._recovered_total`, `..._resume_failures_total`, `vortex_gateway_intent_sweep_errors_total` | gateway | the recovery sweeper at work. Non-zero `resumed` after a gateway crash or a Kafka outage is expected |
+| `vortex_gateway_response_store_failures_total` | gateway | final responses the gateway sent to Redis without waiting (ADR 0020) that Redis did not confirm. Each leaves its intent pending; the sweeper finishes it with the same outcome. Rises with Redis outages; rising otherwise, look at the gateway log and Redis |
 | `vortex_gateway_demo_sessions_total`, `vortex_gateway_deposits_published_total` | gateway | funds entering through this gateway |
 | `vortex_gateway_order_view_accounts`, `vortex_gateway_order_view_events_total` | gateway | the in-memory order view; resets to 0 on restart by design |
 | `vortex_market_data_caught_up`, `..._diffs_applied_total`, `..._connected_clients`, `..._broadcast_messages_total` | market-data | 1 when the books are current; WebSocket fan-out |
@@ -388,7 +389,10 @@ under "Not rebuilt" above.
 or `vortex_gateway_intent_sweep_errors_total` rises.
 
 An intent is a request that was accepted into the idempotency store but not finished: funds may be reserved,
-the order may or may not be in the log. The sweeper resumes every intent older than
+the order may or may not be in the log. (Since ADR 0020 the gateway claims the key, allocates the order id and
+reserves the funds in one script, and new intents are `I3|<orderId>|...`; the earlier `I2|` form is still read.
+An intent also stays pending when its final response could not be stored, which the gateway no longer waits
+for: `vortex_gateway_response_store_failures_total`. The sweeper finishes those with the same outcome.) The sweeper resumes every intent older than
 `VORTEX_INTENT_STALE_SECONDS` through the same path a client retry takes, so it normally clears them by
 itself. It cannot while the thing it needs is down:
 
@@ -497,7 +501,9 @@ the last trade applied is 1099511631875 and the next one delivered is 1099511631
 **Why it stops:** a symbol's trades are numbered consecutively and Redis keeps the last id it applied. A trade
 further ahead than "last + 1" means trades in between never reached Redis. If it were applied, the mark would
 move past them and they would be skipped as "already applied" when they do arrive: wrong balances, silently,
-for ever. So it is refused and the consumer stops at it, without committing.
+for ever. So it is refused and the consumer stops at it, without committing it. (Risk sync applies each poll
+with one script call, ADR 0020: the records of the poll before the refused one were applied, and their offsets
+are committed before it stops; the refused record and everything after it are not.)
 
 **Which of the three causes:**
 

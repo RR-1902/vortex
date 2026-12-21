@@ -52,7 +52,9 @@ What `appendfsync always` protects against: a crash of the Redis process or of t
 volume being lost, an older copy being restored, `FLUSHALL`, or a disk that lies about fsync. **A lost Redis is
 still not rebuildable by a tool** (runbook 6.3): balances can be copied from the ledger, holds from
 `order_holds`, but idempotency keys and the deposit event-id bindings cannot. The cost is one fsync per script;
-not measured on this machine (it is shared and loaded, and no timing from it is a benchmark).
+not measured on this machine (it is shared and loaded, and no timing from it is a benchmark). *Amended (ADR 0020): measured on a
+quiet machine: about 4.6 ms per script, waited for five times in series per order (p50 54–59 ms); the request
+path and risk sync now make one waited-for script per request and per poll.*
 
 ### 3. M3: the engine aborts its producer at the first failed send
 ADR 0012 made a failed send fatal and sticky for the *engine*. It did not stop the *producer*: records sent
@@ -129,6 +131,9 @@ so it needs one). Cost: one more Redis read per new order.
 
 - *Allocate inside the claim script* — **Rejected**: the intent embeds the wire-encoded command with its id;
   the script would have to build it.
+  *Amended (ADR 0020): now done, without the script building the command: the intent is
+  `I3|<orderId>|<cap>|<fingerprint>|<command with id 0>`, written atomically with the id, and decoding puts the id
+  into the command.*
 
 **(b) The timeouts are checked against the window at a configured maximum rate.** `VORTEX_MAX_ORDER_RATE`
 (default 8,000). The gateway refuses to start unless `VORTEX_INTENT_STALE_SECONDS` + sweep period (1 s) +

@@ -159,6 +159,9 @@ across gateway instances. `SlidingWindowRateLimiter` remains for the single-node
   without releasing its hold. The sequence now heals itself instead of having to be protected.*
 - **Four more Redis round trips per order** on the distributed path (rate limit, `INCR`, claim and complete,
   on top of the existing reserve). Not yet measured end to end; see open items.
+  *Amended (ADR 0020): measured, and removed: with `appendfsync always` each was an fsync waited for in turn
+  (p50 54–59 ms per request). Rate limit, lookup, order id, claim and reserve are now one script
+  (`admit_order.lua`, intents `I3|<orderId>|…`), and the completion is not waited for.*
 - API changes for clients: `orderId` and `accountId` in a new-order request are ignored; a replay returns the
   original status (202 / 422), not `200 DUPLICATE_REPLAY`; HTTP bodies and errors are JSON;
   `DELETE /v1/orders/{orderId}` cancels.
