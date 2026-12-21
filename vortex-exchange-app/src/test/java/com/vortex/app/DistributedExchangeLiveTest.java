@@ -357,7 +357,9 @@ class DistributedExchangeLiveTest {
                     t.ordersDlq(), t.settlementEvents(), t.fundsCommands())) {
                 list.add(new NewTopic(name, 3, (short) 1));
             }
-            admin.createTopics(list).all().get(30, TimeUnit.SECONDS);
+            // Generous: on a shared broker that already carries hundreds of partitions, creating 21 more has been
+            // seen to take longer than 30 s. This is a set-up step, not something the test measures.
+            admin.createTopics(list).all().get(5, TimeUnit.MINUTES);
         }
     }
 
