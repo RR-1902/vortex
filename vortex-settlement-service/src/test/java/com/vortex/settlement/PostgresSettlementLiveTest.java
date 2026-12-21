@@ -44,6 +44,21 @@ class PostgresSettlementLiveTest {
                 System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
                 System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 16);
         repo = new PostgresSettlementRepository(ds);
+        applySchema(); // re-runnable; the database may predate tables and columns this version needs
+    }
+
+    private static void applySchema() {
+        try (java.io.InputStream in = PostgresSettlementRepository.class.getResourceAsStream("/schema.sql");
+             Connection c = ds.getConnection(); java.sql.Statement st = c.createStatement()) {
+            final String sql = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            for (final String stmt : sql.replaceAll("(?m)--.*$", "").split(";")) {
+                if (!stmt.isBlank()) {
+                    st.execute(stmt);
+                }
+            }
+        } catch (final java.io.IOException | SQLException e) {
+            throw new IllegalStateException("could not apply schema.sql", e);
+        }
     }
 
     @AfterAll
