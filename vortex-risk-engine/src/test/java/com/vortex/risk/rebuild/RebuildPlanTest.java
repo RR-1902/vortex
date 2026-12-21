@@ -183,6 +183,21 @@ class RebuildPlanTest {
         assertFalse(RebuildPlan.of(wrong, SETTINGS).consistent());
     }
 
+    /** order_id.lua continues the sequence in Lua numbers: a floor at or above 2^53 could not be continued exactly. */
+    @Test
+    void anOrderIdTheSequenceCouldNotContinueExactlyIsRefused() {
+        final LedgerState s = sound();
+        final RebuildPlan plan = RebuildPlan.of(new LedgerState(s.accounts(), s.openHolds(), s.symbols(),
+                s.depositEventIds(), 1L << 53, 2L, List.of()), SETTINGS);
+        assertEquals(1, plan.inconsistencies().size(), plan.inconsistencies().toString());
+        assertTrue(plan.inconsistencies().get(0).contains("not below 2^53"));
+        final RebuildPlan justBelow = RebuildPlan.of(new LedgerState(s.accounts(), s.openHolds(), s.symbols(),
+                s.depositEventIds(), (1L << 53) - 10L, 2L, List.of()), new RebuildPlan.Settings(NOW, TTL, "seq", null,
+                1_000L));
+        assertTrue(justBelow.consistent());
+        assertEquals((1L << 53) - 1L, justBelow.orderIdFloor(), "a margin never takes the floor to 2^53");
+    }
+
     @Test
     void paddedIsWhatApplyTradeStores() {
         assertEquals("0000000000000000001", RebuildPlan.padded(1L));

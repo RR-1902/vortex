@@ -62,10 +62,18 @@ public final class LedgerReader {
             + "FROM trades WHERE symbol_id = ANY (?) GROUP BY symbol_id";
     private static final String DEPOSITS_SQL =
             "SELECT event_id FROM processed_events WHERE event_type = 'DEPOSIT'%s ORDER BY event_id";
+    /**
+     * The highest order id anywhere in the ledger: hold rows, both order columns of trades, and the order ids
+     * inside the hold and release event ids ({@code sym-<symbolId>-hold-<orderId>},
+     * {@code sym-<symbolId>-release-<orderId>}): a release is recorded even for an order that never got a hold
+     * row. As {@code NUMERIC}, so a damaged id cannot overflow the query; the planner checks the range.
+     */
     private static final String HIGHEST_IDS_SQL = "SELECT GREATEST("
-            + "(SELECT COALESCE(MAX(order_id), 0) FROM order_holds), "
-            + "(SELECT COALESCE(MAX(buy_order_id), 0) FROM trades), "
-            + "(SELECT COALESCE(MAX(sell_order_id), 0) FROM trades)), "
+            + "(SELECT COALESCE(MAX(order_id), 0)::numeric FROM order_holds), "
+            + "(SELECT COALESCE(MAX(buy_order_id), 0)::numeric FROM trades), "
+            + "(SELECT COALESCE(MAX(sell_order_id), 0)::numeric FROM trades), "
+            + "(SELECT COALESCE(MAX(substring(event_id from '-(?:hold|release)-([0-9]{1,19})$')::numeric), 0) "
+            + "FROM processed_events WHERE event_id ~ '^sym-[0-9]+-(hold|release)-[0-9]{1,19}$')), "
             + "(SELECT COALESCE(MAX(account_id), 0) FROM accounts WHERE account_id < 9007199254740992)";
     /** The ledger's own drift check (the settlement service's reconciliation runs the same). */
     private static final String DRIFT_SQL = "SELECT a.account_id, a.asset, (a.available + a.locked), "
@@ -170,7 +178,7 @@ public final class LedgerReader {
         final long highestAccountId;
         try (PreparedStatement ps = conn.prepareStatement(HIGHEST_IDS_SQL); ResultSet rs = ps.executeQuery()) {
             rs.next();
-            highestOrderId = rs.getLong(1);
+            highestOrderId = rs.getBigDecimal(1).min(BigDecimal.valueOf(Long.MAX_VALUE)).longValueExact();
             highestAccountId = rs.getLong(2);
         }
 

@@ -18,7 +18,8 @@ import java.util.Objects;
  * @param depositEventIds   every deposit event the ledger applied ({@code processed_events} of type
  *                          {@code DEPOSIT}), in scope
  * @param highestOrderId    the highest order id anywhere in the ledger ({@code order_holds}, both order columns
- *                          of {@code trades}); 0 if none
+ *                          of {@code trades}, the order ids in hold and release event ids of
+ *                          {@code processed_events}); 0 if none
  * @param highestAccountId  the highest account id below 2^53 (ids above that would not be exact in JSON); 0 if
  *                          none
  * @param drift             accounts whose {@code available + locked} is not the sum of their ledger entries,

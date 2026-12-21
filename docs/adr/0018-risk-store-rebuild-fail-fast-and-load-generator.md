@@ -38,7 +38,7 @@ four plain `SELECT`s over `java.sql`.
 | `ordseen:<orderId>` = `R\|account\|asset\|original` | open holds only, with the TTL the lost tombstone had left (7 days from `order_holds.created_at`); one that would have expired is not written |
 | `risk:last-trade` field `<symbolId>` = 19-digit trade id | `MAX(trade_id)` per configured symbol, ids of the engine's form `(symbolId << 40) \| n` only |
 | `credited:<eventId>` = `1`, permanent | `processed_events` of type `DEPOSIT` |
-| `vortex:order-seq`, `vortex:demo-account-seq` | raised (never lowered) to the highest order id in `order_holds` and `trades`, and to the highest account id below 2^53 |
+| `vortex:order-seq`, `vortex:demo-account-seq` | raised (never lowered) to the highest order id in `order_holds`, `trades` and the hold and release event ids of `processed_events` (a release is recorded even for an order that never got a hold row), and to the highest account id below 2^53. An order id at or above 2^53 is an inconsistency: `order_id.lua` continues the sequence in Lua numbers |
 
 Tombstones of *finished* orders are not rebuilt, and that is not a loss: a tombstone only answers a reserve for an
 id that was used before, and after a loss nothing reserves such an id (no intent survives to be resumed; every
@@ -57,6 +57,30 @@ holds in every transaction. If they disagree, the rebuild **refuses**, exit 2, a
 - **Chosen:** either way the ledger itself is wrong, and a person has to find out why. The same refusal covers
   holds without an account row, drift, and amounts Redis cannot hold (beyond 64 bits, or `available + locked`
   above `AmountLimits.MAX_ACCOUNT_BALANCE`).
+
+**Checked against the scripts that will read the rebuilt keys** (a review of the money path, recorded because
+each is a way the rebuild could be wrong without any test noticing):
+
+- *`original` is what an idempotent re-reserve compares.* `reserve_balance.lua` answers `DUPLICATE_IDEMPOTENT`
+  only when the hold's `original` equals the amount the resumed request reserves, as a string. That amount is the
+  gateway's: `price x quantity` for a limit buy, `quantity` for a sell, the cap for a market buy. The engine's
+  `ORDER_HOLD` carries the same amount (a market buy's price field is its cap), the ledger locks it and subtracts
+  exactly `price x quantity` or `quantity` per trade, so `remaining + spent` is that amount, and `toPlainString()`
+  of a scale-0 `NUMERIC` is the canonical string the script compares.
+- *The rebuilt tombstones cannot mislead a resume.* They are written only for open holds, and while a hold exists
+  `reserve_balance.lua` decides on the hold and never reads the tombstone. Once that order finishes, the tombstone
+  answers `ALREADY_PROCESSED` for its own reservation, which is the truth: the order reached the engine (the
+  ledger has its hold). `ORDER_ID_CONFLICT` would need a second reservation under the same id with a different
+  account, asset or amount, which only a second intent for that id could ask for, and ids are issued once. An
+  intent whose order never reached the log has no tombstone written for it, so a surviving one (a partial loss
+  rebuilt with `--force`) would reserve and publish, which creates the order it was always going to create.
+- *The order-id floor is above every id the engine can have seen*, see the table above.
+- *A gateway reserve that timed out after it ran (decision 2) is never reserved again.* The resumed request carries
+  the same command, hence the same order id and amount, and the script decides once per order id: the hold it
+  finds answers `DUPLICATE_IDEMPOTENT`, a hold already spent or released answers through its tombstone. Two
+  gateways resuming one intent at once run the script one after the other in Redis; whichever comes second finds
+  the first one's hold. With commands refused while disconnected, the timed-out command cannot be sent later
+  from a queue either.
 
 Not refused, but reported: a symbol whose trade count is below the number of its highest trade (trade ids missing
 from the ledger, which does not check for gaps: ADR 0017 open item), and trades under a symbol id whose id does not

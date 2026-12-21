@@ -192,6 +192,8 @@ public final class RebuildPlan {
     private record AccountAsset(long accountId, String asset) {
     }
 
+    /** 2^53: the order-id sequence is kept below it so that {@code order_id.lua}'s arithmetic stays exact. */
+    static final long MAX_EXACT_ID = 1L << 53;
     private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
     private static final BigDecimal MAX_BALANCE = BigDecimal.valueOf(AmountLimits.MAX_ACCOUNT_BALANCE);
 
@@ -313,8 +315,12 @@ public final class RebuildPlan {
 
         int floors = 0;
         long orderFloor = 0L;
-        if (ledger.highestOrderId() > 0L) {
-            orderFloor = Math.addExact(ledger.highestOrderId(), settings.orderIdMargin());
+        if (ledger.highestOrderId() >= MAX_EXACT_ID) {
+            // order_id.lua computes max(current + 1, floor) in Lua numbers: exact only below 2^53.
+            bad.add("the highest order id in the ledger, " + ledger.highestOrderId() + ", is not below 2^53: the "
+                    + "order-id sequence cannot continue above it exactly (order_id.lua)");
+        } else if (ledger.highestOrderId() > 0L) {
+            orderFloor = Math.min(MAX_EXACT_ID - 1L, Math.addExact(ledger.highestOrderId(), settings.orderIdMargin()));
             writes.add(new FloorWrite(settings.orderSequenceKey(), orderFloor));
             floors++;
         }
