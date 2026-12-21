@@ -20,7 +20,8 @@ import java.util.List;
  */
 public final class LedgerSchema {
     static final List<String> TABLES =
-            List.of("accounts", "trades", "ledger_entries", "processed_events", "order_holds");
+            List.of("accounts", "trades", "ledger_entries", "processed_events", "order_holds", "deposits",
+                    "consumer_topics");
     /** Serialises concurrent installers (two settlement instances starting at once). Any constant works. */
     private static final long ADVISORY_LOCK_ID = 0x564F52544558L; // "VORTEX"
 
