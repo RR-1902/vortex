@@ -10,6 +10,8 @@ Vortex matches limit and market orders with strict price-time priority on a sing
 
 It is a study project, not a production exchange. [What is not production-grade](#what-is-not-production-grade) is listed plainly below.
 
+> **Status (2026-12-21):** work paused. What is done, what is measured but not yet verified, and what is left is in [docs/STATUS.md](docs/STATUS.md).
+
 ## What you can do with it
 
 | You want to | Do this |

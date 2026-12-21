@@ -327,4 +327,20 @@ judges each scenario independently of the load generator ([docs/CHAOS.md](CHAOS.
 **State at the end of this section:** 442 JVM tests, 0 failures, 0 skipped with live infrastructure; 148
 frontend tests; smoke test 72/72; every chaos scenario passes.
 
-<!-- Sections 11+ are appended as each piece of work lands. -->
+## 11. Quiet-machine benchmarks, a throughput pass, and a pause (2026-12-21)
+
+- **The final merged code, on a quiet 24-thread machine:**
+  - The matching core runs at 4.64M orders/s (median of 5).
+  - End to end, the exchange tops out at 516–553 requests/s with every request taking about 55–60 ms even at low
+    load.
+  - The cause is `appendfsync always` (ADR 0017): each Redis write is an fsync, the gateway did several per order,
+    and risk sync did one per event.
+- **A throughput pass** (branch `wip/throughput-adr-0020`, ADR 0020 there):
+  - one Redis script call per poll of settlement events in risk sync;
+  - one Redis script for rate limit, key claim, order id and reserve at the gateway.
+  - Measured on the same quiet machine: the ceiling went from 556 to 2,060 requests/s (1,030 new orders/s) and
+    p50 latency from 58 to 11 ms, with every money invariant holding. Settlement became the next bottleneck.
+  - Its full test and chaos verification had not finished, so it is not merged.
+- **Paused** at the owner's request with everything pushed; [STATUS.md](STATUS.md) lists what is left.
+
+<!-- Sections 12+ are appended as each piece of work lands. -->
