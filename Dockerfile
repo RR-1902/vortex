@@ -24,6 +24,8 @@ USER vortex
 WORKDIR /var/lib/vortex
 # Generational ZGC keeps pauses off the matching thread; the heap follows the container's memory limit.
 # nodelay: the JDK HTTP server otherwise pays Nagle + delayed ACK (~40 ms) on every kept-alive response.
-ENV JAVA_OPTS="-XX:+UseZGC -XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError -Dsun.net.httpserver.nodelay=true"
+# DNS answers are cached for 5 s, not for the record's TTL: a container that comes back at another address is
+# reachable again within seconds (ADR 0018, third review M3).
+ENV JAVA_OPTS="-XX:+UseZGC -XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError -Dsun.net.httpserver.nodelay=true -Dsun.net.inetaddr.ttl=5 -Dsun.net.inetaddr.negative.ttl=1"
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -cp '/app/lib/*' \"$@\"", "--"]
 CMD ["com.vortex.app.service.GatewayServiceMain"]

@@ -5,6 +5,8 @@ import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.SocketOptions;
 import io.lettuce.core.TimeoutOptions;
+import io.lettuce.core.resource.ClientResources;
+import io.lettuce.core.resource.DefaultClientResources;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -61,6 +63,24 @@ public record RedisConnectionSettings(Duration connectTimeout, Duration commandT
         }
     }
 
+    /**
+     * The resources every client shares: event loops, and <b>the JVM's own name resolver</b> instead of Netty's
+     * DNS resolver (third review M3). Netty's resolver caches an answer for the record's TTL, 600 seconds for
+     * Docker's embedded DNS, so a Redis that comes back at another address (a recreated container, a failover)
+     * stays unreachable for up to ten minutes after it is up. The JVM resolver follows
+     * {@code networkaddress.cache.ttl} (the services set it to a few seconds at start, and the image sets
+     * {@code -Dsun.net.inetaddr.ttl}). Created on first use; never shut down (it lives as long as the process).
+     */
+    public static ClientResources sharedResources() {
+        return Shared.RESOURCES;
+    }
+
+    private static final class Shared {
+        static final ClientResources RESOURCES = DefaultClientResources.builder()
+                .addressResolverGroup(io.netty.resolver.DefaultAddressResolverGroup.INSTANCE)
+                .build();
+    }
+
     /** The same settings with other timeouts. */
     public RedisConnectionSettings withTimeouts(final Duration connect, final Duration command) {
         return new RedisConnectionSettings(connect, command, rejectWhileDisconnected);
@@ -74,7 +94,7 @@ public record RedisConnectionSettings(Duration connectTimeout, Duration commandT
     public RedisClient newClient(final String redisUri) {
         final RedisURI uri = RedisURI.create(redisUri);
         uri.setTimeout(commandTimeout);
-        final RedisClient client = RedisClient.create(uri);
+        final RedisClient client = RedisClient.create(sharedResources(), uri);
         client.setOptions(ClientOptions.builder()
                 .autoReconnect(true)
                 .socketOptions(SocketOptions.builder().connectTimeout(connectTimeout).build())

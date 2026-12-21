@@ -26,6 +26,16 @@ public final class Startup {
     private static final long FIRST_DELAY_MILLIS = 500L;
     private static final long MAX_DELAY_MILLIS = 10_000L;
 
+    /** Seconds a resolved host name is cached by the JVM (a service's peers may come back at another address). */
+    static final String DNS_CACHE_SECONDS = "5";
+
+    static {
+        // Must be set before the first lookup to take effect; the image also passes -Dsun.net.inetaddr.ttl, which
+        // the JVM reads at the same point, in case anything resolved a name before this class was loaded.
+        java.security.Security.setProperty("networkaddress.cache.ttl", DNS_CACHE_SECONDS);
+        java.security.Security.setProperty("networkaddress.cache.negative.ttl", "1");
+    }
+
     private final CountDownLatch mainFinished = new CountDownLatch(1);
     private volatile boolean stopping;
 
