@@ -143,7 +143,6 @@ How to read these: the matching core is three to four orders of magnitude faster
 - **`orderbook.diffs` grows without bound** (the book view is rebuilt from it); compaction keyed by price level is the fix.
 - **Snapshots are taken on the matching thread.**
 - **Order-id sequence assumes under 8,000 ids/s on average**, and a command re-published more than about two minutes behind newer orders is rejected as stale (its hold is released; nothing is lost).
-- **The broker's data volume in the compose file has not been exercised** by recreating the broker.
 - **Not verified:** multi-symbol and gRPC against the running stack; Prometheus and Grafana live; the site in Safari, Firefox or on a real phone.
 - **CI is new:** the jobs for the live tests, the frontend and the image builds (`.github/workflows/ci.yml`) and the Pages deploy (`pages.yml`, needs Settings → Pages → Source set to "GitHub Actions") were added with this work; treat their first runs as their test.
 

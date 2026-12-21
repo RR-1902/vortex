@@ -222,4 +222,54 @@ What the load runs show about the design: the matching engine kept up with zero 
 backlog of up to 4,912 events and took 26–36 s to drain. Sustained throughput is bounded by the ledger and by the
 gateway's per-order round trips, exactly as the initial review predicted (finding 7), not by the matching core.
 
-<!-- Sections 8+ are appended as each piece of work lands. -->
+## 8. Second independent review, CI's first runs, and a second machine (2026-12-21)
+
+**Second review.** A reviewer that had read none of it went through the code written after the first review:
+the service entry points and HTTP API, the first review's fixes, the deployment files and the live frontend
+client. It could not create or lose money on the default single-symbol setup, and the Lua arithmetic, the
+idempotency fingerprint, the lock order and the durability barrier held up to re-derivation. What did not:
+
+| # | Severity | Finding | Status |
+| - | :--- | :--- | :--- |
+| S1 | High | Kafka, PostgreSQL, Redis, Prometheus and Grafana were published on all interfaces; Redis and Kafka have no authentication, so anyone who could reach the host could write a balance or a deposit. The README claimed loopback only. | Fixed: every port is loopback only. |
+| S2 | Medium | Redis fsynced once a second while Kafka offsets were committed against its contents: a host crash could lose holds and credits that would never be replayed. | Mitigated: `appendfsync always`. A lost Redis is still not rebuildable. |
+| S3 | Medium | A failed engine send could leave a gap in the trade stream that the risk store's high-water mark then skips for ever. | In progress |
+| S4 | Medium | The replay-window bound was stated the wrong way round ("at least 131 s"; it is at most, and less under load). | In progress |
+| S5 | Medium | Multi-symbol catalogs were accepted with inconsistent units for a shared asset, and with two symbols on one partition. | In progress |
+| S6 | Medium | Market data served a half-rebuilt book as live after a restart; a snapshot could be torn inside one command. | In progress |
+| S7 | Medium | `/ready` reported ready when it was not; no database timeouts, so a held row lock stalled settlement silently. | In progress |
+| S8 | Medium | A very large admin deposit overflowed a 64-bit counter in Redis and crash-looped settlement. | In progress |
+| S9 | Medium/Low | Unbounded growth an authenticated account could cause; spoofable rate-limit key; placeholder secrets accepted; the admin endpoint reachable through the web proxy; about ten statements in the runbook and ADR 0015 the code did not back. | In progress |
+
+**CI found a real defect on its first runs.** With the `workflow` scope available, the new jobs were installed
+(unit, live infrastructure, frontend, image builds). The live job failed two runs out of three, always in the
+test that checks the order-id sequence never reissues an id after Redis loses its counter. On the slow laptop it
+had always passed. The cause was in the claim, not the test: the sequence restarts from the clock in
+milliseconds, so two restarts inside one millisecond return the same id. Any real loss takes far longer than a
+millisecond, but "never" was false at clock granularity. The guarantee is being restated precisely and the test
+made deterministic.
+
+**A secret scanner flagged the pull request.** No real secret is in the repository: `.env` is not tracked and
+none of its values appears in any tracked file or commit (checked by searching history for each value). What
+the repository does contain are test signing keys and placeholders. The CI file's literal throwaway passwords
+were replaced with credentials generated per run.
+
+**The laptop's Docker Desktop stopped** during this work (backend exit status 143, cause unknown; its system
+drive had under 2 GB free). It was restarted, the same infrastructure containers were started again, and the
+agent that had been blocked resumed from committed work.
+
+**A second machine.** The owner made another PC available (24 threads; this project capped at 8 CPUs and about
+6 GB there, shared with another project's jobs). On a clean stack there, built from this branch with the
+default topic names for the first time:
+
+- Smoke test: 71 of 71.
+- The broker's data volume, untested until now: the Kafka container was replaced (new container id) and the
+  topic list and the end offsets of `orders.inbound` were identical before and after; the smoke test passed
+  again afterwards.
+
+Mistakes made getting there, for the record: the first start failed because Docker's compose plugin is not
+found through a separate config directory until it is listed there; the second because a file copy had failed
+and its error output had been discarded; the third because port 5432 was already taken on that machine.
+Nothing ran uncapped in between: each attempt stopped before starting a container.
+
+<!-- Sections 9+ are appended as each piece of work lands. -->
