@@ -39,6 +39,18 @@ public interface IdempotencyStore {
     void complete(String key, String responsePayload, Duration responseTtl, long nowMillis);
 
     /**
+     * {@link #complete}, without the caller waiting for the store to confirm it (ADR 0020). Nothing depends on the
+     * response being stored before the client hears it: until it is, the key still holds the intent, and a retry
+     * or the recovery sweeper resuming that intent arrives at the same response (the reserve decides once per order
+     * id, the engine drops a second copy of the command). That is also why a failed {@link #complete} has always
+     * been ignored. A store may therefore send it and return; this default waits.
+     */
+    default void completeWithoutWaiting(final String key, final String responsePayload, final Duration responseTtl,
+                                        final long nowMillis) {
+        complete(key, responsePayload, responseTtl, nowMillis);
+    }
+
+    /**
      * Up to {@code limit} pending intents claimed (or last returned by this method) at or before
      * {@code notAfterMillis}, oldest first. Each returned intent is re-stamped with {@code nowMillis}, so it is
      * not handed out again until it has been stale for a full threshold once more: one stuck intent cannot

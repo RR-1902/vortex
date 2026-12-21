@@ -57,6 +57,7 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
     private final String pendingIndexKey;
     private final String orderSequenceKey;
     private final String[] shas = new String[Script.values().length];
+    private final java.util.concurrent.atomic.AtomicLong completionFailures = new java.util.concurrent.atomic.AtomicLong();
 
     public RedisPerimeterClient(final String redisUri) {
         this(redisUri, DEFAULT_PENDING_INDEX_KEY, DEFAULT_ORDER_SEQUENCE_KEY);
@@ -117,6 +118,49 @@ public final class RedisPerimeterClient implements IdempotencyStore, AutoCloseab
         final String[] keys = {key, pendingIndexKey};
         final String[] args = {responsePayload, ttlSeconds(responseTtl)};
         eval(Script.COMPLETE, ScriptOutputType.INTEGER, keys, args);
+    }
+
+    /**
+     * Sends the completion and returns at once: the reply is not waited for (see
+     * {@link IdempotencyStore#completeWithoutWaiting}). It goes on this client's one connection, so a later command of
+     * this client, a retry of the same key included, is executed after it. A failure is counted
+     * ({@link #completionFailures()}); the intent then stays pending and is finished by a retry or the sweeper.
+     */
+    @Override
+    public void completeWithoutWaiting(final String key, final String responsePayload, final Duration responseTtl,
+                                       final long nowMillis) {
+        final String[] keys = {key, pendingIndexKey};
+        final String[] args = {responsePayload, ttlSeconds(responseTtl)};
+        try {
+            connection.async().<Long>evalsha(shas[Script.COMPLETE.ordinal()], ScriptOutputType.INTEGER, keys, args)
+                    .exceptionallyCompose(e -> {
+                        final Throwable cause = e instanceof java.util.concurrent.CompletionException c
+                                && c.getCause() != null ? c.getCause() : e;
+                        if (cause instanceof RedisNoScriptException) {
+                            // Redis restarted or SCRIPT FLUSH ran: run it once with plain EVAL (which loads it).
+                            return connection.async().<Long>eval(Script.COMPLETE.source, ScriptOutputType.INTEGER,
+                                    keys, args);
+                        }
+                        return java.util.concurrent.CompletableFuture.failedFuture(cause);
+                    })
+                    .whenComplete((ok, e) -> {
+                        if (e != null) {
+                            completionFailures.incrementAndGet();
+                        }
+                    });
+        } catch (final RuntimeException e) {
+            completionFailures.incrementAndGet();
+        }
+    }
+
+    /** For tests: makes this client's cached digest of the completion script wrong, as after a SCRIPT FLUSH. */
+    void forgetCompletionScriptForTest() {
+        shas[Script.COMPLETE.ordinal()] = "0000000000000000000000000000000000000000";
+    }
+
+    /** Completions sent by {@link #completeWithoutWaiting} that Redis did not confirm. Their intents stay pending. */
+    public long completionFailures() {
+        return completionFailures.get();
     }
 
     @Override

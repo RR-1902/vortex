@@ -393,8 +393,10 @@ public final class ApiGatewayPipeline {
     private HttpResponse finish(final String scopedKey, final Intent intent, final HttpResponse response,
                                 final long nowMillis) {
         try {
-            idempotencyStore.complete(scopedKey, Done.encode(response, intent.fingerprint()), responseTtl,
-                    nowMillis);
+            // Not waited for (ADR 0020): until the response is stored the key still holds the intent, and resuming
+            // it arrives at this same response.
+            idempotencyStore.completeWithoutWaiting(scopedKey, Done.encode(response, intent.fingerprint()),
+                    responseTtl, nowMillis);
         } catch (final RuntimeException e) {
             // The outcome is real even if recording it failed; the intent is still pending, so the recovery
             // sweeper resumes it later and arrives at this same response.
