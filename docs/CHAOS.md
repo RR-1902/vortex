@@ -107,6 +107,12 @@ The procedure of [runbook 6.3](RUNBOOK.md), scripted, between two loads:
    ledger, nothing locked, funds conserved, no drift, no reconciliation finding, no crash loop, every accepted
    order reached the ledger once, none executed twice.
 
+The scenario does not restart Redis (it empties it in place), but it stops and starts the three services that
+hold Redis connections, and the rebuild runs in a container of its own. With the fixed addresses of
+`docker-compose.yml` (Kafka .11, PostgreSQL .12, Redis .13) every one of them finds the infrastructure at the
+same address whatever was restarted; the `risk-rebuild` container takes a dynamic address from the
+`ip_range` (172.30.250.128/25), like the load generator, so it can never collide with a fixed one.
+
 The image must contain the rebuild tool: build it from this code first (`docker compose --profile app build`). The
 `risk-rebuild` service is in the `tools` profile of `docker-compose.yml`. **If the scenario is interrupted between
 the FLUSHALL and the rebuild**, the clean-up does not start gateway, settlement or risk-sync (they would trade on

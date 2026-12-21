@@ -300,7 +300,7 @@ zeros; `vortex_risk_ledger_mismatch_accounts` rises; or Redis came back from an 
 | `ordseen:<orderId>` (`R\|account\|asset\|original`) | for every open hold, expiring when the lost one would have (7 days after the hold was placed) | tombstones of finished orders and of refusals (`X\|...`): see below why nothing needs them |
 | `risk:last-trade` field `<symbolId>` | the highest trade id of that symbol in `trades` (ids of the engine's form only) | |
 | `credited:<eventId>` | every deposit the ledger applied (`processed_events` of type `DEPOSIT`), permanent | |
-| `vortex:order-seq` | raised to at least the highest order id in the ledger (never lowered) | |
+| `vortex:order-seq` | raised to at least the highest order id in the ledger: hold rows, both order columns of trades, and the order ids in hold and release event ids (never lowered; an id at or above 2^53 is refused as an inconsistency, `order_id.lua` could not continue it exactly) | |
 | `vortex:demo-account-seq` | raised to at least the highest account id below 2^53 | |
 | `idem:<account>:<key>`, `idem:pending` | | idempotency keys, their responses and their intents |
 | `rl:*` | | rate-limit windows |
