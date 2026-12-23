@@ -10,7 +10,7 @@ import java.time.Duration;
  *
  * <p>Why a pool: opening a PostgreSQL connection (TCP + SCRAM auth + session setup) was measured at
  * 13.7 ms, against 0.85 ms for a query on an open connection, and {@link PostgresSettlementRepository}
- * runs one transaction per event. Reusing connections removes that cost from every settlement and also
+ * takes a connection per transaction. Reusing connections removes that cost from every settlement and also
  * lets the driver switch to server-side prepared statements, which only pay off on long-lived connections.
  */
 public final class PostgresDataSources {

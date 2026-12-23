@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
 
 /**
  * Production PostgreSQL 18.7 JDBC settlement repository: ACID transactions against {@code schema.sql}
@@ -50,6 +51,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Durability: by default every method returns after a synchronous commit. {@link #deferringDurability()}
  * trades that for one disk flush per batch, for callers that replay after a crash; {@link #flush()} then
  * verifies that the batch is still there before it vouches for it ({@link DurabilityBarrier}).
+ *
+ * <p>Many events, one transaction: {@link #applyInOrder} settles a poll of new events together
+ * ({@link LedgerBatch}, docs/adr/0021). It is only a faster way to the same rows: anything it cannot prove
+ * ordinary is rolled back and decided by the single-event methods of this class.
  *
  * <p>Round trips: every transaction is "read" (dedupe + lock, one round trip), "write" (one round trip) and
  * COMMIT. Statements that need nothing from each other's results are sent together, separated by {@code ;}:
@@ -225,16 +230,23 @@ public final class PostgresSettlementRepository implements SettlementLedger {
     private final String flushSql;
     /** Only fed by a {@link #deferringDurability()} repository; see {@link #flush()}. */
     private final DurabilityBarrier barrier = new DurabilityBarrier();
-    private final AtomicLong attempts = new AtomicLong();
-    private final AtomicLong transactions = new AtomicLong();
+    /** Shared with every {@link #deferringDurability()} repository made from this one: one ledger, one set of numbers. */
+    private final Counters counters;
+
+    private record Counters(AtomicLong attempts, AtomicLong transactions, AtomicLong batches, AtomicLong batchesOneByOne) {
+        Counters() {
+            this(new AtomicLong(), new AtomicLong(), new AtomicLong(), new AtomicLong());
+        }
+    }
 
     /** Every method returns only after its transaction is durable (PostgreSQL's synchronous commit). */
     public PostgresSettlementRepository(final DataSource dataSource) {
-        this(dataSource, false, SERVER_INCARNATION_SQL);
+        this(dataSource, false, SERVER_INCARNATION_SQL, new Counters());
     }
 
     private PostgresSettlementRepository(final DataSource dataSource, final boolean deferDurability,
-                                         final String incarnationSql) {
+                                         final String incarnationSql, final Counters counters) {
+        this.counters = counters;
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         this.deferDurability = deferDurability;
         this.deferSql = String.format(DEFER_SQL, incarnationSql);
@@ -257,7 +269,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
      * durability check, that instance keeps failing: apply the batch again through a new one.
      */
     public PostgresSettlementRepository deferringDurability() {
-        return new PostgresSettlementRepository(dataSource, true, SERVER_INCARNATION_SQL);
+        return new PostgresSettlementRepository(dataSource, true, SERVER_INCARNATION_SQL, counters);
     }
 
     /**
@@ -266,7 +278,7 @@ public final class PostgresSettlementRepository implements SettlementLedger {
      * restarting the shared server.
      */
     PostgresSettlementRepository deferringDurability(final String incarnationSql) {
-        return new PostgresSettlementRepository(dataSource, true, incarnationSql);
+        return new PostgresSettlementRepository(dataSource, true, incarnationSql, counters);
     }
 
     /**
@@ -297,7 +309,68 @@ public final class PostgresSettlementRepository implements SettlementLedger {
                 r.resultSet().close(); // pg_logical_emit_message ran in the same round trip
             }
             return null;
-        }, null));
+        }, List.of()));
+    }
+
+    /**
+     * Applies the events in one transaction per {@link LedgerBatch#MAX_EVENTS}, with the same result as one by one.
+     *
+     * <p>{@link LedgerBatch} takes the ordinary case only: every event id new, every hold present and sufficient,
+     * every balance within its limits. For anything else (a redelivery, a refusal, a violated constraint) the
+     * transaction is rolled back, nothing of it remains, and the same events go through the single-event methods,
+     * which compare redeliveries, name the refused event and stop at it. There is therefore one place that decides
+     * what is refused and why. A failure that says nothing about the events (the connection, a timeout, a restarted
+     * server) is not retried one by one: it is thrown, as it would be there.
+     */
+    @Override
+    public void applyInOrder(final List<? extends LedgerEvent> events, final IntConsumer starting)
+            throws SQLException {
+        for (int from = 0; from < events.size(); from += LedgerBatch.MAX_EVENTS) {
+            final int first = from;
+            final List<? extends LedgerEvent> chunk =
+                    events.subList(from, Math.min(events.size(), from + LedgerBatch.MAX_EVENTS));
+            starting.accept(first);
+            if (chunk.size() > 1 && applyTogether(chunk)) {
+                continue;
+            }
+            SettlementLedger.super.applyInOrder(chunk, i -> starting.accept(first + i));
+        }
+    }
+
+    private boolean applyTogether(final List<? extends LedgerEvent> chunk) throws SQLException {
+        final List<String> eventIds = new ArrayList<>(chunk.size());
+        for (final LedgerEvent e : chunk) {
+            eventIds.add(e.eventId());
+        }
+        try {
+            withRetry(() -> inTransaction(conn -> {
+                new LedgerBatch(chunk).apply(conn, deferDurability ? deferSql : null, barrier::observe);
+                return null;
+            }, eventIds));
+            counters.batches().incrementAndGet();
+            return true;
+        } catch (final LedgerBatch.NotOrdinaryException | ArithmeticException e) {
+            counters.batchesOneByOne().incrementAndGet();
+            return false;
+        } catch (final SQLException e) {
+            // 22 (data exception) and 23 (constraint violation) are about the events; everything else is not.
+            final String state = e.getSQLState();
+            if (state != null && (state.startsWith("22") || state.startsWith("23"))) {
+                counters.batchesOneByOne().incrementAndGet();
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    /** Transactions that settled several events together. */
+    public long batchCount() {
+        return counters.batches().get();
+    }
+
+    /** Batches that were rolled back and applied one event at a time instead: see {@link #applyInOrder}. */
+    public long batchesOneByOneCount() {
+        return counters.batchesOneByOne().get();
     }
 
     /**
@@ -684,15 +757,18 @@ public final class PostgresSettlementRepository implements SettlementLedger {
         }
     }
 
-    /** Transactions retried after a serialization failure or deadlock, since this repository was created. */
+    /**
+     * Transactions retried after a serialization failure or deadlock, by this repository and the
+     * {@link #deferringDurability()} ones made from it.
+     */
     public long retryCount() {
-        return attempts.get() - transactions.get();
+        return counters.attempts().get() - counters.transactions().get();
     }
 
     private <T> T withRetry(final SerializableRetry.SqlSupplier<T> action) throws SQLException {
-        transactions.incrementAndGet();
+        counters.transactions().incrementAndGet();
         return SerializableRetry.runWithRetry(MAX_ATTEMPTS, BASE_BACKOFF_MILLIS, () -> {
-            attempts.incrementAndGet();
+            counters.attempts().incrementAndGet();
             return action.execute();
         });
     }
@@ -706,14 +782,18 @@ public final class PostgresSettlementRepository implements SettlementLedger {
      *                {@link #flush()} has to vouch for, once its commit has returned.
      */
     private <T> T inTransaction(final TxBody<T> body, final String eventId) throws SQLException {
-        final boolean deferred = deferDurability && eventId != null;
+        return inTransaction(body, eventId == null ? List.of() : List.of(eventId));
+    }
+
+    /** {@link #inTransaction(TxBody, String)} for a transaction that applies several events. */
+    private <T> T inTransaction(final TxBody<T> body, final List<String> eventIds) throws SQLException {
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
                 final T result = body.run(conn);
                 conn.commit();
-                if (deferred) {
-                    barrier.committed(eventId);
+                if (deferDurability) {
+                    eventIds.forEach(barrier::committed);
                 }
                 return result;
             } catch (final RuntimeException | SQLException e) {

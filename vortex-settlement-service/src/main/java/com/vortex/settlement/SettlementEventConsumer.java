@@ -22,6 +22,7 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -49,8 +50,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * Delivery is at-least-once (offsets are committed after the batch is in the database); every operation is
  * idempotent on the event id, so redelivery after a crash cannot double-apply anything.
  *
- * <p>Durability is paid once per poll batch, not once per event. Each engine event is still its own database
- * transaction, but it commits without waiting for the disk
+ * <p><b>A poll is one database transaction</b> (docs/adr/0021): its engine events are handed to
+ * {@link SettlementLedger#applyInOrder} together, which settles them at once if they are all new and ordinary, and
+ * one by one otherwise. Every event is decided as if it had been applied alone.
+ *
+ * <p>Durability is paid once per poll batch, not once per event. The transactions commit without waiting for the disk
  * ({@link PostgresSettlementRepository#deferringDurability()}); after the batch the consumer flushes the
  * database and only then commits the Kafka offsets. The flush is a checked barrier, not just a disk write: it
  * fails if PostgreSQL restarted inside the batch, if any event of the batch is no longer recorded in the
@@ -89,6 +93,10 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
     /** The record being applied and what it decoded to; only read when reporting a failure. */
     private ConsumerRecord<String, byte[]> currentRecord;
     private String currentEvent;
+    /** Engine events of the current poll that were decoded and not yet applied, with where each came from. */
+    private final List<LedgerEvent> pending = new ArrayList<>();
+    private final List<ConsumerRecord<String, byte[]>> pendingRecords = new ArrayList<>();
+    private final List<String> pendingNames = new ArrayList<>();
 
     /** Without a risk store: deposits are recorded in the ledger only, and a failure is only recorded. */
     public SettlementEventConsumer(final String bootstrapServers, final String groupId, final TopicNames topics,
@@ -164,9 +172,14 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
                 for (final ConsumerRecord<String, byte[]> rec : records) {
                     currentRecord = rec;
                     currentEvent = "undecoded event";
-                    apply(rec);
-                    applied.incrementAndGet();
+                    try {
+                        accept(rec);
+                    } catch (final RuntimeException e) {
+                        applyPendingBefore(rec);
+                        throw e;
+                    }
                 }
+                applyPending();
                 currentRecord = null;
                 if (!records.isEmpty()) {
                     flushLedger(); // the whole batch on disk first; only then may Kafka forget it
@@ -209,7 +222,48 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
         }
     }
 
-    private void apply(final ConsumerRecord<String, byte[]> rec) {
+    private void queue(final LedgerEvent event) {
+        pending.add(event);
+        pendingRecords.add(currentRecord);
+        pendingNames.add(currentEvent);
+    }
+
+    /** Applies what is queued, in order. If it throws, the current record is the one that could not be applied. */
+    private void applyPending() {
+        if (pending.isEmpty()) {
+            return;
+        }
+        final int[] at = {0};
+        try {
+            ledger.applyInOrder(pending, i -> {
+                at[0] = i;
+                currentRecord = pendingRecords.get(i);
+                currentEvent = pendingNames.get(i);
+            });
+            at[0] = pending.size();
+        } catch (final SQLException e) {
+            throw new IllegalStateException("settlement failed; will retry from the last committed offset", e);
+        } finally {
+            applied.addAndGet(at[0]);
+            pending.clear();
+            pendingRecords.clear();
+            pendingNames.clear();
+        }
+    }
+
+    /** A record that cannot be accepted stops the consumer at it: the events before it are applied, as ever. */
+    private void applyPendingBefore(final ConsumerRecord<String, byte[]> refused) {
+        if (pending.isEmpty()) {
+            return; // nothing before it, or it was one of the queued events that failed: already named
+        }
+        final String event = currentEvent;
+        applyPending();
+        currentRecord = refused;
+        currentEvent = event;
+    }
+
+    /** Queues an engine event; applies a deposit at once, after everything queued before it. */
+    private void accept(final ConsumerRecord<String, byte[]> rec) {
         final byte[] payload = rec.value();
         final VortexWireCodec.MessageType type = VortexWireCodec.messageType(payload);
         currentEvent = type.name();
@@ -226,30 +280,35 @@ public final class SettlementEventConsumer implements Runnable, AutoCloseable {
                     currentEvent = type + " " + hold.eventId();
                     final SymbolConfig sym = symbol(hold.symbolId());
                     final String asset = "BUY".equals(hold.side()) ? sym.quoteAsset() : sym.baseAsset();
-                    ledger.placeHold(hold.eventId(), hold.orderId(), hold.accountId(), asset, hold.amount());
+                    queue(new LedgerEvent.Hold(hold.eventId(), hold.orderId(), hold.accountId(), asset, hold.amount()));
                 }
                 case TRADE_EXECUTED -> {
                     final TradeExecutedMessage trade = VortexWireCodec.decodeTradeExecuted(payload);
                     currentEvent = type + " " + trade.eventId();
-                    ledger.settleTrade(trade, symbol(trade.symbolId()));
+                    queue(new LedgerEvent.Trade(trade, symbol(trade.symbolId())));
                 }
                 case ORDER_LIFECYCLE -> {
                     final OrderLifecycleMessage ev = VortexWireCodec.decodeOrderLifecycle(payload);
                     currentEvent = type + " " + ev.eventId();
                     if (HoldReleaseRule.releasesHold(ev.status(), ev.rejectReason())) {
-                        ledger.releaseRemaining("sym-" + ev.symbolId() + "-release-" + ev.orderId(), ev.orderId());
+                        queue(new LedgerEvent.Release("sym-" + ev.symbolId() + "-release-" + ev.orderId(), ev.orderId()));
+                    } else {
+                        applied.incrementAndGet(); // nothing to do for the ledger
                     }
                 }
                 case FUNDS_DEPOSIT -> {
                     final FundsDepositMessage dep = VortexWireCodec.decodeFundsDeposit(payload);
+                    applyPending();
+                    currentRecord = rec;
                     currentEvent = type + " " + dep.eventId();
                     // Ledger first, durably. The return value is deliberately ignored: a redelivered deposit is
                     // already in the ledger, but the crash that caused the redelivery may have come before the credit.
                     durableLedger.deposit(dep.eventId(), dep.accountId(), dep.asset(), dep.amount());
                     creditSink.credit(dep.eventId(), dep.accountId(), dep.asset(), dep.amount());
+                    applied.incrementAndGet();
                 }
                 default -> {
-                    // book diffs and commands are not settlement events
+                    applied.incrementAndGet(); // book diffs and commands are not settlement events
                 }
             }
         } catch (final SQLException e) {

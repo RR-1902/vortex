@@ -266,6 +266,12 @@ public final class SettlementServiceMain {
                         failed ? 1 : 0)
                 .counter("vortex_settlement_tx_retries_total",
                         "Ledger transactions retried after a serialization failure or deadlock.", ledger.retryCount())
+                .counter("vortex_settlement_batches_total",
+                        "Transactions that settled several events together.", ledger.batchCount())
+                .counter("vortex_settlement_batches_one_by_one_total",
+                        "Batches rolled back and applied one event at a time (a redelivery, or an event the ledger "
+                                + "refused). Rises after a restart; a steady rise means a replayed stream.",
+                        ledger.batchesOneByOneCount())
                 .gauge("vortex_ledger_drift_accounts",
                         "Account balances that do not equal the sum of their ledger entries (must be 0).",
                         reconciliation.drift().size())

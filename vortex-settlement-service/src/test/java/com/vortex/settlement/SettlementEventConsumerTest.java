@@ -177,6 +177,112 @@ class SettlementEventConsumerTest {
                 FundsCreditSink.NONE, failureHookRuns::incrementAndGet);
     }
 
+    /** Records how the consumer groups events; refuses the event named {@code refuse}, as a database would. */
+    private static final class GroupingLedger implements SettlementLedger {
+        private final List<List<String>> groups = new ArrayList<>();
+        private String refuse;
+
+        @Override
+        public void applyInOrder(final List<? extends LedgerEvent> events, final java.util.function.IntConsumer starting) {
+            groups.add(events.stream().map(LedgerEvent::eventId).toList());
+            for (int i = 0; i < events.size(); i++) {
+                starting.accept(i);
+                if (events.get(i).eventId().equals(refuse)) {
+                    throw new OrderHoldException("refused " + refuse);
+                }
+            }
+        }
+
+        @Override
+        public boolean placeHold(final String e, final long o, final long a, final String asset, final long amount) {
+            throw new AssertionError("engine events go through applyInOrder");
+        }
+
+        @Override
+        public SettlementResult settleTrade(final TradeExecutedMessage trade, final SymbolConfig symbol) {
+            throw new AssertionError("engine events go through applyInOrder");
+        }
+
+        @Override
+        public long releaseRemaining(final String eventId, final long orderId) {
+            throw new AssertionError("engine events go through applyInOrder");
+        }
+
+        @Override
+        public boolean deposit(final String eventId, final long accountId, final String asset, final long amount) {
+            throw new AssertionError("deposits go to the durable ledger");
+        }
+
+        @Override
+        public void flush() {
+            groups.add(List.of("flush"));
+        }
+    }
+
+    private static String loggedWhile(final Runnable action) {
+        final java.util.logging.Logger log = java.util.logging.Logger.getLogger(SettlementEventConsumer.class.getName());
+        final StringBuilder out = new StringBuilder();
+        final java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override
+            public void publish(final java.util.logging.LogRecord r) {
+                out.append(r.getMessage()).append('\n');
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        log.addHandler(handler);
+        try {
+            action.run();
+        } finally {
+            log.removeHandler(handler);
+        }
+        return out.toString();
+    }
+
+    @Test
+    void theEngineEventsOfAPollAreHandedToTheLedgerTogetherAndFlushedOnce() {
+        final GroupingLedger grouping = new GroupingLedger();
+        final SettlementEventConsumer consumer = consumerOn(grouping);
+        deliver(List.of(Map.entry(EVENTS, hold(1)), Map.entry(EVENTS, hold(2)), Map.entry(EVENTS, hold(3))));
+        runUntilApplied(consumer, 3);
+
+        assertEquals(List.of(List.of("sym-1-hold-1", "sym-1-hold-2", "sym-1-hold-3"), List.of("flush")), grouping.groups);
+        assertEquals(3L, consumer.appliedCount());
+    }
+
+    @Test
+    void aRefusedEventInsideAPollIsNamedAndNothingIsCommitted() {
+        final GroupingLedger grouping = new GroupingLedger();
+        grouping.refuse = "sym-1-hold-2";
+        final SettlementEventConsumer consumer = consumerOn(grouping);
+        deliver(List.of(Map.entry(EVENTS, hold(1)), Map.entry(EVENTS, hold(2)), Map.entry(EVENTS, hold(3))));
+        final String log = loggedWhile(consumer::run);
+
+        assertTrue(log.contains("sym-1-hold-2") && log.contains("offset 1"), log);
+        assertInstanceOf(OrderHoldException.class, consumer.failure());
+        assertEquals(1L, consumer.appliedCount(), "only the event before the refused one");
+        assertEquals(1, grouping.groups.size(), "no flush, so no offsets");
+        assertEquals(1, failureHookRuns.get());
+    }
+
+    @Test
+    void theEventsBeforeAnUnreadableRecordAreAppliedAndTheUnreadableOneIsNamed() {
+        final GroupingLedger grouping = new GroupingLedger();
+        final SettlementEventConsumer consumer = consumerOn(grouping);
+        deliver(List.of(Map.entry(EVENTS, hold(1)), Map.entry(EVENTS, new byte[]{1, 2, 3})));
+        final String log = loggedWhile(consumer::run);
+
+        assertEquals(List.of(List.of("sym-1-hold-1")), grouping.groups);
+        assertTrue(log.contains("offset 1"), log);
+        assertInstanceOf(IllegalArgumentException.class, consumer.failure());
+    }
+
     /**
      * The defect: PostgreSQL crashes and recovers after an event's deferred commit, the pool reconnects, the
      * flush "succeeds" on the new server, and the offsets are committed past an event that no longer exists.

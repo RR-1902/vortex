@@ -158,6 +158,8 @@ open per server. These are JVM system properties set at start-up; override them 
 | `vortex_settlement_events_applied_total` | settlement | events applied to the ledger |
 | `vortex_settlement_consumer_lag` | settlement | records not yet committed by the ledger consumer. Rises under load, must return to 0. Growing while `events_applied` is flat: see 6.1 |
 | `vortex_settlement_tx_retries_total` | settlement | ledger transactions retried after a serialization failure |
+| `vortex_settlement_batches_total` | settlement | database transactions that settled several events together (ADR 0021) |
+| `vortex_settlement_batches_one_by_one_total` | settlement | batches rolled back and applied one event at a time: redelivered events, or one the ledger refuses. A few after a restart are normal. A steady rise means a replayed stream, and settlement at its slower speed |
 | `vortex_settlement_failures_total` | settlement | 1 just before the process exits |
 | `vortex_ledger_drift_accounts` | settlement | balances that are not the sum of their ledger entries (recently changed accounts every pass; all accounts by the full scan). **Must be 0.** Any other value is a ledger bug or a manual edit |
 | `vortex_ledger_full_scan_last_success_timestamp_seconds`, `vortex_ledger_full_scan_errors_total` | settlement | the full drift scan. **Alert when the timestamp is older than two scan periods**: drift in accounts nobody touches is then not being looked at |
