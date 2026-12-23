@@ -303,6 +303,37 @@ class LoadGeneratorMainTest {
     }
 
     /**
+     * On a busy machine a cancel takes long, and cancelling the accounts one after another ran into the deadline: the
+     * run was reported as failed although no money was wrong. 3 accounts x 3 orders x 400 ms is 3.6 s in turn and
+     * 1.2 s when the accounts are cancelled side by side.
+     */
+    @Test
+    void theFinalCancelsOfDifferentAccountsDoNotWaitForEachOther() throws Exception {
+        gateway = new FakeGateway();
+        final LoadGeneratorMain lg = generator(Map.of());
+        lg.setUp();
+        for (final LoadGeneratorMain.Account account : lg.accounts()) {
+            for (int i = 0; i < 3; i++) {
+                assertTrue(lg.placeOrder(account, ThreadLocalRandom.current(), 99).accepted());
+            }
+        }
+        assertEquals(9, gateway.open.size());
+        gateway.faults = route -> {
+            if (route.equals("DELETE /v1/orders")) {
+                try {
+                    Thread.sleep(400L);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return Fault.NONE;
+        };
+
+        assertEquals(List.of(), lg.cancelEverythingOpen(System.nanoTime() + 2_800_000_000L));
+        assertTrue(gateway.open.isEmpty());
+    }
+
+    /**
      * A whole run through a gateway that loses about one answer in five, and is down altogether for the first
      * two seconds after the load stops (when the final retries and cancels begin). Every order the gateway
      * accepted must end cancelled, and the run must pass and print its JSON.

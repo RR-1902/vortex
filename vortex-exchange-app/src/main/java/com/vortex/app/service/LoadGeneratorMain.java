@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -661,31 +662,62 @@ public final class LoadGeneratorMain {
      * order off the list and is reported. Returns one line per order that is not known to be cancelled.
      */
     List<String> cancelEverythingOpen(final long deadlineNanos) throws InterruptedException {
+        // One account per worker, as many workers as the load had connections. One after another, a few thousand open
+        // orders on a busy machine outlast any deadline, and a run whose money is right is reported as failed.
+        final List<List<String>> problems = java.util.Collections.synchronizedList(new ArrayList<>());
+        final Iterator<Account> todo = accounts.iterator();
+        final List<Thread> workers = new ArrayList<>();
+        for (int i = 0; i < Math.min(cfg.connections(), accounts.size()); i++) {
+            workers.add(Thread.ofVirtual().name("cancel-" + i).start(() -> {
+                while (true) {
+                    final Account account;
+                    synchronized (todo) {
+                        if (!todo.hasNext()) {
+                            return;
+                        }
+                        account = todo.next();
+                    }
+                    try {
+                        problems.add(cancelEverythingOpen(account, deadlineNanos));
+                    } catch (final InterruptedException e) {
+                        return;
+                    } catch (final RuntimeException e) {
+                        problems.add(List.of("account " + account.id + ": cancelling its open orders failed: " + e));
+                    }
+                }
+            }));
+        }
+        for (final Thread worker : workers) {
+            worker.join();
+        }
+        return problems.stream().flatMap(List::stream).toList();
+    }
+
+    private List<String> cancelEverythingOpen(final Account account, final long deadlineNanos)
+            throws InterruptedException {
         final List<String> problems = new ArrayList<>();
-        for (final Account account : accounts) {
-            long pause = 50L;
-            while (!account.open.isEmpty() && System.nanoTime() < deadlineNanos) {
-                final Long next = account.open.peekFirst();
-                final Outcome outcome = cancelOldest(account);
-                if (outcome == null || outcome.accepted()) {
-                    pause = 50L;
-                    continue;
-                }
-                if (outcome.unknown(true)) {
-                    Thread.sleep(pause);
-                    pause = Math.min(1_000L, pause * 2L);
-                    continue;
-                }
-                // A definite refusal: retrying the same cancel would get the same answer.
-                if (next != null && account.open.remove(next)) {
-                    account.openCount.decrementAndGet();
-                }
-                problems.add("order " + next + " of account " + account.id + ": cancel refused " + outcome.status()
-                        + " " + outcome.code());
+        long pause = 50L;
+        while (!account.open.isEmpty() && System.nanoTime() < deadlineNanos) {
+            final Long next = account.open.peekFirst();
+            final Outcome outcome = cancelOldest(account);
+            if (outcome == null || outcome.accepted()) {
+                pause = 50L;
+                continue;
             }
-            for (final Long left : account.open) {
-                problems.add("order " + left + " of account " + account.id + ": not cancelled before the deadline");
+            if (outcome.unknown(true)) {
+                Thread.sleep(pause);
+                pause = Math.min(1_000L, pause * 2L);
+                continue;
             }
+            // A definite refusal: retrying the same cancel would get the same answer.
+            if (next != null && account.open.remove(next)) {
+                account.openCount.decrementAndGet();
+            }
+            problems.add("order " + next + " of account " + account.id + ": cancel refused " + outcome.status()
+                    + " " + outcome.code());
+        }
+        for (final Long left : account.open) {
+            problems.add("order " + left + " of account " + account.id + ": not cancelled before the deadline");
         }
         return problems;
     }
