@@ -33,7 +33,12 @@ class LedgerBatchLiveTest {
     private static final SymbolConfig BTC = new SymbolConfig(1, "BTC-USD", "BTC", "USD", 100L, 1L);
     private static final SymbolConfig ETH = new SymbolConfig(2, "ETH-USD", "ETH", "USD", 100L, 1L);
     /** Ids above every other test's; each world gets a million of them. */
-    private static long nextBase = System.currentTimeMillis() * 1_000_000L;
+    /**
+     * Ids of this run: room for 1,000 worlds, and always below 2^53. The rebuild tool rightly refuses a ledger that
+     * holds a larger order id, and CI runs its test against the same database.
+     */
+    private static long nextBase = 1_000_000_000_000_000L
+            + System.currentTimeMillis() / 1_000L % 7_000_000L * 1_000_000_000L;
     private static HikariDataSource ds;
     private static PostgresSettlementRepository repo;
 
