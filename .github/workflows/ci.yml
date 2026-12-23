@@ -82,6 +82,8 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - name: The readable benchmark page matches its data
+        run: node ../scripts/benchmarks.mjs --check
 
   images:
     name: Container images build
