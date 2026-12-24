@@ -1,0 +1,7 @@
+=== Netty WebSocket fan-out benchmark (real loopback TCP) ===
+  Clients connected:  10,000 / 10,000 (server sees 10,000), connect+handshake 1.58 s
+  Ticks:              60 at 10/s, slow clients dropped by server: 0
+  Frames received:    600,000 / 600,000 (complete)
+  Delivery rate:      100,504 frames/s over 5.97 s
+  Fan-out latency:    p50 33.11 ms | p99 99.62 ms | p99.9 133.96 ms | max 151.52 ms (600,000 samples)
+  JVM heap used:      432 MB

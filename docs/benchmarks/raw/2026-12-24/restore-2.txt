@@ -1,0 +1,4 @@
+=== OrderBook.restoreFrom cost vs book depth (median of 5) ===
+    1,000 levels per side (  2,000 orders):      0.17 ms (min 0.15, max 0.29)
+   10,000 levels per side ( 20,000 orders):      1.27 ms (min 1.14, max 1.29)
+   50,000 levels per side (100,000 orders):     10.36 ms (min 9.12, max 10.76)

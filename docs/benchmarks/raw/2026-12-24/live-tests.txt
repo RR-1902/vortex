@@ -1,0 +1,18 @@
+[LIVE kafka] 300,000 orders; engine killed at offset 151,047; restarted from snapshot at offset 150,000; replayed 150,000 records in 2.02s (incl. JVM-local consumer start)
+[LIVE kafka] book identical: 75,673 resting bids, 74,961 resting asks, 28,983 trades
+[LIVE kafka] truncated log (50 of 200 records deleted): loop threw LogTruncatedException, node exited with status 1
+[LIVE redis] 16000 concurrent reserve calls, 32 threads: 2.43s, 6592 ops/s, 1428 reserved, 14572 rejected
+[LIVE postgres] settlement, 1 thread, flush per 500, one transaction per event: 5000 events in 4.67 s = 1070 events/s
+[LIVE postgres] settlement, 1 thread, flush per 500, one transaction per poll: 50000 events in 14.27 s = 3503 events/s
+[LIVE postgres] batch = one by one over 16 random streams: 7719 events, 6 streams stopped at a refusal, 24 batches settled together
+[LIVE postgres, pooled] 2000 trades, 16 threads, 20 accounts: 1.74s, 1149 trades/s, 0 serialization/deadlock retries
+[LIVE postgres, pooled] borrow + return of a pooled connection: 0.52 us each (20000 cycles)
+[LIVE postgres, pooled] one round trip (SELECT 1): 0.07 ms each (3000 queries)
+[LIVE postgres, pooled] order lifecycle, 1 thread, flush per event: 400 order pairs (2000 ledger events) in 3.16s = 633 events/s, 253 orders/s
+[LIVE postgres, pooled] order lifecycle, 1 thread, flush per 500 events: 2000 order pairs (10000 ledger events) in 8.26s = 1210 events/s, 484 orders/s
+[LIVE postgres, pooled] 2000 trades, 16 threads, 200 accounts: 0.84s, 2391 trades/s, 0 serialization/deadlock retries
+[LIVE postgres, pooled] no contention,  1 threads: 300 trades in 0.67s = 447 trades/s, 2.2 ms per settlement
+[LIVE postgres, pooled] no contention, 16 threads: 2400 trades in 1.03s = 2333 trades/s, 6.9 ms per settlement
+[LIVE e2e] re-published 510 order commands: 0 new trades
+[LIVE e2e] 2,547 new orders through gateway (+2,547 final cancels), 2,547 accepted, 707 trades settled; gateway submit incl. Kafka ack: p50 7.62 ms, p99 14.29 ms; 10,542 settlement events, 3,875 book diffs
+[LIVE rebuild] 24 balances, 156 holds, 156 tombstones, 1 marks, 24 deposits rebuilt in 52 batches; 237 trades, 466 accepted orders

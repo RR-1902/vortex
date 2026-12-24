@@ -124,6 +124,20 @@ Every number with its machine and test: [docs/benchmarks/RESULTS.md](docs/benchm
 | End to end at a target of 200 requests/s | 200 achieved; HTTP p50 10 ms, p99 48 ms (before [ADR 0020](docs/adr/0020-one-fsync-per-step-batch-risk-sync-and-one-step-admission.md): 54 and 77 ms) | `LoadGeneratorMain` |
 | End to end at a target of 2,000 requests/s | **2,060 requests/s, 1,030 new orders/s**, HTTP p50 11 ms, one 45 s run (before: 556 requests/s, p50 58 ms); every money invariant held, 0 errors | `LoadGeneratorMain` |
 
+**Final code, 2026-12-24.** Intel i5-1345U laptop, on battery, client and servers together. Reproduce with `sh scripts/bench.sh <output folder>`; raw output is in [docs/benchmarks/raw](docs/benchmarks/raw/2026-12-24).
+
+| What | Result | Test |
+| :--- | :--- | :--- |
+| End to end at a target of 1,000 requests/s (2 runs) | 999 and 1,025 achieved; HTTP p50 17–19 ms, p99 38–39 ms | `LoadGeneratorMain` |
+| End to end at a target of 2,000 requests/s (2 runs) | **1,476 and 1,362 achieved**, the ceiling of this laptop; HTTP p50 21–23 ms, p99 37–39 ms; everything caught up within 3 s; every money invariant held, 0 errors | `LoadGeneratorMain` |
+| Matching core alone (median of 5) | 3.02M orders/s (1.89–3.63M) | `MatchingEngineBenchmark` |
+| Rebuild a book of 100,000 orders from a snapshot | 9.6–10.4 ms, in memory | `RestoreDepthBenchmark` |
+| Ledger, one thread, in the live tests (1 run) | 3,503 events/s with one transaction per poll, 1,070 with one per event | `LedgerBatchLiveTest` |
+| Crash recovery (1 run) | Killed at 151,047 of 300,000; replayed 150,000 in 2.0 s; identical book | `KafkaCrashRecoveryLiveTest` |
+| WebSocket fan-out, 10,000 TCP clients (3 runs) | 600,000 of 600,000 frames each; p50 26–33 ms, p99 100–156 ms | `NettyWebSocketLoadBenchmark` |
+
+The matching core is not slower than before hardening: run in turn under the same conditions, the two versions gave 3.70–3.88M and 3.69–3.77M orders/s. The power mode matters more than the code: with Windows battery saver on, both dropped to 2.4–2.7M.
+
 **Settlement, 2026-12-24.** Intel i5-1345U laptop shared with another project; both versions run in turn, twice, target 2,000 requests/s for 45 s ([ADR 0021](docs/adr/0021-one-ledger-transaction-per-poll.md)).
 
 | What | One transaction per event | One transaction per poll | Test |

@@ -1,0 +1,5 @@
+=== Price-ladder insert+remove cost vs book depth ===
+  depth     100 levels: near-touch    31.3 ns | middle      48.8 ns | far end      58.5 ns
+  depth   1,000 levels: near-touch    20.2 ns | middle     107.1 ns | far end     214.1 ns
+  depth  10,000 levels: near-touch    31.7 ns | middle   1,276.0 ns | far end   2,832.0 ns
+  depth  50,000 levels: near-touch    19.6 ns | middle   7,799.4 ns | far end  15,892.9 ns
