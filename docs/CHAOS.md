@@ -80,9 +80,9 @@ the snapshot path; the script then requires a start offset above 0.
 | `s8a_pause_settlement` | loadgen, 70 s | `docker pause` of settlement for 30 s |
 | `s8b_pause_kafka` | driver, 90 s | `docker pause` of the broker for 15 s |
 | `s9_kill_everything` | driver, 150 s | SIGKILL of all nine containers at once; 10 s later start Kafka, PostgreSQL and Redis, wait until healthy, start the services |
-| `s7b_kill_kafka_long` (by name only) | driver, 260 s | broker down 150 s, longer than the engine producer's delivery timeout, so its sends fail. **Written, not yet run** (section 6) |
+| `s7b_kill_kafka_long` (by name only) | driver, 260 s | broker down 150 s, longer than the engine producer's delivery timeout, so its sends fail (results at the end) |
 | `probe_loadgen` (by name only) | loadgen, 40 s | SIGKILL of the gateway under the Java generator, to see how the generator copes. Leaves orders in the book: run `reset` after it |
-| `s10_lose_redis` (by name only) | driver, 40 s before and 40 s after | Redis loses everything and is rebuilt from the ledger (below). **Written, not yet run** |
+| `s10_lose_redis` (by name only) | driver, 40 s before and 40 s after | Redis loses everything and is rebuilt from the ledger (below; results at the end) |
 
 ### `s10_lose_redis`: Redis is lost and rebuilt
 
@@ -318,3 +318,44 @@ under a running exchange, rebuilt from the ledger, and then:
 - under fresh load (1,453 requests, 1,012 traded orders) no order id repeated one issued before the loss, no
   order executed twice, and after the final cancels Redis = ledger for every account, nothing locked, funds
   conserved in both stores.
+
+
+## Run on the finished code (2026-12-24)
+
+ADR 0020 and 0021 included. Intel i5-1345U laptop shared with another project, `VORTEX_SNAPSHOT_INTERVAL=500`, its own
+ledger database. s0 ran alone first (28 checks, 0 failed), then the other fourteen in one run: **385 checks, 1 failed**.
+The failed one is the wrong check described above, not the system.
+
+| Scenario | Load during the run | What happened | Result |
+| :--- | :--- | :--- | :--- |
+| s1_kill_matching | 7,496 requests, 3,752 orders, no client error | engine killed and started again | PASS |
+| s1b_crash_matching_supervised | 7,561 requests, 3,783 orders, no client error | restarted once by the policy | PASS |
+| s2_kill_settlement | 5,264 requests, 2,730 orders, no client error | caught up | PASS |
+| s3_kill_risk_sync | 7,497 requests, 3,747 orders, no client error | caught up | PASS |
+| s4_kill_gateway | 555 orders accepted, 177 orders and 92 cancels without an answer | every one retried with its key: 202, none twice | PASS |
+| s5_kill_postgres | 10,610 requests, 5,309 orders, no client error | settlement did **not** restart: the kill fell between two transactions and the pool waited 20 s for the database | PASS |
+| s6_kill_redis | 738 orders accepted, 521 requests answered 503 at once | no restart | PASS |
+| s7_kill_kafka | 543 orders accepted, 67 requests answered 503 within 5.1 s | risk sync could not commit its offset for 60 s, stopped, was restarted and applied the events again | PASS |
+| s7b_kill_kafka_long | 1,019 orders accepted, 192 requests answered 503 within 5.1 s | settlement and risk sync restarted until the broker was back | 1 wrong check |
+| s7c_output_rejected | 1,545 orders accepted, no client error | engine stopped itself 6 times rather than lose output, then replayed | PASS |
+| s8a_pause_settlement | 10,697 requests, 5,359 orders, no client error | lag only | PASS |
+| s8b_pause_kafka | 731 orders accepted, 17 requests answered 503 within 5.1 s | no restart | PASS |
+| s9_kill_everything | 774 orders accepted, 361 requests without an answer | every service back, all retries 202 | PASS |
+| s10_lose_redis | 435 orders before, 438 after | Redis emptied and rebuilt from the ledger | PASS |
+
+In an outage the gateway now answers 503 in at most 5.1 s, which confirms the fix of finding F2 under real faults.
+
+`s7b_kill_kafka_long` required the engine to stop itself. Whether it does depends on what was in flight when the broker died:
+in this run it never stopped, in the rerun below it stopped and was restarted 6 times. Both are correct, so the requirement
+was removed from the script. `s7c_output_rejected` is the scenario that forces the engine to stop.
+
+**The same kills under ten times the load.** At the default 150 requests/s a kill easily falls between two ledger batches,
+as it did in s5 above. So s5 and s2 ran again with a target of 1,500 requests/s, 40 accounts and 32 connections: **45 checks, 0
+failed**.
+
+| Scenario | Load | What happened |
+| :--- | :--- | :--- |
+| s5_kill_postgres | 71,194 requests, 35,619 orders, no client error | settlement stopped, naming the event and its offset, committed no offset, and was restarted by the policy. Every balance equal in both stores |
+| s2_kill_settlement | 56,811 requests, 28,426 orders, no client error | caught up; every balance equal in both stores |
+
+Smoke test on the same stack afterwards: **72 of 72**. `s7b_kill_kafka_long` without the wrong check: **31 of 31**.

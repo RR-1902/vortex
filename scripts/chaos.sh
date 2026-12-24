@@ -52,7 +52,7 @@ OUT="${CHAOS_OUT:-${TMPDIR:-/tmp}/vortex-$RUN}"
 
 SCENARIOS="s0_baseline s1_kill_matching s1b_crash_matching_supervised s2_kill_settlement s3_kill_risk_sync s4_kill_gateway s5_kill_postgres s6_kill_redis s7_kill_kafka s8a_pause_settlement s8b_pause_kafka s9_kill_everything"
 
-# Runnable by name only: s7b takes seven minutes and has not been run yet; probe_loadgen leaves orders behind;
+# Runnable by name only: s7b takes seven minutes; probe_loadgen leaves orders behind;
 # s10 empties the project's Redis (FLUSHALL) and needs an image that contains the rebuild tool.
 EXTRA_SCENARIOS="s7b_kill_kafka_long s7c_output_rejected probe_loadgen s10_lose_redis"
 
@@ -690,9 +690,10 @@ s4_kill_gateway()    { FAULT_SERVICE=gateway; FAULT_DOWN=10; scenario s4_kill_ga
 s5_kill_postgres()   { FAULT_SERVICE=postgres; FAULT_DOWN=20; scenario s5_kill_postgres loadgen 70 12 fault_kill_service post_none; }
 s6_kill_redis()      { FAULT_SERVICE=redis; FAULT_DOWN=20; scenario s6_kill_redis driver 100 20 fault_kill_service post_none; }
 s7_kill_kafka()      { FAULT_SERVICE=kafka; FAULT_DOWN=30; scenario s7_kill_kafka driver 120 20 fault_kill_service post_none; }
-# Longer than the engine producer's delivery timeout (Kafka's default, 120 s): its sends fail, not just wait.
 s7c_output_rejected() { FAULT_DOWN=45; scenario s7c_output_rejected driver 150 20 fault_output_rejected post_failstop; }
-s7b_kill_kafka_long() { FAULT_SERVICE=kafka; FAULT_DOWN=150; scenario s7b_kill_kafka_long driver 260 20 fault_kill_kafka_long post_failstop; }
+# The broker is down for longer than the engine producer's delivery timeout. The engine stops itself only if it
+# had output in flight when the broker died, so neither outcome is a failure. s7c is the test of its fail-stop.
+s7b_kill_kafka_long() { FAULT_SERVICE=kafka; FAULT_DOWN=150; scenario s7b_kill_kafka_long driver 260 20 fault_kill_kafka_long post_none; }
 s8a_pause_settlement() { FAULT_SERVICE=settlement; FAULT_DOWN=30; scenario s8a_pause_settlement loadgen 70 12 fault_pause post_none; }
 s8b_pause_kafka()    { FAULT_SERVICE=kafka; FAULT_DOWN=15; scenario s8b_pause_kafka driver 90 20 fault_pause post_none; }
 s9_kill_everything() { scenario s9_kill_everything driver 150 20 fault_kill_everything post_none; }
