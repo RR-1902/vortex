@@ -29,6 +29,7 @@ The full story is in [ENGINEERING_LOG.md](ENGINEERING_LOG.md); decisions are in 
 | Settlement keeps up with the load | Verified | [ADR 0021](adr/0021-one-ledger-transaction-per-poll.md): backlog after 45 s of load 53,852 and 61,127 events before, 0 and 0 after |
 | JVM tests | **495 run, 0 failures, 0 skipped** with live Kafka, PostgreSQL and Redis | `VORTEX_LIVE=1 sh scripts/mvn-docker.sh test` |
 | Fault injection and smoke test on the final code | 15 scenarios, every money invariant held; smoke test 72 of 72 | [CHAOS.md](CHAOS.md) |
+| Benchmarks on the final code | Every suite run with one script, raw output kept | `scripts/bench.sh`, [benchmarks/raw/2026-12-24](benchmarks/raw/2026-12-24) |
 | Prometheus and Grafana | Checked live: 5 of 5 targets scraped, every dashboard query returns data | [RUNBOOK.md](RUNBOOK.md) |
 
 How the system works, in one page: [HOW_IT_WORKS.md](HOW_IT_WORKS.md). Every benchmark: [benchmarks/RESULTS.md](benchmarks/RESULTS.md).

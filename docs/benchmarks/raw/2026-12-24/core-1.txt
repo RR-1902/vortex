@@ -1,0 +1,38 @@
+=== Vortex Phase 1 Matching Engine Benchmark ===
+Java: 25.0.5.1 | Warmup: 300,000 | Measured: 1,000,000
+
+[Raw OrderBook (Single Thread, Mixed Workload)]
+  Elapsed:     0.276 s
+  Throughput:  3,629,151 ops/sec
+  p50:         0.180 us
+  p95:         0.408 us
+  p99:         0.614 us (0.0006 ms)
+  p99.9:       2.093 us (0.0021 ms)
+  p99.99:      20.671 us
+  max:         768.511 us (0.7685 ms)
+  Trades:      631,441 | OrderEvents: 1,631,500 | BookDiffs: 1,086,281
+  Resting:     93,068 orders | BidLvls: 126 | AskLvls: 98 | Heap delta: 0.00 MB
+
+[Disruptor 4.0 Peak Saturated Throughput (SINGLE + BusySpin, full-ring queue delay)]
+  Elapsed:     0.238 s
+  Throughput:  4,199,248 ops/sec
+  p50:         10067.967 us
+  p95:         12787.711 us
+  p99:         14393.343 us (14.3933 ms)
+  p99.9:       17645.567 us (17.6456 ms)
+  p99.99:      17858.559 us
+  max:         17891.327 us (17.8913 ms)
+  Trades:      821,971 | OrderEvents: 2,122,062 | BookDiffs: 1,413,218
+  Resting:     119,540 orders | BidLvls: 99 | AskLvls: 111 | Heap delta: 0.00 MB
+
+[Disruptor 4.0 Paced E2E Latency (target 250,000 ops/sec, SINGLE + BusySpin)]
+  Elapsed:     2.000 s
+  Throughput:  249,986 ops/sec
+  p50:         0.572 us
+  p95:         3.431 us
+  p99:         48.863 us (0.0489 ms)
+  p99.9:       287.999 us (0.2880 ms)
+  p99.99:      795.647 us
+  max:         878.079 us (0.8781 ms)
+  Trades:      504,926 | OrderEvents: 1,304,972 | BookDiffs: 868,191
+  Resting:     73,597 orders | BidLvls: 114 | AskLvls: 113 | Heap delta: 0.00 MB

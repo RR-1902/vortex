@@ -10,6 +10,7 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | Name | Machine | Measured | Conditions |
 | :--- | :--- | :--- | :--- |
 | `zangetsu-quiet` | 24 hardware threads (Windows host 'zangetsu'), Windows, Docker Desktop on WSL2 | 2026-12-21 | Quiet window: the other project on the machine paused its only container for the duration. Everything in containers on one host; load generator and services share it. Final code of the hardening branch (commit 6f1ea5c). Redis runs with appendfsync always. |
+| `i5-1345u-final-2026-12-24` | Intel Core i5-1345U (10 cores / 12 threads), 32 GB, Windows 11 | 2026-12-24 | Final code. On battery (90 to 78 %), Windows battery saver off; client and servers on the same laptop. No other container ran during the matching, ladder, restore and WebSocket runs. Another project's container ran during at least the start of the end-to-end load runs. Raw output: docs/benchmarks/raw/2026-12-24; its environment.txt is from the last invocation, the load runs were made just before it on the same commit. |
 | `i5-1345u-shared-2026-12-24` | Intel Core i5-1345U (10 cores / 12 threads), 32 GB, Windows 11 | 2026-12-24 | ADR 0021. Everything in containers on one laptop. Another project's container used about one of the twelve CPUs during the runs, so before and after were run in turn (before, after, before, after). Use the pair, not the absolute numbers. |
 | `i5-1345u-laptop` | Intel Core i5-1345U (10 cores / 12 threads), 32 GB, Windows 11 | 2026-12-19 | Client and server on the same laptop. |
 | `i5-10210u-shared` | Intel Core i5-10210U (4 cores / 8 threads, 1.6 GHz base), 16 GB, Windows 10 Pro | 2026-12-21 | Hardening branch. Everything in containers on one laptop that was also running two unrelated projects (one holding more than a full core) and a broker carrying 87 test topics. These numbers show the system is correct under load on a small, busy machine; they are a floor, not its capacity. |
@@ -42,6 +43,9 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | Orders pushed through the whole distributed pipeline per run<br>As many cancels again. Gateway → Kafka → engine → ledger, risk sync, L2 view. | **2,548 to 2,594** | 3 | `i5-1345u-laptop` | DistributedExchangeLiveTest |
 | Trades produced per run | **695 to 785** | 3 | `i5-1345u-laptop` | DistributedExchangeLiveTest |
 | Accounts where ledger and risk store disagree afterwards<br>Nothing left locked, funds conserved, L2 view equals the engine book. | **0** | 3 | `i5-1345u-laptop` | DistributedExchangeLiveTest |
+| Final code at a target of 200 requests/s: requests/s achieved<br>HTTP p50 15.7 to 16.9 ms, p99 39.4 to 47.2 ms; caught up 2.7 to 2.8 s after the load; every money invariant held, 0 errors. | **199.8 /s** | 2 | `i5-1345u-final-2026-12-24` | LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s |
+| Final code at a target of 1,000 requests/s: requests/s achieved<br>500 to 513 new orders/s; HTTP p50 17.1 to 18.9 ms, p99 38.3 to 38.5 ms; settlement 20 to 53 events behind at the end, caught up in 2.9 to 3.0 s; every money invariant held, 0 errors. Above 1,000 because the first run was still working off its warm-up backlog. | **999.5 to 1,024.8 /s** | 2 | `i5-1345u-final-2026-12-24` | LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s |
+| Final code at a target of 2,000 requests/s: requests/s achieved<br>681 to 738 new orders/s; HTTP p50 20.8 to 22.9 ms, p99 37.5 to 38.7 ms; settlement 61 to 74 events behind at the end, caught up in 1.8 to 2.9 s; every money invariant held, 0 errors. The target was not reached: this is the ceiling of this laptop. Not comparable with the 749 to 764 of the earlier session, whose power mode was not recorded. | **1,362 to 1,476.2 /s** | 2 | `i5-1345u-final-2026-12-24` | LoadGeneratorMain, 40 accounts, 32 connections, 10 s warm-up + 45 s |
 
 ## Gateway
 
@@ -71,6 +75,10 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | Settlements per second, no row contention<br>Measured inside the Docker network, current code. | **1,513 to 2,254 /s** | 3 | `i5-1345u-laptop` | PostgresSettlementLiveTest |
 | Time per settlement<br>An earlier session on older code measured 11.6–12.8 ms. | **2.8 to 3.2 ms** | 3 | `i5-1345u-laptop` | PostgresSettlementLiveTest |
 | Deadlocks in 2,000 concurrent settlements on shared accounts<br>0 balance drift; every trade's legs sum to zero. | **0** | 1 | `i5-1345u-laptop` | PostgresSettlementLiveTest |
+| Settlements per second, 2,000 trades, 16 threads, 20 hot accounts, final code<br>0 deadlock retries. Power source not recorded for this run. | **1,149 /s** | 1 | `i5-1345u-final-2026-12-24` | PostgresSettlementLiveTest |
+| Settlements per second, 2,000 trades, 16 threads, 200 accounts, final code<br>0 deadlock retries. Power source not recorded for this run. | **2,391 /s** | 1 | `i5-1345u-final-2026-12-24` | PostgresSettlementLiveTest |
+| Ledger events per second, one thread, one transaction per event, final code<br>One disk flush per 500 events. Power source not recorded for this run. | **1,070 /s** | 1 | `i5-1345u-final-2026-12-24` | LedgerBatchLiveTest |
+| Ledger events per second, one thread, one transaction per poll, final code<br>3.3 times the line above, in the same run. The earlier session measured 13 times (186 and 2,459): the gain depends on what a commit costs on the machine at that moment. Power source not recorded for this run. | **3,503 /s** | 1 | `i5-1345u-final-2026-12-24` | LedgerBatchLiveTest |
 
 ## Fund holds (Redis)
 
@@ -78,6 +86,7 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | :--- | :--- | ---: | :--- | :--- |
 | Concurrent reserves that succeeded out of 16,000 (funds for exactly 1,428)<br>2,983 reserves/s over 32 threads. | **1,428** | 1 | `i5-10210u-shared` | RedisBalanceHoldStoreLiveTest |
 | Holds that succeeded out of 16,000 racing for funds covering exactly 1,428<br>0 overspend; amounts near 1e15 stay exact to the unit. | **1,428** | 1 | `i5-1345u-laptop` | RedisBalanceHoldStoreLiveTest |
+| Concurrent reserves per second, 32 threads, final code<br>16,000 calls for funds covering exactly 1,428: 1,428 succeeded. Power source not recorded for this run. | **6,592 /s** | 1 | `i5-1345u-final-2026-12-24` | RedisBalanceHoldStoreLiveTest |
 
 ## Matching engine
 
@@ -97,6 +106,13 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | New price level mid-book, 10,000 levels<br>Was 31 µs before the hybrid ladder (A/B, median of 3). | **3 µs** | 3 | `i5-1345u-laptop` | LadderDepthBenchmark |
 | New price level at the far end, 10,000 levels<br>Was 62 µs before the hybrid ladder (A/B, median of 3). | **6.3 µs** | 3 | `i5-1345u-laptop` | LadderDepthBenchmark |
 | New price level deep in a 50,000-level book<br>Was 165–263 µs. | **24 to 49 µs** | 3 | `i5-1345u-laptop` | LadderDepthBenchmark |
+| Raw order book throughput, final code (median of 5)<br>On battery. Run in turn with the code from before hardening, three times each: 3.70 to 3.88 M/s now, 3.69 to 3.77 M/s then, so the code did not get slower. With battery saver on, both ran at 2.4 to 2.7 M/s. | **3,020,125 /s** (1,891,151 to 3,629,151 /s) | 5 | `i5-1345u-final-2026-12-24` | MatchingEngineBenchmark (container capped at 4 CPUs) |
+| Disruptor peak throughput, final code (median of 5)<br>On battery. | **3,518,929 /s** (3,053,431 to 4,199,248 /s) | 5 | `i5-1345u-final-2026-12-24` | MatchingEngineBenchmark (container capped at 4 CPUs) |
+| Raw order book latency p99, final code (median of 5)<br>On battery. | **0.715 µs** (0.614 to 1.2 µs) | 5 | `i5-1345u-final-2026-12-24` | MatchingEngineBenchmark (container capped at 4 CPUs) |
+| Disruptor at 250,000 orders/s, latency p99, final code (median of 5)<br>On battery. | **58.3 µs** (48.9 to 82.2 µs) | 5 | `i5-1345u-final-2026-12-24` | MatchingEngineBenchmark (container capped at 4 CPUs) |
+| New price level near the best price, 50,000 levels, final code<br>20 to 27 ns. | **0.02 to 0.027 µs** | 3 | `i5-1345u-final-2026-12-24` | LadderDepthBenchmark |
+| New price level mid-book, 10,000 levels, final code | **1.3 to 1.4 µs** | 3 | `i5-1345u-final-2026-12-24` | LadderDepthBenchmark |
+| New price level at the far end, 50,000 levels, final code | **15.9 to 17.4 µs** | 3 | `i5-1345u-final-2026-12-24` | LadderDepthBenchmark |
 
 ## Crash recovery
 
@@ -107,6 +123,9 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | Records replayed from Kafka after the engine was force-killed<br>Killed at offset 150,417 / 150,929 / 151,441 of 300,000 orders. | **150,000** | 3 | `i5-1345u-laptop` | KafkaCrashRecoveryLiveTest |
 | Time to replay 150,000 records | **1.9 to 4.4 s** | 3 | `i5-1345u-laptop` | KafkaCrashRecoveryLiveTest |
 | Differences between the recovered book and a crash-free run<br>75,673 bids, 74,961 asks, 28,983 trades with the same ids. | **0** | 3 | `i5-1345u-laptop` | KafkaCrashRecoveryLiveTest |
+| Rebuild the book from a snapshot, 20,000 orders<br>Each run is a median of 5. In memory only: reading the snapshot file and replaying Kafka are not included. | **1.1 to 1.3 ms** | 3 | `i5-1345u-final-2026-12-24` | RestoreDepthBenchmark |
+| Rebuild the book from a snapshot, 100,000 orders<br>Each run is a median of 5. In memory only: reading the snapshot file and replaying Kafka are not included. | **9.6 to 10.4 ms** | 3 | `i5-1345u-final-2026-12-24` | RestoreDepthBenchmark |
+| Time to replay 150,000 records after a kill, final code<br>Killed at offset 151,047 of 300,000; book identical (75,673 bids, 74,961 asks, 28,983 trades). Power source not recorded for this run. | **2 s** | 1 | `i5-1345u-final-2026-12-24` | KafkaCrashRecoveryLiveTest |
 
 ## Market data
 
@@ -117,3 +136,6 @@ sessions are not comparable with each other; a change is only judged by runs of 
 | Fan-out latency p99, 10,000 clients at 10 updates/s<br>76 ms at 5 updates/s. | **87 ms** | 1 | `i5-1345u-laptop` | NettyWebSocketLoadBenchmark |
 | Time to connect 10,000 clients | **2 to 4.6 s** | 1 | `i5-1345u-laptop` | NettyWebSocketLoadBenchmark |
 | Fan-out latency p50 at 20 updates/s (200,000 frames/s): the laptop saturates<br>Known limit: every frame still arrives. | **460 to 1,900 ms** | 1 | `i5-1345u-laptop` | NettyWebSocketLoadBenchmark |
+| WebSocket frames per second to 10,000 real TCP clients, final code<br>600,000 of 600,000 frames delivered in every run, at 10 updates/s. | **100,412 to 100,767 /s** | 3 | `i5-1345u-final-2026-12-24` | NettyWebSocketLoadBenchmark |
+| Fan-out latency p50, 10,000 clients at 10 updates/s, final code | **25.7 to 33.1 ms** | 3 | `i5-1345u-final-2026-12-24` | NettyWebSocketLoadBenchmark |
+| Fan-out latency p99, 10,000 clients at 10 updates/s, final code<br>87 ms in the single run of 2026-12-19. | **99.6 to 156.4 ms** | 3 | `i5-1345u-final-2026-12-24` | NettyWebSocketLoadBenchmark |

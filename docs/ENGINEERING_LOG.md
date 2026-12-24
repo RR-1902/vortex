@@ -373,4 +373,18 @@ Two goals were set from what STATUS.md listed as left.
   wrong thing, was removed.
 - **Caught by CI, not locally:** the new ledger test wrote order ids above 2^53, which broke the rebuild test in a shared
   database. Local runs gave each module its own database and hid it.
-<!-- Sections 13+ are appended as each piece of work lands. -->
+## 13. Measuring the final code (2026-12-24)
+
+After the merge, every benchmark was run on the merged code with one script, `scripts/bench.sh`, which keeps the raw output
+([raw/2026-12-24](benchmarks/raw/2026-12-24)). The snapshot-restore benchmark had never been recorded before.
+
+- **A slowdown that was not in the code.** The matching core first gave 2.55M orders/s, half of the 5.05M recorded on this
+  laptop on 2026-12-19. The code from before hardening, run in turn with the final code, gave the same 2.4 to 2.7M, and
+  changing the garbage collector did not help. Windows battery saver was on. With it off both versions gave 3.7 to 3.9M.
+  The laptop was still on battery, and the power mode of 2026-12-19 was not recorded, so the rest of the gap is unexplained.
+- **A neighbour started in the middle.** Another project's container started during the second attempt and the matching core
+  fell from 3.7M to about 2.1M. The matching, ladder, restore and WebSocket suites were run again on a machine with no other
+  container.
+- **Lesson:** write down the power mode and what else is running with every number.
+
+<!-- Sections 14+ are appended as each piece of work lands. -->

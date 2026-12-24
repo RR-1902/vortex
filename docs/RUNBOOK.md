@@ -225,6 +225,13 @@ the end (each final step retries until `VORTEX_LOAD_DRAIN_TIMEOUT_SECONDS`) is a
 Demo sessions are limited per client address (`VORTEX_DEMO_SESSIONS_PER_MINUTE`); with more accounts than that
 the generator waits for the window. Use a quiet machine for numbers you intend to publish, and keep the JSON.
 
+To run every benchmark, not only this one, and keep the raw output (about 10 minutes, on a machine that is doing nothing
+else, with the power mode noted):
+
+```sh
+sh scripts/bench.sh docs/benchmarks/raw/<date>          # or name the suites: core ladder restore websocket load
+```
+
 ## 6. Failure playbook
 
 ### 6.1 Settlement is crash-looping on one event
