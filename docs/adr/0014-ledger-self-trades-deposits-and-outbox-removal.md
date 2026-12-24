@@ -1,6 +1,6 @@
 # ADR 0014: Ledger Hardening — Self-Trades, Deposits as Events, Outbox Removal & Batched Durability
 
-- **Status**: Accepted (amends 0004 and 0009; extends 0010; amended by 0016, see the notes marked *Amended*)
+- **Status**: Accepted (amends 0004 and 0009; extends 0010; amended by 0016, see the notes marked *Amended*, and §5 by [0021](0021-one-ledger-transaction-per-poll.md))
 - **Date**: 2026-12-20
 - **Deciders**: Rohith Rajan V
 - **Modules**: `vortex-settlement-service`, `vortex-contracts`

@@ -343,4 +343,34 @@ frontend tests; smoke test 72/72; every chaos scenario passes.
   - Its full test and chaos verification had not finished, so it is not merged.
 - **Paused** at the owner's request with everything pushed; [STATUS.md](STATUS.md) lists what is left.
 
-<!-- Sections 12+ are appended as each piece of work lands. -->
+## 12. Finishing: the paused work verified, and settlement batched (2026-12-24)
+
+Two goals were set from what STATUS.md listed as left.
+
+- **Goal 1: verify the throughput work of ADR 0020.**
+  - Every live suite passed: 486 tests, 0 skipped.
+  - The combined admission script was read against the guarantees of ADR 0013, 0016 and 0017, looking at what each lost
+    reply or crash leaves behind. No defect was found. This was a second look by the people finishing the work, not an
+    independent review.
+- **Goal 2: settlement must keep up** ([ADR 0021](adr/0021-one-ledger-transaction-per-poll.md)).
+  - A poll of engine events is now one ledger transaction instead of one per event.
+  - Under the same load the backlog went from 53,852 and 61,127 events to 0 and 0.
+  - The batch decides nothing unusual. It rolls back and lets the single-event code decide, so there is still one place
+    that refuses to move money. A live test applies random streams both ways and compares every ledger table.
+- **Found on the way:**
+  - the load generator cancelled its last orders one after another, ran into its own deadline on a busy laptop, and
+    reported a failed run although every balance was right;
+  - `chaos.sh` and `smoke.sh` ignored `VORTEX_DB_NAME` in `.env`, which compose honours. They read an empty database and
+    failed a healthy stack;
+  - the metric for retried ledger transactions could only ever show 0;
+  - Prometheus and Grafana, never checked live before: all 5 targets are scraped and every dashboard query returns data.
+- **False alarms of our own making:** three gateway tests failed because their proxy connects to Redis database 0 while the
+  rest of the run used another one. On database 0 they pass.
+
+- **Fault injection on the finished code:** 15 scenarios, all with every money invariant intact. The PostgreSQL and
+  settlement kills were repeated at ten times the load, because at the default load the kill had fallen between two ledger
+  batches and proved little. Smoke test 72 of 72. One check in `s7b_kill_kafka_long`, known since 2026-12-21 to expect the
+  wrong thing, was removed.
+- **Caught by CI, not locally:** the new ledger test wrote order ids above 2^53, which broke the rebuild test in a shared
+  database. Local runs gave each module its own database and hid it.
+<!-- Sections 13+ are appended as each piece of work lands. -->

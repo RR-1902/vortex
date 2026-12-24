@@ -287,12 +287,13 @@ Suite totals (surefire: run / failures / errors / skipped) on the final code:
 | `sh scripts/mvn-docker.sh test` | 22/0/0/0 | 69/0/0/2 | 83/0/0/31 | 56/0/0/25 | 102/0/0/23 | 23/0/0/0 | 130/0/0/2 | **485 run, 0 failures, 83 skipped** |
 | `VORTEX_LIVE=1 sh scripts/mvn-docker.sh test` | 22/0/0/0 | 69/0/0/0 | 83/0/0/0 | 56/0/0/0 | 102/0/0/0 | 23/0/0/0 | 130/0/0/0 | **485 run, 0 failures, 0 skipped** |
 
-CHAOS_PENDING
+Fault injection ran on 2026-12-24, on this code together with ADR 0021: every scenario kept every money invariant, and the
+smoke test passed 72 of 72 ([CHAOS.md](../CHAOS.md), last section).
 
 ## Risks & open items
 
 - **Settlement is the next limit** on sustained throughput (decision 4): 114,790 events behind after 45 s at
-  2,060 requests/s, drained in 52 s.
+  2,060 requests/s, drained in 52 s. *Addressed by [ADR 0021](0021-one-ledger-transaction-per-poll.md).*
 - **The new ceiling is not measured.** The final image met every target that was run; a closed-loop run, or a
   target above 2,000, is the next measurement.
 - **Tail latency** (p95/p99 at 1,000 requests/s) was not investigated; one run per cell.

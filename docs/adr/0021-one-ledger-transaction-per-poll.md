@@ -83,7 +83,34 @@ counters.
 | `SettlementEventConsumerTest` (3 new) | one ledger call and one flush per poll; a refused event inside a poll is the one named in the log, and nothing is committed; events before an unreadable record are applied |
 | `PostgresSettlementLiveTest` (25, unchanged) | the single-event behaviour is as it was |
 
-RESULTS_PENDING
+## Results
+
+One laptop (i5-1345U, everything in containers, another project using about one of its twelve CPUs). The load runs were
+made in turn, before, after, before, after, each with fresh containers and the same load tool: target 2,000 requests/s, 40
+accounts, 32 connections, 10 s warm-up and 45 s measured.
+
+| Run | Requests/s | HTTP p50 / p99 ms | Settlement events behind at load end | Everything caught up after | Money invariants |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| before, 1 | 690.6 | 41.2 / 121.8 | 53,852 | 56.6 s | all held |
+| **after, 1** | 763.9 | 38.4 / 90.6 | **0** | **4.5 s** | all held |
+| before, 2 | 813.3 | 34.6 / 98.6 | 61,127 | 107.7 s | all held |
+| **after, 2** | 749.3 | 37.7 / 109.2 | **0** | **3.6 s** | all held |
+
+Against PostgreSQL alone, one thread, one disk flush per 500 events, both in one test run: 186 events/s with a
+transaction per event, 2,459 with a transaction per 500 (13 times).
+
+What it does not show:
+
+- **The front door is not faster.** 749 to 764 requests/s after against 691 to 813 before is noise: on this laptop the
+  gateway is the limit.
+- **The new ceiling of settlement is not measured.** The gateway could not produce more than settlement took. On the
+  machine of ADR 0020, which reached 2,060 requests/s, it has not been run.
+
+Suites on the final code: 495 tests, 0 failures, 0 skipped with live Kafka, PostgreSQL and Redis (88 of them skip without).
+
+Fault injection on the final code ([CHAOS.md](../CHAOS.md), last section): PostgreSQL and settlement were each killed at 150
+and again at a target of 1,500 requests/s. In the heavier PostgreSQL run settlement stopped at a named event, restarted
+and caught up. Redis equalled the ledger for every account each time.
 
 ## Risks & open items
 

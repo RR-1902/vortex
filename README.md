@@ -10,7 +10,7 @@ Vortex matches limit and market orders with strict price-time priority on a sing
 
 It is a study project, not a production exchange. [What is not production-grade](#what-is-not-production-grade) is listed plainly below.
 
-> **Status (2026-12-21):** work paused. What is done, what is measured but not yet verified, and what is left is in [docs/STATUS.md](docs/STATUS.md).
+> **Status (2026-12-24):** complete as a study project. What was verified, and the known limits, are in [docs/STATUS.md](docs/STATUS.md).
 
 ## What you can do with it
 
@@ -20,6 +20,8 @@ It is a study project, not a production exchange. [What is not production-grade]
 | Run the whole exchange | `docker compose --profile app up -d --build`, then open `http://localhost:8088` and use the Live page |
 | Check that it works | `sh scripts/smoke.sh` (72 end-to-end checks against the running stack) |
 | Run every test, no JDK needed | `VORTEX_LIVE=1 sh scripts/mvn-docker.sh test` |
+| Read how it works, in one page | [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) |
+| See every benchmark | [docs/benchmarks/RESULTS.md](docs/benchmarks/RESULTS.md) |
 | See why it is built this way | [docs/ENGINEERING_LOG.md](docs/ENGINEERING_LOG.md) and the [decision records](docs/adr/README.md) |
 | Operate it | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
 
@@ -38,14 +40,14 @@ Every row is a test that failed before its fix existed.
 | A lost output event stops the engine instead of being skipped | Every send is checked before the next snapshot or offset commit | `KafkaEventPublisherTest`, `FailStopTest` |
 | The ledger stays balanced, including self-trades | Each account row locked once, written once, in one global order; four ledger rows per trade summing to zero ([ADR 0014](docs/adr/0014-ledger-self-trades-deposits-and-outbox-removal.md)) | `PostgresSettlementLiveTest` |
 | A trade can only spend its own order's hold | Settlement is strict: both hold rows must exist and cover the trade, or it stops | `PostgresSettlementLiveTest` |
-| Each settlement event is applied once | `processed_events` key in the same transaction; batched disk flush verified before Kafka offsets move | `SettlementEventConsumerTest`, `PostgresSettlementLiveTest` |
+| Each settlement event is applied once | `processed_events` key in the same transaction; batched disk flush verified before Kafka offsets move; a batch and one-by-one leave identical tables ([ADR 0021](docs/adr/0021-one-ledger-transaction-per-poll.md)) | `SettlementEventConsumerTest`, `PostgresSettlementLiveTest`, `LedgerBatchLiveTest` |
 | The ledger and the risk store agree | One totally ordered settlement stream (single partition) read by both; reconciliation loop in the settlement service | `DistributedExchangeLiveTest`, `LoadGeneratorMain` invariants, `scripts/smoke.sh` |
 | Losing Redis is recoverable | `RiskStoreRebuildMain` rebuilds balances, holds, tombstones, trade marks, deposit markers and id floors from the ledger, refusing while anything is live or Redis holds foreign state ([ADR 0018](docs/adr/0018-risk-store-rebuild-fail-fast-and-load-generator.md)) | `RiskStoreRebuildLiveTest`, `scripts/chaos.sh s10_lose_redis` |
 | A duplicate event that is not identical stops the system instead of being dropped | The ledger compares a redelivered trade, hold or deposit with what it stored; the risk store fingerprints each symbol's last trade ([ADR 0019](docs/adr/0019-third-review-fixes.md)) | `PostgresSettlementLiveTest`, `RedisBalanceHoldStoreLiveTest` |
-| Every component can die under load without losing, creating or double-spending money | Fail-stop processes, idempotent consumers, write-ahead intents, snapshot + replay | `scripts/chaos.sh` (14 scenarios, [docs/CHAOS.md](docs/CHAOS.md)) |
+| Every component can die under load without losing, creating or double-spending money | Fail-stop processes, idempotent consumers, write-ahead intents, snapshot + replay | `scripts/chaos.sh` (15 scenarios, [docs/CHAOS.md](docs/CHAOS.md)) |
 | A token authenticates only its own account | JWT parsed with a real JSON parser, algorithm pinned, signature checked before any claim is read | `JwtVerifierTest` |
 
-Test totals on the current code: **442 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 14 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
+Test totals on the current code: **495 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 15 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
 
 ## Architecture
 
@@ -112,17 +114,28 @@ The compose file is a **local demo stack**: demo mode is on, ports are published
 
 ## Measured results
 
-Full data, with the environment and test behind every number, is in [docs/benchmarks/results.json](docs/benchmarks/results.json) and charted on the site's Benchmarks page. Two machines, never mixed:
+Every number with its machine and test: [docs/benchmarks/RESULTS.md](docs/benchmarks/RESULTS.md) (data in [results.json](docs/benchmarks/results.json), charted on the site's Benchmarks page). Numbers from different machines are never mixed.
 
-**Quiet run, final code, 2026-12-21.** A 24-thread Windows host ("zangetsu"), everything in containers, this project capped at 8 CPUs and about 6 GB, with the machine's other project paused for the run. These are the headline numbers.
+**Quiet run, 2026-12-21.** A 24-thread Windows host ("zangetsu"), everything in containers, this project capped at 8 CPUs and about 6 GB, with the machine's other project paused. These are the headline numbers.
 
 | What | Result | Test |
 | :--- | :--- | :--- |
 | Matching core alone (median of 5) | **4.64M orders/s** (4.39–4.83M); Disruptor peak 5.24M/s (5.03–6.03M) | `MatchingEngineBenchmark` |
-| End to end at 200 requests/s | 200 requests/s achieved, 102 new orders/s; HTTP p50 54 ms, p99 74 ms; drained in 27 s; every money invariant held | `LoadGeneratorMain` |
-| End to end, sustained ceiling (targets 1,000 and 2,000/s) | **516–553 requests/s, 258–277 new orders/s**; HTTP p50 59–60 ms, p99 87–205 ms; engine lag 0; risk sync up to 51,468 events behind, drained in 88–90 s; every money invariant held, 0 errors | `LoadGeneratorMain` |
+| End to end at a target of 200 requests/s | 200 achieved; HTTP p50 10 ms, p99 48 ms (before [ADR 0020](docs/adr/0020-one-fsync-per-step-batch-risk-sync-and-one-step-admission.md): 54 and 77 ms) | `LoadGeneratorMain` |
+| End to end at a target of 2,000 requests/s | **2,060 requests/s, 1,030 new orders/s**, HTTP p50 11 ms, one 45 s run (before: 556 requests/s, p50 58 ms); every money invariant held, 0 errors | `LoadGeneratorMain` |
 
-Where the time goes: the matching core is four orders of magnitude faster than the exchange around it. The ceiling is the gateway's per-request latency (about 55–60 ms even at low load: rate limit, idempotency claim, order id and reserve are separate Redis writes, each fsynced because Redis runs with `appendfsync always`, plus the durable Kafka write) and, behind it, risk sync applying one fsynced script per event. `appendfsync always` was chosen in [ADR 0017](docs/adr/0017-second-review-fixes.md) so that no acknowledged hold or credit can be lost on a host crash; this is its measured price.
+**Settlement, 2026-12-24.** Intel i5-1345U laptop shared with another project; both versions run in turn, twice, target 2,000 requests/s for 45 s ([ADR 0021](docs/adr/0021-one-ledger-transaction-per-poll.md)).
+
+| What | One transaction per event | One transaction per poll | Test |
+| :--- | :--- | :--- | :--- |
+| Settlement events behind when the load ends | 53,852 and 61,127 | **0 and 0** | `LoadGeneratorMain` |
+| Everything caught up after | 56.6 and 107.7 s | **4.5 and 3.6 s** | `LoadGeneratorMain` |
+| Ledger alone, one thread | 186 events/s | **2,459 events/s** | `LedgerBatchLiveTest` |
+| Requests/s achieved (the gateway is the limit here) | 691 and 813 | 764 and 749 | `LoadGeneratorMain` |
+
+ADR 0021 has not been run on the faster machine, so the two gains have not been measured together.
+
+Where the time goes: the matching core is three orders of magnitude faster than the exchange around it. What a request waits for is disk: one fsynced Redis script (`appendfsync always`, chosen in [ADR 0017](docs/adr/0017-second-review-fixes.md) so that no acknowledged hold or credit is lost on a host crash) and the durable Kafka write.
 
 **A. Hardening branch, 2026-12-21.** Intel i5-10210U (4 cores), 16 GB, Windows 10, everything in containers, on a laptop that was also running two unrelated projects. These show the system is correct under load on a small, busy machine; they are a floor, not its capacity.
 
@@ -146,7 +159,7 @@ Where the time goes: the matching core is four orders of magnitude faster than t
 | WebSocket fan-out | 10,000 TCP clients, 600,000/600,000 frames, p50 30 ms, p99 87 ms | `NettyWebSocketLoadBenchmark` |
 | Gateway incl. Kafka ack, in-process | p50 4.5–5.2 ms, p99 8.2–10.0 ms | `DistributedExchangeLiveTest` |
 
-How to read these: the matching core is three to four orders of magnitude faster than the rest of the system. Sustained throughput is bounded by the ledger (a durable commit per batch, about five ledger events per order pair) and by the gateway's per-order round trips to Redis and Kafka. The anti-replay window was A/B tested and showed no measurable cost; the write-ahead intent added four Redis round trips per order, which has not been separated from the difference in hardware.
+How to read tables A and B: they were measured before ADR 0020 and 0021, on two other setups. The anti-replay window was A/B tested and showed no measurable cost.
 
 ## What is not production-grade
 
@@ -158,7 +171,7 @@ How to read these: the matching core is three to four orders of magnitude faster
 - **`orderbook.diffs` grows without bound** (the book view is rebuilt from it); compaction keyed by price level is the fix.
 - **Snapshots are taken on the matching thread.**
 - **Order-id sequence assumes under 8,000 ids/s on average**, and a command re-published more than about two minutes behind newer orders is rejected as stale (its hold is released; nothing is lost).
-- **Not verified:** multi-symbol and gRPC against the running stack; Prometheus and Grafana live; the site in Safari, Firefox or on a real phone.
+- **Not verified:** multi-symbol and gRPC against the running stack; the site in Safari, Firefox or on a real phone.
 - **CI is new:** the jobs for the live tests, the frontend and the image builds (`.github/workflows/ci.yml`) and the Pages deploy (`pages.yml`, needs Settings → Pages → Source set to "GitHub Actions") were added with this work; treat their first runs as their test.
 
 ## How it got here
