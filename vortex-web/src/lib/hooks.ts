@@ -42,8 +42,8 @@ export function useInterval(fn: () => void, ms: number | null): void {
 
 export type Theme = 'light' | 'dark';
 export function useTheme(): [Theme, () => void] {
-  // Dark is the designed default; light is a stored choice.
-  const [theme, setTheme] = useState<Theme>(() => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'));
+  // Light is the designed default; dark is a stored choice.
+  const [theme, setTheme] = useState<Theme>(() => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'));
   const toggle = useCallback(() => {
     const next: Theme = theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;

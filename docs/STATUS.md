@@ -15,7 +15,7 @@ The full story is in [ENGINEERING_LOG.md](ENGINEERING_LOG.md); decisions are in 
 | Redis risk store rebuilt from the ledger | Merged | ADR 0018; `RiskStoreRebuildLiveTest`; chaos `s10_lose_redis` 49/49 |
 | Bounded waits in outages, load generator that never loses an order | Merged | ADR 0018 |
 | JVM tests | **442 run, 0 failures, 0 skipped** with live Kafka, PostgreSQL and Redis | run on the second PC, commit 043b959 |
-| Frontend tests | 148 passed | `vortex-web`, `npm test` |
+| Frontend tests | 165 passed | `vortex-web`, `npm test` |
 | Smoke test against a running stack | 72 of 72 | `scripts/smoke.sh` |
 | Fault injection under load | Every scenario passes, incl. engine output rejected and Redis wiped | `scripts/chaos.sh`, [CHAOS.md](CHAOS.md) |
 | Benchmarks, quiet machine | Matching core 4.64M orders/s; end to end 516–553 requests/s | README "Measured results", `benchmarks/results.json` |
@@ -48,7 +48,7 @@ How the system works, in one page: [HOW_IT_WORKS.md](HOW_IT_WORKS.md). Every ben
    - `orderbook.diffs` grows without bound;
    - snapshots are taken on the matching thread;
    - host-level crashes and network partitions are not fault-injected.
-4. **Frontend**: the owner is taking the UI over; the research brief is [design/INSPIRATION.md](design/INSPIRATION.md).
+4. **Frontend**: the Lighthouse and frame-time figures in `vortex-web/DESIGN.md` predate the current design and need a new run; Safari, Firefox and a real phone were not tested.
 
 ## Environment notes for whoever picks this up
 

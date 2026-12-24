@@ -47,7 +47,7 @@ Every row is a test that failed before its fix existed.
 | Every component can die under load without losing, creating or double-spending money | Fail-stop processes, idempotent consumers, write-ahead intents, snapshot + replay | `scripts/chaos.sh` (15 scenarios, [docs/CHAOS.md](docs/CHAOS.md)) |
 | A token authenticates only its own account | JWT parsed with a real JSON parser, algorithm pinned, signature checked before any claim is read | `JwtVerifierTest` |
 
-Test totals on the current code: **497 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 15 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
+Test totals on the current code: **497 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **165 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 15 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
 
 ## Architecture
 

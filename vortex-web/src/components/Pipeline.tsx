@@ -30,7 +30,7 @@ const EDGES: Array<{ from: string; to: string }> = [
 ];
 
 /**
- * The Vortex pipeline as a static diagram: the loading poster and the no-WebGL view of the Home story.
+ * The Vortex pipeline as a static diagram: the loading poster and the no-WebGL view of the tour's story.
  * Every box links to the lesson about it; `active` lights the stages the current chapter is about.
  */
 export function Pipeline(props: { vertical: boolean; counts?: PipelineCounts | null; active?: readonly string[] }) {

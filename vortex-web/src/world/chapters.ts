@@ -1,5 +1,5 @@
 // The scene ledger: one entry per chapter of the order's journey. The DOM story, the camera, the light and
-// the fallback diagram all read from this one list. No three.js in here, so the Home page can render the
+// the fallback diagram all read from this one list. No three.js in here, so the tour can render the
 // story before (or without) the 3D chunk.
 
 export type Vec3 = readonly [number, number, number];
@@ -47,7 +47,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: ['client'], lessons: [], weight: 1,
     camera: { position: [-8.5, 3.3, 9], target: [1.2, 1.5, 0], fov: 40 },
-    world: { bg: 0x070a16, fog: 0.02, exposure: 1.05, bloom: 0.85, tint: [0.94, 0.96, 1.08], key: 1.4 },
+    world: { bg: 0x0a1514, fog: 0.02, exposure: 1.05, bloom: 0.47, tint: [0.94, 0.96, 1.08], key: 1.4 },
   },
   {
     id: 'gateway', nav: 'Gateway', label: 'API gateway',
@@ -57,7 +57,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: ['gw'], lessons: [{ slug: 'safe-retries', text: 'Safe retries' }], weight: 1,
     camera: { position: [3.5, 3.6, 10.5], target: [11.5, 1.5, 0], fov: 38 },
-    world: { bg: 0x0a0a1e, fog: 0.02, exposure: 1.05, bloom: 0.9, tint: [0.98, 0.95, 1.1], key: 1.19 },
+    world: { bg: 0x0b1718, fog: 0.02, exposure: 1.05, bloom: 0.50, tint: [0.98, 0.95, 1.1], key: 1.19 },
   },
   {
     id: 'hold', nav: 'Funds hold', label: 'Risk store · Redis',
@@ -68,7 +68,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: ['risk'], lessons: [{ slug: 'holds', text: 'Holding funds before accepting an order' }], weight: 1,
     camera: { position: [17.5, 6.2, 12], target: [24.5, 2.2, -1.2], fov: 38 },
-    world: { bg: 0x110c12, fog: 0.022, exposure: 1.0, bloom: 0.85, tint: [1.08, 0.99, 0.9], key: 1.02 },
+    world: { bg: 0x14130d, fog: 0.022, exposure: 1.0, bloom: 0.47, tint: [1.08, 0.99, 0.9], key: 1.02 },
   },
   {
     id: 'log', nav: 'Order log', label: 'Order log · Kafka',
@@ -78,7 +78,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: ['log'], lessons: [{ slug: 'recovery', text: 'Event sourcing and crash recovery' }], weight: 1,
     camera: { position: [29, 3.4, 9.5], target: [39.5, 0.9, 0], fov: 36 },
-    world: { bg: 0x080c1a, fog: 0.024, exposure: 1.0, bloom: 0.8, tint: [0.93, 0.98, 1.1], key: 1.02 },
+    world: { bg: 0x08161a, fog: 0.024, exposure: 1.0, bloom: 0.44, tint: [0.93, 0.98, 1.1], key: 1.02 },
   },
   {
     id: 'engine', nav: 'Matching', label: 'Matching engine',
@@ -92,7 +92,7 @@ export const CHAPTERS: Chapter[] = [
       { slug: 'order-types', text: 'Order types and time in force' },
     ], weight: 2,
     camera: { position: [49, 13.5, 18.5], target: [61, 0.4, -0.2], fov: 40 },
-    world: { bg: 0x06080f, fog: 0.016, exposure: 1.08, bloom: 1.0, tint: [1.0, 1.0, 1.02], key: 1.44 },
+    world: { bg: 0x081110, fog: 0.016, exposure: 1.08, bloom: 0.55, tint: [1.0, 1.0, 1.02], key: 1.44 },
   },
   {
     id: 'stream', nav: 'Settlement stream', label: 'Settlement stream',
@@ -103,7 +103,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: ['se', 'mdt'], lessons: [{ slug: 'one-stream', text: 'Why one ordered settlement stream' }], weight: 1,
     camera: { position: [69, 4.2, 10.5], target: [79.5, 0.9, -1.2], fov: 38 },
-    world: { bg: 0x0a0916, fog: 0.022, exposure: 1.02, bloom: 0.9, tint: [1.0, 0.95, 1.08], key: 1.02 },
+    world: { bg: 0x0c1514, fog: 0.022, exposure: 1.02, bloom: 0.50, tint: [1.0, 0.95, 1.08], key: 1.02 },
   },
   {
     id: 'readers', nav: 'Ledger, risk, feed', label: 'Ledger · Risk sync · Market data',
@@ -116,7 +116,7 @@ export const CHAPTERS: Chapter[] = [
       { slug: 'fan-out', text: 'Fan-out to many subscribers' },
     ], weight: 1.2,
     camera: { position: [86.5, 8, 15.5], target: [97.5, 1.4, 0], fov: 40 },
-    world: { bg: 0x060d12, fog: 0.014, exposure: 1.05, bloom: 0.9, tint: [0.95, 1.04, 1.02], key: 1.27 },
+    world: { bg: 0x08161a, fog: 0.014, exposure: 1.05, bloom: 0.50, tint: [0.95, 1.04, 1.02], key: 1.27 },
   },
   {
     id: 'whole', nav: 'The whole path', title: 'That is the whole path. Now take it apart.',
@@ -125,7 +125,7 @@ export const CHAPTERS: Chapter[] = [
     ],
     nodes: [], lessons: [], weight: 1,
     camera: { position: [120, 17, 27], target: [64, 0, -2], fov: 38 },
-    world: { bg: 0x070a16, fog: 0.006, exposure: 1.0, bloom: 0.8, tint: [0.96, 0.97, 1.06], key: 1.53 },
+    world: { bg: 0x0a1514, fog: 0.006, exposure: 1.0, bloom: 0.44, tint: [0.96, 0.97, 1.06], key: 1.53 },
   },
 ];
 
