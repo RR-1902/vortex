@@ -47,7 +47,7 @@ Every row is a test that failed before its fix existed.
 | Every component can die under load without losing, creating or double-spending money | Fail-stop processes, idempotent consumers, write-ahead intents, snapshot + replay | `scripts/chaos.sh` (15 scenarios, [docs/CHAOS.md](docs/CHAOS.md)) |
 | A token authenticates only its own account | JWT parsed with a real JSON parser, algorithm pinned, signature checked before any claim is read | `JwtVerifierTest` |
 
-Test totals on the current code: **495 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 15 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
+Test totals on the current code: **497 JVM tests** (0 failures, 0 skipped with live Kafka, PostgreSQL and Redis) and **148 frontend tests**. On top of the tests, [`scripts/chaos.sh`](scripts/chaos.sh) kills real components under load in 15 scenarios and judges the money invariants independently ([docs/CHAOS.md](docs/CHAOS.md)).
 
 ## Architecture
 
@@ -129,7 +129,8 @@ Every number with its machine and test: [docs/benchmarks/RESULTS.md](docs/benchm
 | What | Result | Test |
 | :--- | :--- | :--- |
 | End to end at a target of 1,000 requests/s (2 runs) | 999 and 1,025 achieved; HTTP p50 17–19 ms, p99 38–39 ms | `LoadGeneratorMain` |
-| End to end at a target of 2,000 requests/s (2 runs) | **1,476 and 1,362 achieved**, the ceiling of this laptop; HTTP p50 21–23 ms, p99 37–39 ms; everything caught up within 3 s; every money invariant held, 0 errors | `LoadGeneratorMain` |
+| End to end at a target of 2,000 requests/s (2 runs) | **1,476 and 1,362 achieved** with 32 connections; HTTP p50 21–23 ms, p99 37–39 ms; everything caught up within 3 s; every money invariant held, 0 errors | `LoadGeneratorMain` |
+| As many requests as 128 connections can send, on the charger (4 runs) | **1,470 requests/s** on average (1,410–1,510), p50 83–89 ms, p99 116–124 ms; 1,313 before [ADR 0022](docs/adr/0022-short-way-for-exact-amounts-in-the-trade-script.md), run in turn | `scripts/ceiling.sh` |
 | Matching core alone (median of 5) | 3.02M orders/s (1.89–3.63M) | `MatchingEngineBenchmark` |
 | Rebuild a book of 100,000 orders from a snapshot | 9.6–10.4 ms, in memory | `RestoreDepthBenchmark` |
 | Ledger, one thread, in the live tests (1 run) | 3,503 events/s with one transaction per poll, 1,070 with one per event | `LedgerBatchLiveTest` |

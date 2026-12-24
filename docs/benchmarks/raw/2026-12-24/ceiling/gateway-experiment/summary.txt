@@ -1,0 +1,12 @@
+commit cef73ad52b7e86317a19a39698458cb37c118e0d9ad3395bf11fe2e42c531983
+2026-12-24T13:52:57Z
+12 CPUs, 16605908992 bytes, Docker 29.8.2
+compare-0-warmup connections=128 requests/s=1153.29 p50=104.92 p99=209.06 moneyChecks=true cpu-us/request: redis=1081 kafka=1308 postgres=578 gateway=2381 matching=659 settlement=533 risk-sync=519 market-data=301 total=7361 others: other-1=7.47% other-2=0.25% 
+compare-1-A connections=128 requests/s=1537.58 p50=80.08 p99=138.67 moneyChecks=true cpu-us/request: redis=421 kafka=846 postgres=523 gateway=1214 matching=387 settlement=332 risk-sync=206 market-data=179 total=4107 others: other-1=4.66% other-2=0.17% 
+compare-2-B connections=128 requests/s=1483.98 p50=82.71 p99=145.36 moneyChecks=true cpu-us/request: redis=553 kafka=602 postgres=574 gateway=2145 matching=310 settlement=222 risk-sync=202 market-data=113 total=4721 others: other-1=5.07% other-2=0.16% 
+compare-3-B connections=128 requests/s=1414.36 p50=87.16 p99=161.09 moneyChecks=true cpu-us/request: redis=783 kafka=687 postgres=620 gateway=1396 matching=297 settlement=186 risk-sync=172 market-data=132 total=4273 others: other-1=13.38% other-2=0.34% 
+compare-4-A connections=128 requests/s=1441.26 p50=87.03 p99=135.14 moneyChecks=true cpu-us/request: redis=785 kafka=592 postgres=586 gateway=2178 matching=229 settlement=192 risk-sync=132 market-data=94 total=4789 others: other-1=4.99% other-2=0.17% 
+compare-5-A connections=128 requests/s=1554.08 p50=80.81 p99=124.85 moneyChecks=true cpu-us/request: redis=739 kafka=657 postgres=530 gateway=1296 matching=243 settlement=182 risk-sync=156 market-data=102 total=3904 others: other-1=4.73% other-2=4.08% 
+compare-6-B connections=128 requests/s=1390.33 p50=89.72 p99=154.27 moneyChecks=true cpu-us/request: redis=784 kafka=617 postgres=605 gateway=2274 matching=261 settlement=157 risk-sync=124 market-data=122 total=4945 others: other-1=4.61% other-2=0.19% 
+compare-7-B connections=128 requests/s=1587.12 p50=80.35 p99=115.28 moneyChecks=true cpu-us/request: redis=651 kafka=622 postgres=519 gateway=1233 matching=247 settlement=124 risk-sync=89 market-data=97 total=3582 others: other-1=4.08% other-2=0.16% 
+compare-8-A connections=128 requests/s=1308.78 p50=95.49 p99=156.5 moneyChecks=true cpu-us/request: redis=795 kafka=648 postgres=604 gateway=2368 matching=252 settlement=138 risk-sync=81 market-data=104 total=4991 others: other-1=2.68% other-2=0.17% 

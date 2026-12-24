@@ -1,0 +1,8 @@
+commit cef73ad52b7e86317a19a39698458cb37c118e0d9ad3395bf11fe2e42c531983
+2026-12-24T14:17:16Z
+12 CPUs, 16605908992 bytes, Docker 29.8.2
+warmup connections=32 requests/s=1076.83 p50=28.85 p99=48.4 moneyChecks=true cpu-us/request: redis=993 kafka=903 postgres=720 gateway=1282 matching=331 settlement=233 risk-sync=342 market-data=128 total=4932 others: other-1=6.85% other-2=0.21% 
+sweep-32 connections=32 requests/s=1106.38 p50=26.72 p99=48.07 moneyChecks=true cpu-us/request: redis=925 kafka=853 postgres=728 gateway=1263 matching=323 settlement=240 risk-sync=216 market-data=123 total=4670 others: other-1=3.58% other-2=0.18% 
+sweep-64 connections=64 requests/s=1468.98 p50=42.63 p99=69.4 moneyChecks=true cpu-us/request: redis=691 kafka=639 postgres=580 gateway=1084 matching=248 settlement=156 risk-sync=109 market-data=98 total=3604 others: other-1=5.04% other-2=0.19% 
+sweep-128 connections=128 requests/s=1630.69 p50=75.83 p99=121.44 moneyChecks=true cpu-us/request: redis=521 kafka=605 postgres=506 gateway=1033 matching=233 settlement=135 risk-sync=171 market-data=91 total=3295 others: other-2=0.28% 
+sweep-256 connections=256 requests/s=1675.93 p50=139.33 p99=241.57 moneyChecks=true cpu-us/request: redis=504 kafka=565 postgres=483 gateway=973 matching=213 settlement=140 risk-sync=93 market-data=84 total=3054 others: other-2=0.16% 

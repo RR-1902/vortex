@@ -32,6 +32,7 @@ Every architectural, data-structure, protocol, concurrency, and operational deci
 | [0019](0019-third-review-fixes.md) | Fixes From the Third Independent Review | Accepted | 2026-12-21 |
 | [0020](0020-one-fsync-per-step-batch-risk-sync-and-one-step-admission.md) | One fsync Per Step: Batched Risk Sync and a One-Step Gateway Admission | Accepted | 2026-12-21 |
 | [0021](0021-one-ledger-transaction-per-poll.md) | One Ledger Transaction Per Poll | Accepted | 2026-12-24 |
+| [0022](0022-short-way-for-exact-amounts-in-the-trade-script.md) | A Short Way for Amounts a Lua Number Holds Exactly | Accepted | 2026-12-24 |
 
 The narrative that connects these decisions (what was found, in what order, how each change was verified) is in
 [docs/ENGINEERING_LOG.md](../ENGINEERING_LOG.md).
