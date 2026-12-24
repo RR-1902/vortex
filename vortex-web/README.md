@@ -33,7 +33,9 @@ npm run preview   # serve dist/ locally
 
 | Route | What it is |
 | :--- | :--- |
-| `#/` | A scroll-led walk through one order's journey: a real-time 3D scene of the pipeline (three.js) with the story in ordinary HTML over it, then headline measured results and the lesson list. Without WebGL the same story is told over the SVG pipeline diagram; with reduced motion the scene is one still per chapter |
+| `#/` | The market: a map of the book over the order log, with a button that kills the matching engine, an order form, then headline measured results and the lesson list |
+| `#/orders/<id>` | One order's account: a row per event, both books compared, and a button that delivers a trade twice |
+| `#/tour` | A scroll-led walk through one order's journey: a real-time 3D scene of the pipeline (three.js) with the story in ordinary HTML over it. Without WebGL the same story is told over the SVG pipeline diagram; with reduced motion the scene is one still per chapter |
 | `#/learn/<lesson>` | Eight interactive lessons (list in `src/lessons/index.ts`) |
 | `#/playground` | The whole exchange in the browser: order entry, book with FIFO queues (or the same book in 3D), depth, tape, balances in the risk store and the ledger, per-order pipeline trace, random flow, pause / step, kill and restart the engine |
 | `#/live` | Talks to a real stack. Shows "Not connected" and the start command when `GET /api/health` fails |
@@ -166,7 +168,7 @@ container starts even when the backends are not up yet.
 
 ## Design notes
 
-See [`DESIGN.md`](DESIGN.md). In short: a machine room at night, where colour is only ever signal (teal for
-bids, raspberry for asks, amber for locked funds, violet for the system). Dark is the default theme and light
-is a stored choice. Motion shows a change the reader caused or a change in the simulator; with
+See [`DESIGN.md`](DESIGN.md). In short: an atlas on paper, where colour is only ever data (teal for bids, madder
+for asks, ochre for locked funds, brass for snapshots). Light is the default theme and dark is a stored choice.
+Motion shows a change the reader caused or a change in the simulator; with
 `prefers-reduced-motion` nothing travels, slides or loops, and every demo is driven by buttons.

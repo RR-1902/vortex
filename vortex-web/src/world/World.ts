@@ -1,4 +1,4 @@
-// The Home scroll world: one persistent three.js scene of the Vortex pipeline, and a camera that native
+// The tour: one persistent three.js scene of the Vortex pipeline, and a camera that native
 // scroll moves through it. Loaded as its own chunk; nothing here runs until Home asks for it.
 //
 // Every object stands for something in the system:
@@ -141,7 +141,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   const keep = <T extends { dispose: () => void }>(x: T): T => { disposables.push(x); return x; };
   const mStruct = keep(new MeshStandardMaterial({ color: PALETTE.struct, roughness: 0.55, metalness: 0.35 }));
   const mFloor = keep(new MeshStandardMaterial({ color: PALETTE.floor, roughness: 0.55, metalness: 0.6 }));
-  const mRail = keep(new MeshStandardMaterial({ color: 0x232b52, roughness: 0.5, metalness: 0.4, emissive: PALETTE.accent, emissiveIntensity: 0.12 }));
+  const mRail = keep(new MeshStandardMaterial({ color: 0x24403c, roughness: 0.5, metalness: 0.4, emissive: PALETTE.accent, emissiveIntensity: 0.12 }));
   const lit = (color: number, intensity: number) =>
     keep(new MeshStandardMaterial({ color, emissive: color, emissiveIntensity: intensity, roughness: 0.4, metalness: 0.1 }));
   const unit = keep(new BoxGeometry(1, 1, 1));
@@ -287,7 +287,7 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
     c.height = 176;
     w *= 0.72;
     const ctx = c.getContext('2d')!;
-    ctx.fillStyle = '#eef0fa';
+    ctx.fillStyle = '#edf1ea';
     ctx.font = `700 64px ${display}`;
     ctx.fillText(title, 8, 78);
     ctx.fillStyle = '#a6aed0';
@@ -346,8 +346,8 @@ export async function createWorld(o: WorldOptions): Promise<WorldHandle> {
   let moteShare = 1;
 
   // ---- lights ----
-  scene.add(new HemisphereLight(0xaab2ff, 0x0a0c18, 1.1));
-  const key = new DirectionalLight(0xdfe4ff, 1);
+  scene.add(new HemisphereLight(0xcfe0d8, 0x0a1412, 1.1));
+  const key = new DirectionalLight(0xf4f1e6, 1);
   key.position.set(-30, 60, 40);
   scene.add(key);
   const heroLight = new PointLight(PALETTE.accent, 34, 18, 1.8);

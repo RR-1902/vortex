@@ -6,36 +6,42 @@ limits are described under [How things were measured](#how-things-were-measured)
 
 ## Art direction
 
-A machine room at night. Surfaces are deep ink, and colour is never decoration: teal is a bid, raspberry is
-an ask, amber is money that is locked, violet is the system itself (an order in flight, a focus ring, the
-thing you can press). Anything that glows is data. Headings are set in a condensed, heavy Bricolage Grotesque
-that can afford to be large because nothing else competes with it; everything you read or compare is IBM Plex
-Sans with tabular figures. The one recurring object is still the order ticket (owner on the stub, size and id
-on the body), and on the Home page that ticket becomes a physical thing you follow through the building.
-Dark is the designed default; light is a stored choice and uses the same roles on cool paper. The Home story
-and the 3D views are always the night scene.
+An atlas of the order log. The market page is one plate: price runs up, the order log runs across, and the
+colour of each cell is the quantity that was waiting at that price after that record. A crash is a hatched band
+where no book existed; the book on its right edge is the one that was rebuilt. Paper and ink carry everything
+else, and colour is only ever data: teal is a bid, madder is an ask, ochre is money that is locked, brass is a
+snapshot. The reader's own order is drawn in ink. Headings are Cormorant Garamond at its text weight, as on a
+map's title block; everything you read or compare is Geist with tabular figures. Nothing glows and nothing has a
+shadow. An order's page is a ledger sheet: one row per event, a bar for what is still locked, a double rule under
+the total.
+
+Light paper is the designed default; dark is a stored choice with the same roles. The tour and the 3D views are
+always the night scene.
+
+## Pages
+
+| Page | The one thing it shows | Where its numbers come from |
+| :--- | :--- | :--- |
+| Market `/` | the book survives a crash of the engine | `src/market/session.ts`: one `Exchange` simulator with a scripted opening of 480 records, then random flow. "Differences" compares the recovered book with a second engine that replayed the whole log and never stopped |
+| Order `/orders/:id` | every cent of one order has a row | `src/market/account.ts` reads the simulator's log and ledger; "Deliver again" really re-delivers the trade and reports the rows written |
+| Tour `/tour` | one order, end to end, in 3D | the same simulator class |
 
 ## Tokens
 
-All in `src/styles.css`, declared once on `:root, .dark` and overridden by `:root[data-theme='light']`.
+All in `src/styles.css`, declared once on `:root` and overridden by `:root[data-theme='dark'], .dark`.
 
-**Colour roles** (dark / light)
+**Colour roles** (light / dark)
 
-| Token | Dark | Light | Role |
+| Token | Light | Dark | Role |
 | :--- | :--- | :--- | :--- |
-| `--bg` | `#070a14` | `#f1f3f9` | page |
-| `--surface` | `#0d1222` | `#ffffff` | panel |
-| `--raised` | `#141a31` | `#ffffff` | button, ticket, selected segment |
-| `--sunk` | `#04060d` | `#e6e9f2` | input, code, well |
-| `--ink` / `--ink-2` | `#eef0fa` / `#a6aed0` | `#12172c` / `#4a5273` | text / secondary text |
-| `--line-soft` / `--line` | `#1b223d` / `#2f3960` | `#dde1ec` / `#c6ccdf` | dividers (decorative) |
-| `--line-strong` | `#6a74a0` | `#737b9e` | boundary of a form control (3:1) |
-| `--accent` / `--accent-ink` / `--accent-wash` | `#a3a0ff` / `#0a0c1a` / `#1d2050` | `#3a36d6` / `#ffffff` / `#e8e7fb` | the system, links, focus |
-| `--bid` / `--bid-wash` / `--on-bid` | `#3ddcbf` / `#0c3034` / `#03130f` | `#08776a` / `#d9f1ec` / `#ffffff` | buy side |
-| `--ask` / `--ask-wash` / `--on-ask` | `#ff7d9e` / `#3b172d` / `#2a0512` | `#bd2a54` / `#fae1e8` / `#ffffff` | sell side |
-| `--hold` / `--hold-wash` | `#ffb84d` / `#382a10` | `#8a5500` / `#fbecc9` | locked funds, in-flight work |
-| `--acct-1..4` / `--on-acct` | `#a99bff #e9ad4a #62bdf1 #e08ad6` / `#0a0c1a` | `#5a45c8 #94600a #17699b #94378b` / `#ffffff` | the four demo accounts |
-| `--glow` | `1` | `0` | multiplies every glow radius, so light mode has none |
+| `--bg` / `--surface` / `--sunk` | `#eef0ea` / `#fafbf7` / `#e2e6de` | `#0a1514` / `#101e1c` / `#06100f` | page / plate and panel / well |
+| `--ink` / `--ink-2` | `#1c2422` / `#46514d` | `#edf1ea` / `#adbbb5` | text / secondary text |
+| `--line` / `--line-strong` | `#c0c8be` / `#6c7772` | `#2e4441` / `#71877f` | rule (decorative) / boundary of a form control (3:1) |
+| `--accent` | `#1c2422` | `#edf1ea` | the system, the primary button, focus: ink itself |
+| `--bid` / `--ask` | `#1f6f78` / `#a23b4a` | `#5cc4c6` / `#ee8c96` | buy side / sell side |
+| `--hold` | `#80560c` | `#e7b45a` | locked funds, in-flight work |
+| `--struct` | `#8a5a22` | `#cf9d5c` | snapshots of the book |
+| `--acct-1..4` | `#1c2422 #80560c #2b5f8c #7b4377` | `#edf1ea #e7b45a #8abbe6 #d8a0d2` | the four demo accounts |
 
 The 3D scenes use the same hues as numbers in `PALETTE` (`src/world/book3d.ts`).
 
@@ -43,17 +49,14 @@ The 3D scenes use the same hues as numbers in `PALETTE` (`src/world/book3d.ts`).
 
 | Token | Value | Use |
 | :--- | :--- | :--- |
-| `--display` | Bricolage Grotesque Variable (`wdth` 84 to 100) | headings, big figures |
-| `--body` | IBM Plex Sans 400 / 500 / 600 | everything else; numbers are tabular |
+| `--display` | Cormorant Garamond 500, lining figures | headings, big figures, totals |
+| `--body` | Geist Variable | everything else; numbers are tabular |
 | `--mono` | IBM Plex Mono 400 | code and identifiers only |
-| `--t-hero` | `clamp(2.6rem, 7vw, 5.6rem)`, weight 760, `wdth` 84, line-height 0.98 | the Home `h1` |
-| `--t-1` | `clamp(2.1rem, 4.8vw, 3.4rem)` | page titles |
-| `--t-2` | `clamp(1.5rem, 3vw, 2.1rem)` | section headings |
-| `--t-3` / `--t-4` | `1.2rem` / `1rem` | panel headings |
-| body / `--t-small` / `--t-micro` | `1rem` / `0.875rem` / `0.78rem` | text / helper text / column heads and tags |
+| `--t-hero` | `clamp(2.7rem, 5.4vw, 4.6rem)` | the tour's `h1` |
+| `--t-2` / `--t-3` / `--t-4` | up to `2.3rem` / `1.5rem` / `1.25rem` | section and panel headings |
 
-**Spacing** `--s-1 .. --s-8`: 0.25, 0.5, 0.75, 1, 1.5, 2.25, 3.5, 6 rem. Page width `--page` 74rem, gutter 1.25rem
-(0.9rem under 640px). **Radius** 4 / 8 / 12 px (`--r-sm/md/lg`): controls 8, panels 12, small marks 4.
+**Spacing** `--s-1 .. --s-8`: 0.25, 0.5, 0.75, 1, 1.5, 2.25, 3.5, 6 rem. Page width `--page` 84rem, gutter 1.25rem
+(0.9rem under 640px). **Radius** 2 / 3 / 4 px (`--r-sm/md/lg`).
 
 **Motion**
 
@@ -72,7 +75,9 @@ Only `transform` and `opacity` are animated, plus colour on hover. Under `prefer
 every animation and transition is off (`animation: none; transition: none`), and every element's resting
 style is its complete visible state, so nothing is lost with the motion.
 
-## The Home scroll world
+## The tour (`/tour`)
+
+This was the Home page until the market page replaced it. In the text and measurements below, "Home" means the tour.
 
 One persistent three.js scene, 98 units long, with the pipeline laid along the X axis in the order an order
 meets it. Native scroll is the only input: `conductor.ts` turns `scrollY` into a chapter number such as `3.4`
@@ -83,14 +88,14 @@ Everything visible stands for something:
 
 | On screen | Means |
 | :--- | :--- |
-| violet ticket with a light stub | the one order being followed; the stub is its owner |
+| pale ticket with a light stub | the one order being followed; the stub is its owner |
 | three frames it passes through | the gateway's checks: authenticate, assign the order id, record the Idempotency-Key |
 | amber slabs on four pedestals | open holds in the risk store, one slab per hold, stacked per account (live count from the simulator) |
 | amber frame that attaches to the ticket | this order's own hold; it stays on until the order is matched |
 | row of cells | the order log, newest offset on the right; the lit cell is where this order was written |
 | terraced blocks either side of a white line | the engine's book: one block per resting order, length = quantity left, oldest at the front, one terrace per price level, bids one side of the spread and asks the other; the small coloured stub is the owner |
 | bright bolt leaving the book | a trade, leaving from the front of the best level on the maker's side |
-| two rows of tokens | the settlement stream (amber = hold, white = trade, violet = order event) and the market-data topics (teal/raspberry = book change by side, white = trade) |
+| two rows of tokens | the settlement stream (amber = hold, white = trade, grey = order event) and the market-data topics (teal/madder = book change by side, white = trade) |
 | two stacks of thin rows | ledger rows, debits on the left and credits on the right; amber rows are the LOCKED bucket |
 | amber arc back to the pedestals | risk sync: spends and frees holds in the risk store |
 | fan of points | WebSocket subscribers of the market-data gateway |
@@ -206,11 +211,11 @@ Each entry: choice → alternatives considered → why → how it was verified.
    compiling the scene only for the screen left every program to be rebuilt synchronously on the first
    post-processed frame (one 2.5 s task; 10 s under Lighthouse's 4× throttle). Verified: longest task on
    Home under mobile throttling 10,000 ms → 484 ms.
-8. **Dark by default; light kept as a stored choice.** Alternative: follow the OS setting. Why: the owner
+8. **Dark by default; light kept as a stored choice.** Superseded by 18. Alternative: follow the OS setting. Why: the owner
    asked for a dark-first, cinematic site; a light Home would have a dark scene in a light page either way.
    Verified: contrast of every text/background token pair computed (lowest: light theme bid on its wash,
    4.6:1); axe `color-contrast` passes on all pages in both themes.
-9. **Panels keep one edge and gain a pointer light.** A single listener writes two custom properties on the
+9. **Panels keep one edge and gain a pointer light.** The light was removed with 18. A single listener writes two custom properties on the
    panel under the pointer, at most once per frame; the light is a pseudo-element whose opacity fades.
    Alternative: per-panel listeners or a shadow. Verified: fine pointers only, off with reduced motion.
 10. **Kinetic headings by word, once, on page titles and story headings only.** Alternative: animate every
@@ -245,7 +250,20 @@ Each entry: choice → alternatives considered → why → how it was verified.
     unit tests, including values above 2^53. Still open: the API client parses JSON into `number`, so a value
     above 2^53 is already rounded before the page sees it; the page says so when it happens.
 
+18. **The market page is Home, on paper.** Alternatives shown as working mock-ups: a trading desk around the kill
+    button, and the ledger sheet alone. Why: the claim worth making first is that the book survives a crash, and a
+    map of the log is the one picture that shows it; the kill button moved in from the desk and the ledger sheet
+    became the order page. Verified: 17 tests in `src/market/session.test.ts`; kill, wait, start again and place
+    an order driven in a browser; contrast of every text pair computed (lowest 4.52:1, light bid on its wash; dark
+    6.0:1).
+19. **The map is one canvas with a text alternative.** 480 records by about 35 prices is some 17,000 cells, too
+    many for elements. The canvas has a label that states what happened, the slider reads any record from the
+    keyboard, and the ladder beside it is a real table for that record.
+
 ## Measured results
+
+These figures were taken on the earlier dark design, before decision 18, and have not been re-measured.
+
 
 Machine: the development laptop, Intel UHD integrated graphics (ANGLE/D3D11), Chrome headless with the GPU
 enabled. **The machine was running other heavy jobs at 100% CPU during every run**, so performance scores

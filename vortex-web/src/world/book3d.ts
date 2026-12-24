@@ -1,5 +1,5 @@
 // The order book as geometry: one block per resting order, laid out by bookLayout.ts.
-// Shared by the Home scroll world and the Playground's 3D view. Everything is instanced: the whole
+// Shared by the tour and the Playground's 3D view. Everything is instanced: the whole
 // book is four draw calls plus one small label plane per visible price level.
 
 import {
@@ -11,9 +11,9 @@ import { BLOCK_DEPTH, BLOCK_HEIGHT, laneY, laneZ, layoutBook, type BlockSpec } f
 import { damp } from './conductor';
 
 export const PALETTE = {
-  accent: 0x8f8bff, bid: 0x35d9bb, ask: 0xff6b93, hold: 0xffb347,
-  acct: [0x8f8bff, 0xa99bff, 0xe9ad4a, 0x62bdf1, 0xe08ad6],
-  ink: 0xe9ecf8, struct: 0x262e56, floor: 0x0a0d1a,
+  accent: 0xc9d3c6, bid: 0x3fb9bc, ask: 0xe8707e, hold: 0xe7a83f,
+  acct: [0xc9d3c6, 0xdfe6da, 0xe7a83f, 0x7fb4e4, 0xd192ca],
+  ink: 0xedf1ea, struct: 0x24403c, floor: 0x0b1816,
 } as const;
 
 interface Item {

@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom';
 import { Kinetic } from '../components/Kinetic';
 import { Pipeline, type PipelineCounts } from '../components/Pipeline';
 import { LESSONS } from '../lessons/list';
-import { BENCH, figure, GROUPS, unitLabel } from '../lib/bench';
 import { n } from '../lib/format';
 import { useReducedMotion, useTitle } from '../lib/hooks';
 import { CHAPTERS } from '../world/chapters';
@@ -36,8 +35,8 @@ declare global {
   interface Window { __vortexWorld?: WorldHandle }
 }
 
-export function Home() {
-  useTitle('');
+export function Tour() {
+  useTitle('One order, end to end');
   const reduced = useReducedMotion();
   const [failed, setFailed] = useState(() => !webglAvailable());
   const [ready, setReady] = useState(false);
@@ -103,8 +102,6 @@ export function Home() {
     sections.current[i]?.scrollIntoView({ block: i === 0 ? 'start' : 'center', behavior: reduced ? 'auto' : 'smooth' });
   };
 
-  const featured = GROUPS.map((g) => BENCH.results.find((r) => r.group === g.id)).filter((r) => r != null).slice(0, 6);
-  const env = BENCH.environments[0];
   const cur = CHAPTERS[chapter] ?? CHAPTERS[0];
 
   return (
@@ -164,8 +161,8 @@ export function Home() {
                   ) : null}
                   {first || last ? (
                     <div className="row">
-                      <Link className="btn btn--primary" to={`/learn/${LESSONS[0].slug}`}>Start the first lesson</Link>
-                      <Link className="btn" to="/playground">Open the playground</Link>
+                      <Link className="btn btn--primary" to="/">Try it on the live market</Link>
+                      <Link className="btn" to={`/learn/${LESSONS[0].slug}`}>Start the first lesson</Link>
                     </div>
                   ) : null}
                   {first ? <p className="chapter__cue" aria-hidden="true">Scroll to follow the order</p> : null}
@@ -176,39 +173,6 @@ export function Home() {
         </div>
       </div>
 
-      <div className="wrap stack-lg home-rest">
-        <section className="stack" aria-labelledby="res-h">
-          <Kinetic id="res-h" text="Measured, not claimed" />
-          <p className="lede">
-            Each figure below was produced by a test or benchmark in the repository
-            {env ? <>, on {env.cpu ?? 'the machine described on the benchmarks page'}{env.date ? <> on {env.date}</> : null}</> : null}.
-            A laptop is not a datacentre; the benchmarks page gives the method and the limits.
-          </p>
-          <div className="results">
-            {featured.map((r) => (
-              <div className="result" key={r.id}>
-                <span className="result__v">{figure(r)} <small>{unitLabel(r.unit)}</small></span>
-                <span>{r.name}</span>
-                <span className="small muted"><code>{r.test}</code></span>
-              </div>
-            ))}
-          </div>
-          <p><Link to="/benchmarks">See every result and how it was measured</Link></p>
-        </section>
-
-        <section className="stack" aria-labelledby="les-h">
-          <Kinetic id="les-h" text="Eight short lessons" />
-          <ol className="lessons-list">
-            {LESSONS.map((l) => (
-              <li key={l.slug}>
-                <Link to={`/learn/${l.slug}`}>
-                  <span><b>{l.title}</b><span>{l.blurb}</span></span>
-                </Link>
-              </li>
-            ))}
-          </ol>
-        </section>
-      </div>
     </>
   );
 }

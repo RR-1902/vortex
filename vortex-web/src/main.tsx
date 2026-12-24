@@ -1,7 +1,5 @@
-import '@fontsource-variable/bricolage-grotesque/wdth.css';
-import '@fontsource/ibm-plex-sans/latin-400.css';
-import '@fontsource/ibm-plex-sans/latin-500.css';
-import '@fontsource/ibm-plex-sans/latin-600.css';
+import '@fontsource/cormorant-garamond/latin-500.css';
+import '@fontsource-variable/geist/wght.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import './styles.css';
 import { StrictMode } from 'react';
