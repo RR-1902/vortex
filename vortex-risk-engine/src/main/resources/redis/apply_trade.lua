@@ -36,7 +36,8 @@
 --             redelivery or a replay carries the same trade. Nothing written.
 --   status 5: STORE INCONSISTENT: a hold would spend more than its account has locked. Nothing written.
 --   The amounts are decimal STRINGS; mark is the stored 19-digit string ("" when the symbol has none).
--- No amounts are compared as Lua numbers and none is returned as one: see reserve_balance.lua.
+-- No amount is returned as a Lua number, and amounts are compared as Lua numbers only where those are exact (the
+-- short way below); otherwise see reserve_balance.lua.
 local function canonical(s)
     return type(s) == 'string' and #s <= 19 and string.match(s, '^[1-9]%d*$') ~= nil
 end
@@ -66,7 +67,8 @@ local function above(a, b)
 end
 
 local last = redis.call('HGET', KEYS[1], ARGV[3])
-if last then
+-- The usual case, the mark is the id before this one, needs no digit-by-digit comparison.
+if last and last ~= ARGV[5] then
     if not above(ARGV[4], last) then
         -- Only the last trade's fingerprint is kept, so only a trade under exactly the mark can be checked.
         if ARGV[4] == last then
@@ -77,19 +79,103 @@ if last then
         end
         return {0, '0', '0', last}
     end
-    if last ~= ARGV[5] then
-        return {2, '0', '0', last}
-    end
+    return {2, '0', '0', last}
 end
 
 -- Checked before the first write, so a damaged hold stops the script with nothing changed.
-for _, holdKey in ipairs({KEYS[2], KEYS[3]}) do
-    local held = redis.call('HGET', holdKey, 'amount')
-    if held and not canonical(held) then
-        return redis.error_reply('apply_trade: ' .. holdKey .. ' has a corrupt amount')
-    end
+local heldBuy = redis.call('HGET', KEYS[2], 'amount')
+local heldSell = redis.call('HGET', KEYS[3], 'amount')
+if heldBuy and not canonical(heldBuy) then
+    return redis.error_reply('apply_trade: ' .. KEYS[2] .. ' has a corrupt amount')
+end
+if heldSell and not canonical(heldSell) then
+    return redis.error_reply('apply_trade: ' .. KEYS[3] .. ' has a corrupt amount')
 end
 
+-- THE SHORT WAY, for amounts of at most EXACT_DIGITS digits (ADR 0022). Below 10^15 a Lua number is exact, and so is
+-- the sum of three such numbers (3 * 10^15 < 2^53), so the questions the long way below answers by writing, looking
+-- at the sign and writing back can be answered by comparing. Same questions, same order, same answers, a third of
+-- the commands. Every amount involved must qualify; one that does not (or is not a plain non-negative integer) sends
+-- the whole trade the long way. Amounts are still written only by HINCRBY with the original strings.
+local EXACT_DIGITS = 15
+local function exact(s)
+    if not s then
+        return 0
+    end
+    if #s <= EXACT_DIGITS and (s == '0' or string.match(s, '^[1-9]%d*$')) then
+        return tonumber(s)
+    end
+    return nil
+end
+
+local function shortWay()
+    -- The two holds and the two locked balances are different keys for every real trade; if not, the long way decides.
+    if KEYS[2] == KEYS[3] or KEYS[4] == KEYS[5] then
+        return nil
+    end
+    local notional, qty = exact(ARGV[1]), exact(ARGV[2])
+    local buyHold, sellHold = exact(heldBuy), exact(heldSell)
+    if not (notional and qty and buyHold and sellHold) then
+        return nil
+    end
+    local sellerQuote = redis.call('HMGET', KEYS[6], 'available', 'locked')
+    local buyerBase = redis.call('HMGET', KEYS[7], 'available', 'locked')
+    local sqAvailable, sqLocked = exact(sellerQuote[1]), exact(sellerQuote[2])
+    local bbAvailable, bbLocked = exact(buyerBase[1]), exact(buyerBase[2])
+    if not (sqAvailable and sqLocked and bbAvailable and bbLocked) then
+        return nil
+    end
+    -- A limit of 17 digits or more is above any of these sums; a shorter one is not worth a second rule.
+    if #ARGV[6] < 17 then
+        return nil
+    end
+    local lockedQuote = heldBuy and redis.call('HGET', KEYS[4], 'locked')
+    local lockedBase = heldSell and redis.call('HGET', KEYS[5], 'locked')
+    local lq, lb = exact(lockedQuote), exact(lockedBase)
+    if not (lq and lb) then
+        return nil
+    end
+    local takeBuy, takeSell = '0', '0'
+    if heldBuy then
+        takeBuy = buyHold < notional and heldBuy or ARGV[1]
+        if not lockedQuote or lq < tonumber(takeBuy) then
+            return {5, '0', '0', last or ''}
+        end
+    end
+    if heldSell then
+        takeSell = sellHold < qty and heldSell or ARGV[2]
+        if not lockedBase or lb < tonumber(takeSell) then
+            return {5, '0', '0', last or ''}
+        end
+    end
+    redis.call('HINCRBY', KEYS[6], 'available', ARGV[1])
+    redis.call('HINCRBY', KEYS[7], 'available', ARGV[2])
+    if heldBuy then
+        if takeBuy == heldBuy then
+            redis.call('DEL', KEYS[2])
+        else
+            redis.call('HINCRBY', KEYS[2], 'amount', '-' .. takeBuy)
+        end
+        redis.call('HINCRBY', KEYS[4], 'locked', '-' .. takeBuy)
+    end
+    if heldSell then
+        if takeSell == heldSell then
+            redis.call('DEL', KEYS[3])
+        else
+            redis.call('HINCRBY', KEYS[3], 'amount', '-' .. takeSell)
+        end
+        redis.call('HINCRBY', KEYS[5], 'locked', '-' .. takeSell)
+    end
+    redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+    redis.call('HSET', KEYS[8], ARGV[3], ARGV[7])
+    return {1, takeBuy, takeSell, ARGV[4]}
+end
+local decided = shortWay()
+if decided then
+    return decided
+end
+
+-- THE LONG WAY, exact for every 64-bit amount.
 -- Would crediting `amount` take the account's available + locked above the limit? Decided before anything
 -- real is written, by letting Redis add exactly and looking only at the sign of the result (a double keeps the
 -- sign of a 64-bit integer, and zero is exact): a scratch field in the same hash receives available + locked +
