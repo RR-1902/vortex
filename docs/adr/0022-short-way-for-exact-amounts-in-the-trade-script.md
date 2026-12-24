@@ -1,6 +1,6 @@
 # ADR 0022: A Short Way for Amounts a Lua Number Holds Exactly
 
-- **Status:** Accepted for the script. The effect on the whole system is **not measured yet**: see "Not shown".
+- **Status:** Accepted
 - **Date:** 2026-12-24
 
 ## Context
@@ -35,8 +35,24 @@ a comparison digit by digit.
 - Script time in a throwaway Redis without persistence, three alternating pairs: 1.41, 1.54, 1.82 s per 10,000 trades
   before; 0.67, 0.96, 1.10 s after.
 
-## Not shown
+- End to end on a quiet laptop at 128 connections, eight runs in the order A B B A A B B A
+  ([raw output](../benchmarks/raw/2026-12-24/ceiling/README.md)):
 
-Six alternating load runs gave 879, 1,187 and 1,156 requests/s before and 1,186, 1,285 and 1,160 after. The ranges
-overlap, and another project was using three to four cores of the same laptop, so this is not evidence of a gain end to
-end. It has to be repeated on a quiet machine.
+| | Runs, requests/s | Mean |
+| :--- | :--- | ---: |
+| Before | 1,449, 1,335, 1,197, 1,270 | 1,313 |
+| With the short way | 1,480, 1,510, 1,410, 1,482 | 1,470 |
+
+About 12% more. The short way was ahead in each of the four neighbouring pairs, by 2 to 18%. The ranges still overlap by
+one run, and a single run of the old script a few minutes later reached 1,631, so the size of the gain is uncertain.
+Fourteen earlier runs on the same laptop while it was busy were too noisy to show one.
+
+## Tried and not kept
+
+A CPU profile of the gateway showed two things that looked wasteful: every order's token was verified twice, and the
+thread that follows `orders.events` fetched a few records at a time (14% of the samples). Verifying once and waiting
+5 ms between fetches gave 1,484, 1,414, 1,390 and 1,587 requests/s against 1,538, 1,441, 1,554 and 1,309 without: means
+of 1,469 and 1,460. That is no gain, so the simpler code stays.
+
+The same runs showed that a gateway costs about 2.2 ms of CPU per request in the first minute after a start and about
+1.2 ms after that, while the JVM compiles its code. Compare only runs of the same age.

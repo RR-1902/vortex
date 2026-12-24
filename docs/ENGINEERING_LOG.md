@@ -387,4 +387,20 @@ After the merge, every benchmark was run on the merged code with one script, `sc
   container.
 - **Lesson:** write down the power mode and what else is running with every number.
 
-<!-- Sections 14+ are appended as each piece of work lands. -->
+## 14. Looking for the laptop's ceiling (2026-12-24)
+
+- **A wrong claim, corrected.** 1,362 to 1,476 requests/s had been called the ceiling of this laptop. The load generator
+  had only 32 connections, and each waits for its answer, so it could not ask for more. With 64, 128 and 256 connections
+  the laptop gave 1,469, 1,631 and 1,676 (one run each). The last step doubles the waiting time for 3% more work: that is
+  the ceiling. `scripts/ceiling.sh` repeats the sweep.
+- **One change that helped.** The trade script in Redis makes 15 commands instead of 39
+  ([ADR 0022](adr/0022-short-way-for-exact-amounts-in-the-trade-script.md)): 1,313 to 1,470 requests/s on average.
+- **One that did not.** Two hot spots in a CPU profile of the gateway were removed and nothing changed, so the code was put
+  back. A profile shows where CPU goes, not what the requests are waiting for.
+- **A test that depended on the machine's mood.** The test that a write to an unreachable Kafka gives up in time failed on
+  a busy laptop (3.6 to 4.9 s, limit 3 s). It also timed the loading of the Kafka client's classes. An untimed write now
+  comes first; the next run measured 1.55 s. The limit is unchanged.
+- **Lesson:** alternate the versions, and compare runs of the same age. A service that has just started uses about twice
+  the CPU per request.
+
+<!-- Sections 15+ are appended as each piece of work lands. -->

@@ -42,6 +42,12 @@ class KafkaOrderPublisherTest {
             port = s.getLocalPort(); // closed again at once: connections to it are refused
         }
         final Duration ack = Duration.ofMillis(1_500);
+        // Not timed: the first write of a JVM also loads the Kafka client's classes, which took over two seconds
+        // more on a busy machine. The bound below is about waiting for the broker, on a producer that is new.
+        try (KafkaOrderPublisher first = new KafkaOrderPublisher("127.0.0.1:" + port,
+                TopicNames.withSuffix("unreachable"), ack)) {
+            assertThrows(IllegalStateException.class, () -> first.accept(ORDER));
+        }
         try (KafkaOrderPublisher log = new KafkaOrderPublisher("127.0.0.1:" + port,
                 TopicNames.withSuffix("unreachable"), ack)) {
             for (int attempt = 0; attempt < 2; attempt++) { // the second write must not wait longer than the first
