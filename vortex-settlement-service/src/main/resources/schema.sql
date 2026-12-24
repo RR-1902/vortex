@@ -47,18 +47,10 @@ CREATE TABLE IF NOT EXISTS processed_events (
     processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Transactional Outbox for reliable post-commit Redis balance cache synchronization.
-CREATE TABLE IF NOT EXISTS outbox_events (
-    outbox_id BIGSERIAL PRIMARY KEY,
-    aggregate_type VARCHAR(32) NOT NULL,
-    aggregate_id VARCHAR(64) NOT NULL,
-    event_type VARCHAR(32) NOT NULL,
-    payload JSONB NOT NULL,
-    published_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_outbox_unpublished ON outbox_events (created_at) WHERE published_at IS NULL;
+-- Removed in ADR 0014: outbox_events was written for every trade and never read (Redis follows the Kafka
+-- event stream instead). Databases created from an earlier version of this file still have it; dropping the
+-- table also drops its index idx_outbox_unpublished.
+DROP TABLE IF EXISTS outbox_events;
 
 -- Remaining unspent hold per order. Placed when the engine logs the order (ORDER_HOLD), reduced by each
 -- trade in the same transaction as the settlement, released to available when the order finishes.
@@ -68,4 +60,30 @@ CREATE TABLE IF NOT EXISTS order_holds (
     asset VARCHAR(16) NOT NULL,
     remaining NUMERIC(20, 0) NOT NULL CHECK (remaining >= 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ADR 0018 (third review, H1): the amount an ORDER_HOLD locked, so that a redelivered ORDER_HOLD can be compared
+-- with what was applied the first time. NULL on rows written before the column existed (not compared).
+ALTER TABLE order_holds ADD COLUMN IF NOT EXISTS amount NUMERIC(20, 0);
+
+-- ADR 0018 (third review, M1): what each deposit was. The deposit's processed_events key is "deposit:<eventId>",
+-- so a deposit id can never be mistaken for an engine event id (or the reverse); this row is what a redelivered
+-- deposit is compared with before Redis is credited again.
+CREATE TABLE IF NOT EXISTS deposits (
+    event_id VARCHAR(128) PRIMARY KEY,
+    account_id BIGINT NOT NULL,
+    asset VARCHAR(16) NOT NULL,
+    amount NUMERIC(20, 0) NOT NULL CHECK (amount > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ADR 0018 (third review, M2): the identity of each topic a consumer group of the ledger reads. Kafka deletes a
+-- group's committed offsets together with a deleted topic, so a recreated topic is otherwise indistinguishable
+-- from a first start; the settlement service refuses to start when the topic id differs from the one recorded.
+CREATE TABLE IF NOT EXISTS consumer_topics (
+    group_id VARCHAR(255) NOT NULL,
+    topic VARCHAR(255) NOT NULL,
+    topic_id VARCHAR(64) NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (group_id, topic)
 );

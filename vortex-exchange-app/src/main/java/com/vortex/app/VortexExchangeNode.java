@@ -9,7 +9,9 @@ import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TradeExecutedMessage;
 import com.vortex.gateway.ApiGatewayPipeline;
 import com.vortex.gateway.InMemoryIdempotencyStore;
+import com.vortex.gateway.InMemoryOrderIdAllocator;
 import com.vortex.gateway.JwtVerifier;
+import com.vortex.gateway.PendingIntentRecovery;
 import com.vortex.gateway.SlidingWindowRateLimiter;
 import com.vortex.marketdata.L2OrderBookView;
 import com.vortex.marketdata.MarketDataBroadcaster;
@@ -37,17 +39,21 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Wires all Vortex modules into a runnable single-node exchange pipeline for local demos,
  * integration testing, and end-to-end verification:
  * <pre>
- *   REST/HTTP -> ApiGatewayPipeline (JWT, Rate Limit, Idempotency)
+ *   REST/HTTP -> ApiGatewayPipeline (JWT, Rate Limit, Idempotency, gateway-assigned order id, write-ahead intent)
  *             -> PreTradeRiskService (Atomic Balance Hold)
  *             -> MatchingEngine (Disruptor 4.0 Ring Buffer)
  *             -> DoubleEntryLedgerService (ACID Settlement) + ReconciliationWorker
  *             -> L2OrderBookView + MarketDataBroadcaster + VortexMetrics
  * </pre>
+ * Order ids come from an in-memory allocator and are never reused, so the ledger event ids derived from them
+ * ({@code lock-<orderId>}, {@code release-<orderId>}) are unique for the life of the process.
  */
 public final class VortexExchangeNode implements AutoCloseable {
     private final SymbolConfig symbol;
@@ -62,11 +68,28 @@ public final class VortexExchangeNode implements AutoCloseable {
     private final OrderBook orderBook;
     private final MatchingEngine matchingEngine;
     private final ApiGatewayPipeline gateway;
+    private final PendingIntentRecovery intentRecovery;
     private final AtomicLong ordersProcessed = new AtomicLong();
     private final AtomicLong lastSubmittedSequence = new AtomicLong(-1L);
 
+    /**
+     * A request is left to its own thread for this long before the recovery sweeper will resume it. Here the
+     * hand-off to the engine is an in-memory call, so a request only gets this old if that call threw.
+     */
+    private static final Duration INTENT_STALE_AFTER = Duration.ofSeconds(30);
+
     public VortexExchangeNode(final SymbolConfig symbol, final byte[] jwtSecret,
                               final int rateLimitPerSecond, final int wsQueueCapacity) {
+        this(symbol, jwtSecret, rateLimitPerSecond, wsQueueCapacity, UnaryOperator.identity());
+    }
+
+    /**
+     * @param orderLogDecorator wraps the hand-off to the matching engine (this node's "order log"), so tests can
+     *                          make it fail the way a real log write can
+     */
+    VortexExchangeNode(final SymbolConfig symbol, final byte[] jwtSecret,
+                       final int rateLimitPerSecond, final int wsQueueCapacity,
+                       final UnaryOperator<Consumer<OrderCommandMessage>> orderLogDecorator) {
         this.symbol = symbol;
         this.jwtVerifier = new JwtVerifier(jwtSecret);
         this.riskHoldStore = new AtomicInMemoryBalanceHoldStore();
@@ -85,23 +108,29 @@ public final class VortexExchangeNode implements AutoCloseable {
                 new YieldingWaitStrategy(),
                 (cmd, seq, endOfBatch) -> ordersProcessed.incrementAndGet());
 
+        final InMemoryIdempotencyStore idempotencyStore = new InMemoryIdempotencyStore();
         this.gateway = new ApiGatewayPipeline(
                 jwtVerifier,
                 new SlidingWindowRateLimiter(rateLimitPerSecond, 1_000L),
-                new InMemoryIdempotencyStore(),
+                idempotencyStore,
+                new InMemoryOrderIdAllocator(),
                 riskService,
-                this::dispatchToMatchingEngine,
+                orderLogDecorator.apply(this::dispatchToMatchingEngine),
                 Duration.ofMinutes(5));
+        this.intentRecovery = new PendingIntentRecovery(gateway, idempotencyStore, INTENT_STALE_AFTER, 256,
+                Duration.ofSeconds(1));
 
         this.matchingEngine.start();
+        this.intentRecovery.start();
     }
 
     /**
-     * Credits initial funds atomically into both the hot pre-trade risk store and the settlement ledger.
+     * Credits funds into both the settlement ledger and the hot pre-trade risk store, each at most once per
+     * {@code eventId}, so a repeated deposit event cannot make the two disagree.
      */
     public void deposit(final String eventId, final long accountId, final String asset, final long amount) {
         ledger.deposit(eventId, accountId, asset, amount);
-        riskHoldStore.creditAvailable(accountId, asset, amount);
+        riskHoldStore.creditAvailableOnce(eventId, accountId, asset, amount);
     }
 
     public ApiGatewayPipeline.HttpResponse submitOrder(
@@ -113,6 +142,18 @@ public final class VortexExchangeNode implements AutoCloseable {
                 ? order.price()
                 : 0L;
         return gateway.submitOrder(authHeader, idempotencyKey, order, notionalCap, now);
+    }
+
+    /**
+     * Runs one recovery sweep as if {@code INTENT_STALE_AFTER} had already passed, resuming every request that
+     * is still unfinished. Returns how many were resumed.
+     */
+    int recoverPendingIntentsNow() {
+        return intentRecovery.runOnce(System.currentTimeMillis() + INTENT_STALE_AFTER.toMillis());
+    }
+
+    public PendingIntentRecovery intentRecovery() {
+        return intentRecovery;
     }
 
     public void awaitDrained() {
@@ -145,7 +186,19 @@ public final class VortexExchangeNode implements AutoCloseable {
         return reconciliationWorker.reconcile();
     }
 
+    /**
+     * The book as of the last command the engine has finished. Callers wait for their command first
+     * ({@link #awaitDrained}); the view is told here that nothing more is coming for it, because in one
+     * process there is no "next diff" to prove a command complete (see {@link L2OrderBookView}).
+     */
     public L2OrderBookView.DepthSnapshot depthSnapshot(final int maxDepth) {
+        // Wait for every command submitted so far, then fold in only those: a command submitted meanwhile may be
+        // half way through its diffs, and settle() would show it half applied (third review L3).
+        final long completed = lastSubmittedSequence.get();
+        if (completed >= 0L) {
+            matchingEngine.awaitProcessed(completed);
+        }
+        l2View.settleThrough(completed);
         return l2View.snapshot(maxDepth);
     }
 
@@ -226,9 +279,15 @@ public final class VortexExchangeNode implements AutoCloseable {
          */
         private void mirrorTradeIntoRiskStore(final TradeEvent trade) {
             final long notional = Math.multiplyExact(trade.price, trade.quantity);
-            riskHoldStore.applyTrade("sym-" + trade.symbolId + "-trade-" + trade.tradeId, trade.buyOrderId,
+            final var result = riskHoldStore.applyTrade(trade.symbolId, trade.tradeId, trade.buyOrderId,
                     trade.sellOrderId, trade.buyerAccountId, trade.sellerAccountId, symbol.quoteAsset(),
                     symbol.baseAsset(), notional, trade.quantity);
+            if (!result.applied()) {
+                // In one process every trade is new and the next in line; anything else means the two books
+                // have already diverged, and carrying on would only hide where.
+                throw new IllegalStateException("trade " + trade.tradeId + " was not applied to the risk store: "
+                        + result);
+            }
         }
 
         /**
@@ -266,6 +325,7 @@ public final class VortexExchangeNode implements AutoCloseable {
 
     @Override
     public void close() {
+        intentRecovery.close();
         matchingEngine.close();
     }
 }

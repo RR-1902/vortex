@@ -1,0 +1,9 @@
+.git
+.env
+**/target
+**/node_modules
+vortex-web/dist
+docs
+observability
+*.md
+.claude

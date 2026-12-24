@@ -4,12 +4,15 @@ import com.vortex.contracts.OrderCommandMessage;
 import com.vortex.contracts.SymbolConfig;
 import com.vortex.contracts.TopicNames;
 import com.vortex.gateway.ApiGatewayPipeline;
-import com.vortex.gateway.InMemoryIdempotencyStore;
 import com.vortex.gateway.JwtVerifier;
 import com.vortex.gateway.KafkaOrderPublisher;
-import com.vortex.gateway.SlidingWindowRateLimiter;
+import com.vortex.gateway.PendingIntentRecovery;
+import com.vortex.gateway.RedisOrderAdmission;
+import com.vortex.gateway.RedisOrderIdAllocator;
+import com.vortex.gateway.RedisPerimeterClient;
 import com.vortex.marketdata.L2OrderBookView;
 import com.vortex.marketdata.MarketDataKafkaConsumer;
+import com.vortex.matching.book.OrderIdReplayWindow;
 import com.vortex.matching.eventsource.KafkaEventPublisher;
 import com.vortex.matching.eventsource.KafkaMatchingConsumerLoop;
 import com.vortex.matching.model.OrderBookSnapshot;
@@ -52,7 +55,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The whole distributed exchange against real Kafka, PostgreSQL and Redis, every component talking only
- * through Kafka: gateway (JWT, idempotency, Redis Lua risk holds) -> orders.inbound -> matching engine ->
+ * through Kafka: gateway (JWT, Redis rate limit, Redis idempotency with write-ahead intents, Redis order id
+ * sequence, Redis Lua risk holds, intent recovery sweeper) -> orders.inbound -> matching engine ->
  * settlement.events -> PostgreSQL ledger and Redis risk sync; orderbook.diffs -> market-data L2 view.
  *
  * <p>After a random order flow and then a cancel of every order, it checks the properties that matter:
@@ -61,7 +65,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Skipped unless {@code VORTEX_LIVE=1}.
  */
 class DistributedExchangeLiveTest {
-    private static final String BOOTSTRAP = "localhost:9092";
+    private static final String BOOTSTRAP = System.getenv().getOrDefault("VORTEX_KAFKA_BOOTSTRAP", "localhost:9092");
+    private static final String REDIS_URL = System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379");
     /** A fresh symbol id per run, so this run's trade ids ((symbolId << 40) | n) never meet an earlier run's. */
     private static SymbolConfig BTC_USD;
     private static final byte[] JWT_SECRET = "vortex-distributed-live-test-secret-32b!".getBytes(StandardCharsets.UTF_8);
@@ -80,13 +85,16 @@ class DistributedExchangeLiveTest {
         final TopicNames topics = TopicNames.withSuffix(suffix);
         createTopics(topics);
         final long acctBase = run % 100_000L * 1_000L + 900_000_000L;
-        final long orderBase = run % 100_000L * 100_000L;
 
         try (HikariDataSource ds = PostgresDataSources.pooled(
                 System.getenv().getOrDefault("VORTEX_DB_URL", "jdbc:postgresql://127.0.0.1:5432/vortex"),
                 System.getenv().getOrDefault("VORTEX_DB_USER", "vortex"), System.getenv("VORTEX_DB_PASSWORD"), 8);
-             RedisBalanceHoldStore redis = new RedisBalanceHoldStore(
-                     System.getenv().getOrDefault("VORTEX_REDIS_URL", "redis://127.0.0.1:6379"));
+             RedisBalanceHoldStore redis = new RedisBalanceHoldStore(REDIS_URL);
+             // The order id sequence is the deployment-wide default key on purpose: holds and their tombstones
+             // are keyed by order id in this same Redis, so every run must draw from the one sequence. The
+             // pending-intent index is per run, so this run's sweeper only sees this run's requests.
+             RedisPerimeterClient perimeter = new RedisPerimeterClient(REDIS_URL, "idem:pending:" + suffix,
+                     RedisPerimeterClient.DEFAULT_ORDER_SEQUENCE_KEY);
              KafkaEventPublisher enginePublisher = new KafkaEventPublisher(BOOTSTRAP, topics);
              KafkaOrderPublisher orderLog = new KafkaOrderPublisher(BOOTSTRAP, topics, Duration.ofSeconds(10))) {
             applySchema(ds);
@@ -98,8 +106,8 @@ class DistributedExchangeLiveTest {
                 final long acct = acctBase + i;
                 ledger.deposit("e2e-dep-u-" + acct, acct, "USD", USD_DEPOSIT);
                 ledger.deposit("e2e-dep-b-" + acct, acct, "BTC", BTC_DEPOSIT);
-                redis.creditAvailable(acct, "USD", USD_DEPOSIT);
-                redis.creditAvailable(acct, "BTC", BTC_DEPOSIT);
+                assertTrue(redis.creditAvailableOnce("e2e-dep-u-" + acct, acct, "USD", USD_DEPOSIT));
+                assertTrue(redis.creditAvailableOnce("e2e-dep-b-" + acct, acct, "BTC", BTC_DEPOSIT));
             }
 
             final KafkaMatchingConsumerLoop engine = new KafkaMatchingConsumerLoop(BOOTSTRAP, "engine-" + suffix,
@@ -125,9 +133,26 @@ class DistributedExchangeLiveTest {
             threads.add(Thread.ofPlatform().name("market-data").start(marketData));
 
             final JwtVerifier jwt = new JwtVerifier(JWT_SECRET);
+            // Every NEW_ORDER exactly as it went onto the log, so a second copy can be put there later.
+            final List<OrderCommandMessage> loggedNewOrders = java.util.Collections.synchronizedList(new ArrayList<>());
+            // The deployed admission: rate limit, claim, order id and reserve in one script (ADR 0020).
             final ApiGatewayPipeline gateway = new ApiGatewayPipeline(jwt,
-                    new SlidingWindowRateLimiter(1_000_000, 1_000L), new InMemoryIdempotencyStore(),
-                    new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), orderLog, Duration.ofMinutes(5));
+                    new RedisOrderAdmission(perimeter, 1_000_000, 1_000L, new RedisOrderIdAllocator(perimeter),
+                            redis.orderSeenTtl()), perimeter,
+                    new PreTradeRiskService(redis, Map.of(BTC_USD.symbol(), BTC_USD)), cmd -> {
+                        orderLog.accept(cmd);
+                        if ("NEW_ORDER".equals(cmd.commandType())) {
+                            loggedNewOrders.add(cmd);
+                        }
+                    }, Duration.ofMinutes(5), ApiGatewayPipeline.DEFAULT_INTENT_TTL);
+            // Order ids advance with the clock (8 per millisecond), so the engine's replay window is also a span
+            // of wall time; the sweeper must be able to re-publish an abandoned order well inside it.
+            final Duration staleAfter = Duration.ofSeconds(30), sweepPeriod = Duration.ofSeconds(1);
+            RedisOrderIdAllocator.requireRecoveryWithinReplayWindow(staleAfter, sweepPeriod,
+                    OrderIdReplayWindow.DEFAULT_WINDOW_SIZE);
+            final PendingIntentRecovery intentRecovery = new PendingIntentRecovery(gateway, perimeter,
+                    staleAfter, 100, sweepPeriod);
+            intentRecovery.start();
             final Map<Long, String> tokens = new HashMap<>();
             for (int i = 0; i < ACCOUNTS; i++) {
                 tokens.put(acctBase + i, "Bearer " + jwt.issueToken(acctBase + i, Instant.now().plusSeconds(3_600)));
@@ -140,7 +165,6 @@ class DistributedExchangeLiveTest {
             int submitted = 0;
             for (int i = 0; i < ORDERS; i++) {
                 final long acct = acctBase + rnd.nextInt(ACCOUNTS);
-                final long orderId = orderBase + i + 1;
                 final int kind = rnd.nextInt(100);
                 final OrderCommandMessage msg;
                 if (kind < 15 && !accepted.isEmpty()) {
@@ -157,9 +181,9 @@ class DistributedExchangeLiveTest {
                 final long price = 10_000L + (buy ? -1 : 1) * rnd.nextInt(30) - (buy ? 0 : 10);
                 if (kind < 20 && buy) {
                     final long cap = 10_050L * qty * (50 + rnd.nextInt(60)) / 100; // sometimes binds
-                    msg = newOrder(orderId, acct, "BUY", "MARKET", "IOC", cap, qty, "n" + i);
+                    msg = newOrder(acct, "BUY", "MARKET", "IOC", cap, qty, "n" + i);
                 } else {
-                    msg = newOrder(orderId, acct, buy ? "BUY" : "SELL", "LIMIT", kind < 30 ? "IOC" : "GTC",
+                    msg = newOrder(acct, buy ? "BUY" : "SELL", "LIMIT", kind < 30 ? "IOC" : "GTC",
                             price, qty, "n" + i);
                 }
                 final long t0 = System.nanoTime();
@@ -168,9 +192,35 @@ class DistributedExchangeLiveTest {
                 submitNanos[submitted++] = System.nanoTime() - t0;
                 assertTrue(resp.statusCode() == 202 || resp.statusCode() == 422, resp.statusCode() + " " + resp.body());
                 if (resp.statusCode() == 202) {
+                    // The gateway assigned the order id; cancels below refer to it.
+                    final long orderId = resp.acceptedOrderId().orElseThrow();
+                    assertTrue(accepted.isEmpty() || orderId > accepted.get(accepted.size() - 1)[0],
+                            "order ids must increase");
                     accepted.add(new long[]{orderId, acct});
                 }
             }
+
+            // 1b. Put a second copy of every 5th order command on the log, byte for byte, as a gateway does when
+            // it re-publishes after a lost acknowledgement. By now some originals have filled, some were cancelled
+            // and some still rest. None may execute again: no new trade, and every balance check below still holds.
+            final long endBeforeReplay = logEnd(topics);
+            waitFor("engine to drain before the replay", () -> engine.lastProcessedOffset() >= endBeforeReplay - 1);
+            waitFor("consumers to go idle before the replay", () -> quiet(settlement, riskSync));
+            final long tradesBeforeReplay = countTrades(ds, acctBase, ACCOUNTS);
+            int replayed = 0;
+            final List<OrderCommandMessage> firstCopies = new ArrayList<>(loggedNewOrders);
+            for (int i = 0; i < firstCopies.size(); i += 5) {
+                orderLog.accept(firstCopies.get(i));
+                replayed++;
+            }
+            assertTrue(replayed > 100, "the replay must cover a meaningful number of orders, was " + replayed);
+            final long endAfterReplay = logEnd(topics);
+            waitFor("engine to drain the replayed copies", () -> engine.lastProcessedOffset() >= endAfterReplay - 1);
+            waitFor("consumers to go idle after the replay", () -> quiet(settlement, riskSync));
+            assertNull(settlement.failure(), () -> "settlement failed on a replayed command: " + settlement.failure());
+            assertEquals(tradesBeforeReplay, countTrades(ds, acctBase, ACCOUNTS),
+                    "a re-published order command must never execute a second time");
+            System.out.printf("[LIVE e2e] re-published %,d order commands: 0 new trades%n", replayed);
 
             // 2. Cancel everything still resting, so every hold must end released.
             int cancelIdx = 0;
@@ -186,6 +236,9 @@ class DistributedExchangeLiveTest {
             waitFor("engine to drain orders.inbound", () -> engine.lastProcessedOffset() >= inboundEnd - 1);
             waitFor("settlement and risk sync to go idle", () -> quiet(settlement, riskSync));
 
+            intentRecovery.stop();
+            assertEquals(0L, perimeter.pendingCount(), "every request was finished: no intent may stay pending");
+            assertEquals(0L, intentRecovery.resumedCount(), "nothing failed, so the sweeper had nothing to resume");
             engine.stop();
             settlement.stop();
             riskSync.stop();
@@ -236,6 +289,24 @@ class DistributedExchangeLiveTest {
                     lat[lat.length / 2] / 1e6, lat[(int) (lat.length * 0.99)] / 1e6,
                     settlement.appliedCount(), marketData.diffCount());
             assertTrue(trades > 0, "the flow must produce trades");
+        } finally {
+            removePermanentRedisMarkersOfThisRun(acctBase);
+        }
+    }
+
+    /**
+     * Deposit markers and the per-symbol trade mark are permanent by design. This run's accounts and symbol id
+     * are never used again, so its markers are removed (exactly those) rather than left in the shared Redis.
+     */
+    private static void removePermanentRedisMarkersOfThisRun(final long acctBase) {
+        final io.lettuce.core.RedisClient client = io.lettuce.core.RedisClient.create(REDIS_URL);
+        try (var connection = client.connect()) {
+            for (int i = 0; i < ACCOUNTS; i++) {
+                connection.sync().del("credited:e2e-dep-u-" + (acctBase + i), "credited:e2e-dep-b-" + (acctBase + i));
+            }
+            connection.sync().hdel(RedisBalanceHoldStore.LAST_TRADE_KEY, String.valueOf(BTC_USD.symbolId()));
+        } finally {
+            client.shutdown();
         }
     }
 
@@ -269,10 +340,11 @@ class DistributedExchangeLiveTest {
         }
     }
 
-    private static OrderCommandMessage newOrder(final long id, final long acct, final String side, final String type,
+    /** No order id: the gateway assigns it and returns it in the accepted response. */
+    private static OrderCommandMessage newOrder(final long acct, final String side, final String type,
                                                 final String tif, final long price, final long qty, final String evt) {
-        return new OrderCommandMessage(evt, "NEW_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(), id, acct, side, type,
-                tif, "CANCEL_RESTING", price, qty, System.nanoTime(), id);
+        return new OrderCommandMessage(evt, "NEW_ORDER", BTC_USD.symbolId(), BTC_USD.symbol(), 0L, acct, side, type,
+                tif, "CANCEL_RESTING", price, qty, System.nanoTime(), 0L);
     }
 
     private static OrderCommandMessage cancel(final long orderId, final long acct, final String evt) {
@@ -284,10 +356,12 @@ class DistributedExchangeLiveTest {
         try (Admin admin = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP))) {
             final List<NewTopic> list = new ArrayList<>();
             for (final String name : List.of(t.ordersInbound(), t.tradesExecuted(), t.ordersEvents(), t.orderbookDiffs(),
-                    t.ordersDlq(), t.settlementEvents())) {
+                    t.ordersDlq(), t.settlementEvents(), t.fundsCommands())) {
                 list.add(new NewTopic(name, 3, (short) 1));
             }
-            admin.createTopics(list).all().get(30, TimeUnit.SECONDS);
+            // Generous: on a shared broker that already carries hundreds of partitions, creating 21 more has been
+            // seen to take longer than 30 s. This is a set-up step, not something the test measures.
+            admin.createTopics(list).all().get(5, TimeUnit.MINUTES);
         }
     }
 

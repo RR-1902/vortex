@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Thread-safe sliding-window rate limiter mirroring {@code redis/rate_limit.lua}.
  */
-public final class SlidingWindowRateLimiter {
+public final class SlidingWindowRateLimiter implements RateLimiter {
     public record Decision(boolean allowed, int remaining, int current) {
     }
 
@@ -24,6 +24,7 @@ public final class SlidingWindowRateLimiter {
         this.windowMillis = windowMillis;
     }
 
+    @Override
     public Decision allow(final String key, final long nowMillis) {
         final Deque<Long> q = buckets.computeIfAbsent(key, ignored -> new ArrayDeque<>());
         final long cutoff = nowMillis - windowMillis;

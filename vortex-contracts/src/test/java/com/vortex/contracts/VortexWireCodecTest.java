@@ -37,6 +37,55 @@ class VortexWireCodecTest {
     }
 
     @Test
+    void roundTripsFundsDepositAndRejectsCorruptFrames() {
+        final FundsDepositMessage dep = new FundsDepositMessage("dep-42-0001", 42L, "USD", 1_000_000L, 12347L);
+        final byte[] encoded = VortexWireCodec.encodeFundsDeposit(dep);
+        assertEquals(dep, VortexWireCodec.decodeFundsDeposit(encoded));
+        assertEquals(VortexWireCodec.MessageType.FUNDS_DEPOSIT, VortexWireCodec.messageType(encoded));
+
+        final byte[] unknownType = Arrays.copyOf(encoded, encoded.length);
+        unknownType[3] = 7;
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.messageType(unknownType));
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.decodeFundsDeposit(unknownType));
+
+        // every proper prefix is rejected, wherever the cut falls (header, string length, string body, long)
+        for (int len = 0; len < encoded.length; len++) {
+            final byte[] truncated = Arrays.copyOf(encoded, len);
+            assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.decodeFundsDeposit(truncated));
+        }
+        final byte[] trailing = Arrays.copyOf(encoded, encoded.length + 1);
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.decodeFundsDeposit(trailing));
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.decodeFundsDeposit(
+                VortexWireCodec.encodeOrderHold(new OrderHoldMessage("h", 1L, 2L, 1, "BUY", 5L, 1L))));
+    }
+
+    @Test
+    void fundsDepositRejectsValuesTheLedgerCannotStore() {
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, "USD", 0L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, "USD", -5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 0L, "USD", 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, " ", 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, null, 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e", 1L, "A".repeat(17), 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("", 1L, "USD", 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage(null, 1L, "USD", 5L, 1L));
+        assertThrows(IllegalArgumentException.class, () -> new FundsDepositMessage("e".repeat(121), 1L, "USD", 5L, 1L));
+        new FundsDepositMessage("e".repeat(120), 1L, "A".repeat(16), 1L, 0L); // the limits themselves are allowed
+
+        // a frame that is well formed on the wire but carries a non-positive amount must not decode
+        final byte[] encoded = VortexWireCodec.encodeFundsDeposit(new FundsDepositMessage("e", 1L, "USD", 5L, 1L));
+        java.nio.ByteBuffer.wrap(encoded).putLong(encoded.length - 16, -5L);
+        assertThrows(IllegalArgumentException.class, () -> VortexWireCodec.decodeFundsDeposit(encoded));
+    }
+
+    @Test
+    void topicSetsIncludeFundsCommandsWithTheSameSuffixRule() {
+        assertEquals("funds.commands", TopicNames.defaults().fundsCommands());
+        assertEquals("funds.commands.run7", TopicNames.withSuffix("run7").fundsCommands());
+        assertEquals("settlement.events.run7", TopicNames.withSuffix("run7").settlementEvents());
+    }
+
+    @Test
     void rejectsMalformedOrCorruptedFramesForDlqRouting() {
         final byte[] encoded = VortexWireCodec.encodeBookDiff(
                 new BookDiffMessage(1, "SELL", 100L, 0L, 0, 1L, 1L));

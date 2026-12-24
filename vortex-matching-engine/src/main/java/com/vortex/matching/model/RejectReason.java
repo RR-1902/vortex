@@ -14,5 +14,11 @@ public enum RejectReason {
     NO_LIQUIDITY,
     SELF_TRADE_PREVENTED,
     /** A MARKET BUY stopped because the next unit would exceed its quote spending cap. */
-    MARKET_NOTIONAL_CAP
+    MARKET_NOTIONAL_CAP,
+    /**
+     * The order id is so far behind the newest id (at least one replay window) that the engine can no longer
+     * tell whether it was already processed, so it is refused. Unlike {@link #DUPLICATE_ORDER_ID} this ends the
+     * order's funds hold: whatever the original did, it is not resting any more.
+     */
+    STALE_ORDER_ID
 }

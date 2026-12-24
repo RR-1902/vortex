@@ -15,7 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  unit:
+    name: Unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -27,7 +28,75 @@ jobs:
           distribution: temurin
           java-version: "25"
           cache: maven
-      # Unit + integration tests. The live Kafka/PostgreSQL/Redis tests skip themselves
-      # unless VORTEX_LIVE=1, so CI needs no Docker services.
+      # The live Kafka/PostgreSQL/Redis tests skip themselves unless VORTEX_LIVE=1.
       - name: Build and test
         run: chmod +x mvnw && ./mvnw -B -ntp test
+
+  live:
+    name: Live tests (Kafka, PostgreSQL, Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      # Credentials for containers that exist only for this job: generated per run, never written down.
+      - name: Generate throwaway credentials
+        run: |
+          {
+            echo "VORTEX_DB_USER=vortex"
+            echo "VORTEX_DB_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_GRAFANA_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_JWT_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - name: Start Kafka, PostgreSQL and Redis
+        run: docker compose up -d --wait kafka postgres redis
+      # Every headline claim in the README is one of these tests: crash recovery, fund holds under
+      # contention, the ledger under concurrency, and the distributed end-to-end run.
+      - name: Build and run all tests against the stack
+        run: chmod +x mvnw && VORTEX_LIVE=1 ./mvnw -B -ntp test
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200 kafka postgres redis
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  web:
+    name: Frontend build and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: vortex-web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: vortex-web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: The readable benchmark page matches its data
+        run: node ../scripts/benchmarks.mjs --check
+
+  images:
+    name: Container images build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate throwaway credentials
+        run: |
+          {
+            echo "VORTEX_DB_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_GRAFANA_PASSWORD=$(openssl rand -hex 16)"
+            echo "VORTEX_JWT_SECRET=$(openssl rand -hex 32)"
+          } >> "$GITHUB_ENV"
+      - name: Build every service image
+        run: docker compose --profile app build

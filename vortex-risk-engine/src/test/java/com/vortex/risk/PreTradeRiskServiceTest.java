@@ -22,8 +22,8 @@ class PreTradeRiskServiceTest {
     @Test
     void reservesQuoteForBuyAndBaseForSellAndPreventsOverdraft() {
         final AtomicInMemoryBalanceHoldStore store = new AtomicInMemoryBalanceHoldStore();
-        store.creditAvailable(1L, "USD", 100_000L);
-        store.creditAvailable(2L, "BTC", 10L);
+        store.creditAvailableOnce("dep-1", 1L, "USD", 100_000L);
+        store.creditAvailableOnce("dep-2", 2L, "BTC", 10L);
 
         final PreTradeRiskService risk = new PreTradeRiskService(store, Map.of("BTC-USD", BTC_USD));
 
@@ -44,8 +44,8 @@ class PreTradeRiskServiceTest {
         assertEquals("INSUFFICIENT_FUNDS", badBuy.reason());
 
         // Cancel releases full hold idempotently.
-        risk.releaseHold(101L, 0L);
-        risk.releaseHold(101L, 0L);
+        store.release(101L, 0L);
+        store.release(101L, 0L);
         assertEquals(new BalanceHoldStore.Balance(100_000L, 0L), store.getBalance(1L, "USD"));
 
         // Sell reserves base asset.
@@ -57,7 +57,7 @@ class PreTradeRiskServiceTest {
     @Test
     void concurrentBurstCannotDoubleSpendAvailableBalance() throws Exception {
         final AtomicInMemoryBalanceHoldStore store = new AtomicInMemoryBalanceHoldStore();
-        store.creditAvailable(1L, "USD", 1_000L);
+        store.creditAvailableOnce("dep-3", 1L, "USD", 1_000L);
         final PreTradeRiskService risk = new PreTradeRiskService(store, Map.of("BTC-USD", BTC_USD));
 
         final int attempts = 50;
@@ -86,7 +86,7 @@ class PreTradeRiskServiceTest {
     @Test
     void rejectsOverflowingNotionalAndMissingMarketBuyCap() {
         final AtomicInMemoryBalanceHoldStore store = new AtomicInMemoryBalanceHoldStore();
-        store.creditAvailable(1L, "USD", 1_000L);
+        store.creditAvailableOnce("dep-4", 1L, "USD", 1_000L);
         final PreTradeRiskService risk = new PreTradeRiskService(store, Map.of("BTC-USD", BTC_USD));
 
         final var overflow = risk.evaluateAndReserve(order(1L, 1L, "BUY", "LIMIT", Long.MAX_VALUE, 2L), 0L);
@@ -96,6 +96,50 @@ class PreTradeRiskServiceTest {
         final var marketNoCap = risk.evaluateAndReserve(order(2L, 1L, "BUY", "MARKET", 0L, 1L), 0L);
         assertFalse(marketNoCap.accepted());
         assertEquals("MISSING_MARKET_BUY_CAP", marketNoCap.reason());
+    }
+
+    /** What can be decided without a balance is decided by staticRejection, identically to evaluateAndReserve. */
+    @Test
+    void staticRejectionNamesEveryRefusalThatNeedsNoBalanceAndBoundsTheAmounts() {
+        final AtomicInMemoryBalanceHoldStore store = new AtomicInMemoryBalanceHoldStore();
+        final PreTradeRiskService risk = new PreTradeRiskService(store, Map.of("BTC-USD", BTC_USD));
+        final long max = com.vortex.contracts.AmountLimits.MAX_ORDER_AMOUNT;
+
+        assertEquals("INVALID_QUANTITY", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 100L, 0L), 0L).orElseThrow());
+        assertEquals("INVALID_PRICE", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 0L, 1L), 0L).orElseThrow());
+        assertEquals("MISSING_MARKET_BUY_CAP",
+                risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 1L), 0L).orElseThrow());
+        assertEquals("NOTIONAL_OVERFLOW",
+                risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", Long.MAX_VALUE, 2L), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", max + 1, 1L), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 1L, max + 1), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE",
+                risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 2_000_000_000L, 1_000_000_000L), 0L).orElseThrow());
+        // A sell holds only its quantity, but its limit price times its quantity is what its trades will credit.
+        assertEquals("AMOUNT_TOO_LARGE",
+                risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 2_000_000_000L, 1_000_000_000L), 0L).orElseThrow());
+        assertEquals("NOTIONAL_OVERFLOW",
+                risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", max, max), 0L).orElseThrow());
+        assertEquals("AMOUNT_TOO_LARGE", risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 1L), max + 1).orElseThrow());
+
+        // At the bounds, and for ordinary orders, nothing is refused here; no order id is needed to ask.
+        assertTrue(risk.staticRejection(order(0L, 0L, "BUY", "LIMIT", 1_000_000_000L, 1_000_000_000L), 0L).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "SELL", "LIMIT", 1L, max), 0L).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "BUY", "MARKET", 0L, 5L), max).isEmpty());
+        assertTrue(risk.staticRejection(order(0L, 0L, "SELL", "MARKET", 0L, 5L), 0L).isEmpty());
+
+        // evaluateAndReserve gives the same reasons (it is the same code), and reserves nothing for them.
+        assertEquals("AMOUNT_TOO_LARGE", risk.evaluateAndReserve(order(9L, 1L, "BUY", "LIMIT", max + 1, 1L), 0L).reason());
+        assertEquals("INVALID_QUANTITY", risk.evaluateAndReserve(order(9L, 1L, "BUY", "LIMIT", 100L, -1L), 0L).reason());
+    }
+
+    @Test
+    void exposesTheServersSymbolConfiguration() {
+        final PreTradeRiskService risk = new PreTradeRiskService(new AtomicInMemoryBalanceHoldStore(),
+                Map.of("BTC-USD", BTC_USD));
+        assertEquals(BTC_USD, risk.symbolConfig("BTC-USD").orElseThrow());
+        assertTrue(risk.symbolConfig("ETH-USD").isEmpty());
+        assertTrue(risk.symbolConfig(null).isEmpty());
     }
 
     private static OrderCommandMessage order(long id, long acct, String side, String type, long price, long qty) {

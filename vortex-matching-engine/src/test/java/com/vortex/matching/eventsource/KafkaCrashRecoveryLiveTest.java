@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -42,7 +43,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * Runs against Kafka from docker-compose; skipped unless {@code VORTEX_LIVE=1}.
  */
 class KafkaCrashRecoveryLiveTest {
-    private static final String BOOTSTRAP = "localhost:9092";
+    /** In the build container Kafka is reached by service name; the spawned engine process gets the same address. */
+    private static final String BOOTSTRAP = System.getenv().getOrDefault("VORTEX_KAFKA_BOOTSTRAP", "localhost:9092");
     private static final int SYMBOL_ID = 1;
     private static final String SYMBOL = "BTC-USD";
     private static final int ORDERS = 300_000;
@@ -52,19 +54,29 @@ class KafkaCrashRecoveryLiveTest {
     void killedEngineRecoversToTheExactSameOrderBook(@TempDir final Path snapshotDir) throws Exception {
         assumeTrue("1".equals(System.getenv("VORTEX_LIVE")), "live infra tests disabled");
         final String suffix = "crashtest-" + System.currentTimeMillis();
-        final String topic = TopicNames.withSuffix(suffix).ordersInbound();
+        final TopicNames names = TopicNames.withSuffix(suffix);
+        final String topic = names.ordersInbound();
         createTopic(topic);
+        // The engine's output topics exist before it starts. Left to auto-creation, its first flush waits for
+        // the broker to create six topics, which on a busy machine can outlast the kill window below; the engine
+        // was then killed at offset 511 (one poll batch) and the test reported a snapshot problem that was not one.
+        for (final String out : List.of(names.tradesExecuted(), names.ordersEvents(), names.orderbookDiffs(),
+                names.ordersDlq(), names.settlementEvents())) {
+            createTopic(out);
+        }
         final List<byte[]> log = generateOrders(ORDERS, 42L);
         produce(topic, log);
 
         // 1. Run the engine as its own OS process and kill it hard halfway through.
         final AtomicLong progress = new AtomicLong(-1L);
         final Process engine = startEngine(suffix, snapshotDir, progress);
-        final long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
+        final long killDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(300);
         while (progress.get() < ORDERS / 2 && System.nanoTime() < killDeadline && engine.isAlive()) {
             Thread.sleep(2L);
         }
         assertTrue(engine.isAlive(), "engine died on its own before the kill");
+        assertTrue(progress.get() >= ORDERS / 2, "engine only reached offset " + progress.get()
+                + " in 300 s; the machine is too slow for this test to mean anything, so it stops here");
         engine.destroyForcibly(); // TerminateProcess / SIGKILL: no hooks, no final snapshot, no flush
         engine.waitFor(30, TimeUnit.SECONDS);
         final long killedAt = progress.get();
@@ -113,6 +125,8 @@ class KafkaCrashRecoveryLiveTest {
         assertEquals(expected.lastTradeId(), actual.lastTradeId(), "trade count / trade ids diverged");
         assertEquals(expected.bids(), actual.bids(), "bids diverged (price, FIFO order, quantities)");
         assertEquals(expected.asks(), actual.asks(), "asks diverged (price, FIFO order, quantities)");
+        assertFalse(expected.replayWindow().isEmpty());
+        assertEquals(expected.replayWindow(), actual.replayWindow(), "order-id replay window diverged");
         System.out.printf("[LIVE kafka] book identical: %,d resting bids, %,d resting asks, %,d trades%n",
                 actual.bids().size(), actual.asks().size(), restarted.orderBook().tradeCount());
     }

@@ -1,0 +1,9 @@
+# Build-context filter for vortex-web/Dockerfile only (BuildKit prefers <Dockerfile>.dockerignore over the
+# root .dockerignore). The root one drops docs/ and *.md, which this image needs: the site imports
+# ../docs and ../README.md at build time. Allow-list: everything is ignored except what the build copies.
+*
+!README.md
+!docs
+!vortex-web
+vortex-web/node_modules
+vortex-web/dist
